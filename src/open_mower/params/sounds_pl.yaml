@@ -172,6 +172,7 @@ sounds:
       - "Cześć, jestem Twoją inteligentną kosiarką OpenMower. Firmware działa, właśnie się budzę."
       - "Cześć, jestem Twoją inteligentną kosiarką OpenMower. Mózg jeszcze się uruchamia… ale podstawowe funkcje działają."
       - "Cześć, jestem Twoją inteligentną kosiarką OpenMower. Sprzęt działa, rozum jeszcze się ładuje."
+      - "Cześć, jestem Twoją inteligentną kosiarką OpenMower. Gotowa na codzienne strzyżenie."
   emergency:
     type: mp3
     volume: 100
@@ -212,6 +213,7 @@ sounds:
       - "Jestem przy stacji ładowania. Prąd zamiast trawy — też całkiem miło."
       - "Zadokowana. Ładuję. To najnudniejsza część mojego zawodu."
       - "Stacja ładowania osiągnięta. Robię sobie przerwę — służbowo."
+      - "Stacja ładowania osiągnięta. Tankuję prąd — trawa może chwilę odetchnąć."
   charging_done:
     type: mp3
     volume: 90
@@ -232,6 +234,7 @@ sounds:
       - "Ups, to chyba kopiec kreta."
       - "Nie umiem latać. Proszę mnie odstawić."
       - "Podniesiona — potrzebuję kontaktu z podłożem."
+      - "Jestem kosiarką, nie helikopterem."
   collision_triggered:
     type: mp3
     volume: 95

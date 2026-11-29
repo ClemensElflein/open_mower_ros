@@ -176,6 +176,7 @@ sounds:
       - "Bonjour, je suis votre tondeuse OpenMower intelligente. Le firmware tourne, je suis en train de me réveiller."
       - "Bonjour, je suis votre tondeuse OpenMower intelligente. Mon cerveau démarre encore… mais les fonctions de base répondent."
       - "Bonjour, je suis votre tondeuse OpenMower intelligente. Le matériel tourne, l'esprit est encore en cours de chargement."
+      - "Bonjour, je suis votre tondeuse OpenMower intelligente. Prête pour la coupe quotidienne."
   emergency:
     type: mp3
     volume: 100
@@ -216,6 +217,7 @@ sounds:
       - "Je suis à la station de charge. De l'électricité au lieu de l'herbe, ça change un peu."
       - "Amarrée. Je charge. C'est la partie la plus ennuyeuse de mon métier."
       - "Station atteinte. Je fais une pause, pour raisons professionnelles."
+      - "Station de charge atteinte. Je fais le plein d'électricité — l'herbe peut reprendre son souffle."
   charging_done:
     type: mp3
     volume: 90
@@ -236,6 +238,7 @@ sounds:
       - "Oups, il y avait sûrement une taupinière."
       - "Je ne sais pas voler. Veuillez me reposer."
       - "Soulevée… j'ai besoin de toucher le sol."
+      - "Je suis une tondeuse, pas un hélicoptère."
   collision_triggered:
     type: mp3
     volume: 95

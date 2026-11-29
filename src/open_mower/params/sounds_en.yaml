@@ -168,6 +168,7 @@ sounds:
       - "Hi, I am your intelligent OpenMower lawn mower. Firmware is running - I am just waking up."
       - "Hi, I am your intelligent OpenMower lawn mower. My brain is still booting ... but the basics are up."
       - "Hi, I am your intelligent OpenMower lawn mower. The hardware is up - the mind is still loading."
+      - "Hi, I am your intelligent OpenMower lawn mower. Ready for the daily trim."
   emergency:
     type: mp3
     volume: 100
@@ -208,6 +209,7 @@ sounds:
       - "I'm at the charging station. Power instead of grass - makes a nice change."
       - "Docked. Charging. The most boring part of my job."
       - "Charging station reached. Taking a break now - professionally speaking."
+      - "Charging station reached. Filling up with electricity - the grass can catch its breath."
   charging_done:
     type: mp3
     volume: 90
@@ -228,6 +230,7 @@ sounds:
       - "Oops, must have been a molehill."
       - "I can't fly. Please put me down again."
       - "Lifted up - I need ground contact."
+      - "I'm a lawn mower, not a helicopter."
   collision_triggered:
     type: mp3
     volume: 95

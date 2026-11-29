@@ -172,6 +172,7 @@ sounds:
       - "Hallo, ik ben uw intelligente OpenMower-grasmaaier. De firmware draait, ik word net wakker."
       - "Hallo, ik ben uw intelligente OpenMower-grasmaaier. Mijn brein start nog op… maar de basisfuncties werken."
       - "Hallo, ik ben uw intelligente OpenMower-grasmaaier. De hardware draait, het verstand wordt nog geladen."
+      - "Hallo, ik ben uw intelligente OpenMower-grasmaaier. Klaar voor de dagelijkse scheerbeurt."
   emergency:
     type: mp3
     volume: 100
@@ -212,6 +213,7 @@ sounds:
       - "Ik ben bij het laadstation. Stroom in plaats van gras — ook wel eens fijn."
       - "Gedockt. Ik laad. Dat is het saaiste deel van mijn beroep."
       - "Laadstation bereikt. Ik neem nu pauze — beroepshalve."
+      - "Laadstation bereikt. Ik tank stroom — het gras mag even op adem komen."
   charging_done:
     type: mp3
     volume: 90
@@ -232,6 +234,7 @@ sounds:
       - "Oeps, dat was zeker een molshoop."
       - "Ik kan niet vliegen. Zet me weer neer, alstublieft."
       - "Opgetild — ik heb grondcontact nodig."
+      - "Ik ben een grasmaaier, geen helikopter."
   collision_triggered:
     type: mp3
     volume: 95
