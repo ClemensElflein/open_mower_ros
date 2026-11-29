@@ -172,6 +172,7 @@ sounds:
       - "Hallo, ich bin dein intelligenter OpenMower Rasenmäher. Firmware läuft — ich wache gerade auf."
       - "Hallo, ich bin dein intelligenter OpenMower Rasenmäher. Mein Gehirn fährt noch hoch …aber die Grundfunktionen stehen."
       - "Hallo, ich bin dein intelligenter OpenMower Rasenmäher. Die Hardware läuft — der Verstand lädt noch."
+      - "Hallo, ich bin dein intelligenter OpenMower Rasenmäher. Bereit für die tägliche Rasur."
   emergency:
     type: mp3
     volume: 100
@@ -212,6 +213,7 @@ sounds:
       - "Ich bin an der Ladestation. Strom statt Gras — auch mal ganz nett."
       - "Angedockt. Ich lade. Das ist der langweiligste Teil meines Berufs."
       - "Ladestation erreicht. Ich mache jetzt Pause — beruflich bedingt."
+      - "Ladestation erreicht. Ich tanke Strom — das Gras darf kurz verschnaufen."
   charging_done:
     type: mp3
     volume: 90
@@ -232,6 +234,7 @@ sounds:
       - "Upps, da war wohl ein Maulwurfshügel."
       - "Ich kann nicht fliegen. Bitte wieder absetzen."
       - "Hochgehoben — ich brauche Bodenkontakt."
+      - "Ich bin ein Rasenmäher, kein Hubschrauber."
   collision_triggered:
     type: mp3
     volume: 95

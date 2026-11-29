@@ -172,6 +172,7 @@ sounds:
       - "Hei, jeg er din intelligente OpenMower-gressklipper. Fastvaren kjører — jeg er i ferd med å våkne."
       - "Hei, jeg er din intelligente OpenMower-gressklipper. Hjernen min starter fortsatt opp …men grunnfunksjonene virker."
       - "Hei, jeg er din intelligente OpenMower-gressklipper. Maskinvaren kjører — forstanden er fortsatt under innlasting."
+      - "Hei, jeg er din intelligente OpenMower-gressklipper. Klar for dagens klipp."
   emergency:
     type: mp3
     volume: 100
@@ -212,6 +213,7 @@ sounds:
       - "Jeg er ved ladestasjonen. Strøm i stedet for gress — også ganske greit."
       - "Dokket. Jeg lader. Det er den kjedeligste delen av yrket mitt."
       - "Ladestasjonen er nådd. Jeg tar en pause nå — det er en del av jobben."
+      - "Ladestasjonen er nådd. Jeg tanker strøm — gresset kan trekke pusten litt."
   charging_done:
     type: mp3
     volume: 90
@@ -232,6 +234,7 @@ sounds:
       - "Ups, det var visst en muldvarphaug."
       - "Jeg kan ikke fly. Sett meg vennligst ned igjen."
       - "Løftet — jeg trenger bakkekontakt."
+      - "Jeg er en gressklipper, ikke et helikopter."
   collision_triggered:
     type: mp3
     volume: 95

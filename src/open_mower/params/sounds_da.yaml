@@ -172,6 +172,7 @@ sounds:
       - "Hej, jeg er din intelligente OpenMower-plæneklipper. Firmwaren kører — jeg er lige ved at vågne."
       - "Hej, jeg er din intelligente OpenMower-plæneklipper. Min hjerne er stadig ved at starte op …men grundfunktionerne virker."
       - "Hej, jeg er din intelligente OpenMower-plæneklipper. Hardwaren kører — forstanden er stadig ved at blive indlæst."
+      - "Hej, jeg er din intelligente OpenMower-plæneklipper. Klar til den daglige klipning."
   emergency:
     type: mp3
     volume: 100
@@ -212,6 +213,7 @@ sounds:
       - "Jeg er ved ladestationen. Strøm i stedet for græs — også ganske rart."
       - "Dokket. Jeg lader. Det er den kedeligste del af mit erhverv."
       - "Ladestationen nået. Jeg holder pause nu — det er en del af jobbet."
+      - "Ladestationen nået. Jeg tanker strøm — græsset må lige trække vejret."
   charging_done:
     type: mp3
     volume: 90
@@ -232,6 +234,7 @@ sounds:
       - "Ups, det var vist et muldvarpeskud."
       - "Jeg kan ikke flyve. Sæt mig venligst ned igen."
       - "Løftet — jeg har brug for jordkontakt."
+      - "Jeg er en plæneklipper, ikke en helikopter."
   collision_triggered:
     type: mp3
     volume: 95
