@@ -229,7 +229,7 @@ sounds:
     variants:
       - "Løftesensoren er udløst. Sæt mig venligst tilbage på græsset."
       - "Jeg er blevet løftet. Sæt mig venligst ned."
-      - "Ups, det var vist en muldvarpeskud."
+      - "Ups, det var vist et muldvarpeskud."
       - "Jeg kan ikke flyve. Sæt mig venligst ned igen."
       - "Løftet — jeg har brug for jordkontakt."
   collision_triggered:
