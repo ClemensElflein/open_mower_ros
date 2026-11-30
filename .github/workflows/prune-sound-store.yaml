@@ -1,7 +1,8 @@
 name: Prune sound store
 
-# Deletes old stands from ghcr.io/<repo>/tts-sounds. Dry run by default: a run only prints
-# what it would delete. What the tags mean: sounds/README.md, "Where the renders live".
+# Deletes old stands from ghcr.io/<repo>/tts-sounds. Runs weekly (Sunday, 04:17 UTC) and
+# deletes for real; a manual dispatch is a dry run unless the box is cleared. What the tags
+# mean: sounds/README.md, "Where the renders live".
 #
 # A package version (one manifest) is kept when any of its tags is protected, so the rules
 # are per version:
@@ -14,13 +15,14 @@ name: Prune sound store
 #   tags, untagged leftovers.
 #
 # Deleting a manifest never loses audio that is still in use: ghcr.io reference-counts
-# blobs, so a layer shared with a kept manifest stays.
-#
-# The schedule is prepared but disabled - enable it once the store has run for a while:
-#   schedule:
-#     - cron: "17 4 1 * *"      # first of the month, 04:17 UTC
+# blobs, so a layer shared with a kept manifest stays. Every image ships its own renders
+# (render-sounds.yaml hands them over as an artifact), so the store is only read while an
+# image is built - a deleted stand costs a re-render on a rebuild of that old ref, nothing
+# else.
 
 on:
+  schedule:
+    - cron: "17 4 * * 0"      # every Sunday, 04:17 UTC
   workflow_dispatch:
     inputs:
       dry_run:
@@ -31,7 +33,7 @@ on:
       max_age_days:
         description: "Delete stands older than this many days (base tags are never deleted)"
         required: false
-        default: "60"
+        default: "14"
         type: string
 
 # packages: write is needed for DELETE on package versions.
@@ -39,12 +41,18 @@ permissions:
   contents: read
   packages: write
 
+# Two prunes at once would enumerate the same versions, and the second DELETE would 404.
+concurrency:
+  group: prune-sound-store
+  cancel-in-progress: false
+
 env:
   SOUNDS_PACKAGE: ${{ github.repository }}/tts-sounds
 
 jobs:
   prune:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -108,13 +116,22 @@ jobs:
       - name: Prune old stands
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          # A scheduled run deletes for real; a manual dispatch keeps the dry run as its
+          # default (clear the box to delete by hand).
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
           MAX_AGE_DAYS: ${{ inputs.max_age_days }}
         run: |
           set -euo pipefail
           work="${RUNNER_TEMP}/prune"
           dry="${DRY_RUN:-true}"
-          days="${MAX_AGE_DAYS:-60}"
+          days="${MAX_AGE_DAYS:-14}"
+          # Deleting from another ref would be destructive: this checkout's definitions are
+          # that ref's, so main's current content keys cannot be protected here - they could
+          # be deleted and the next main build would have to re-render everything.
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::warning::not run from refs/heads/main - deleting is disabled, this run stays a dry run"
+            dry=true
+          fi
           cutoff=$(date -u -d "${days} days ago" +%Y-%m-%dT%H:%M:%SZ)
           echo "cutoff: ${cutoff} (${days} days), dry_run=${dry}"
 
