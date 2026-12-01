@@ -1,0 +1,90 @@
+gpio:
+  - name: Front left wheel lift
+    line: GPIO11
+    active: high
+    emergency:
+      reason: lift
+      delay: 2500
+
+  - name: Front right wheel lift
+    line: GPIO5
+    active: high
+    emergency:
+      reason: lift
+      delay: 2500
+
+  - name: Left bumper
+    line: GPIO10
+    active: high
+    emergency:
+      reason: collision
+      delay: 500
+
+  - name: Right bumper
+    line: GPIO1
+    active: high
+    emergency:
+      reason: collision
+      delay: 500
+
+  - name: Top stop button 1
+    line: GPIO12
+    active: high
+    emergency:
+      reason: stop
+      delay: 10
+
+  - name: Top stop button 2
+    line: GPIO13
+    active: high
+    emergency:
+      reason: stop
+      delay: 10
+
+  - name: Rear stop buttons
+    line: GPIO6
+    active: high
+    emergency:
+      reason: stop
+      delay: 10
+
+yf_cover_ui:
+  # ---- Hall Inputs Source Selector ----
+  # "om" when the hall sensors get connected to the XHST plugs of theOpenMower board
+  #      (or the robot-adapter-pinheader)
+  # "oem_idc" when the hall sensors get connected to the (non-modded) OEM CoverUI board
+  #      (and CoverUI get connected via the 16pin IDC cable to the OpenMower board)
+  - name: Hall Inputs Source Selector
+    id: hall_mux
+    value: oem_idc
+
+  - name: CoverUI Protocol
+    id: protocol
+    value: om # "om" = OpenMower COBS based, "oem" = OEM (not yet implemented, UART deactivated)
+
+  # ---- Button channels ----
+  # button_id values match those sent by the YardForce 500 CoverUI panel firmware.
+  # See old firmware mower_comms.cpp handleLowLevelUIEvent() for reference.
+  - name: CoverUI (delayed) Start button # Hardcoded delay with reset-emergency + start mowingtrigger
+    channel: button
+    button_id: 3
+
+  - name: CoverUI (delayed) Home button # Hardcoded delay with reset-emergency + docking trigger
+    channel: button
+    button_id: 5
+
+  - name: CoverUI (delayed) Enter button # Hardcoded delay with reset-emergency trigger
+    channel: button
+    button_id: 6
+
+  - name: CoverUI Up button # Also hard-coded Volume+
+    channel: button
+    button_id: 8
+
+  - name: CoverUI Down button # Also hard-coded Volume-
+    channel: button
+    button_id: 9
+
+  - name: CoverUI Back button
+    channel: button
+    button_id: 10
