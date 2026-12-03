@@ -104,7 +104,7 @@ change, so a steady robot is silent in the log.
 
 The engine is picked per language file, so one language can use ElevenLabs and another
 Cartesia. Every language file currently uses **ElevenLabs** with the voice
-`TX3LPaxmHKxFdv7VOQHJ` ("Liam", `eleven_v4`); the definition's `language` travels with the
+`ktkP7Nsj67dw2zcplQYt` ("Lawrence", official replacement for expiring "Liam", `eleven_v4`); the definition's `language` travels with the
 request as the language hint, so a two-word announcement is not left to the model's language detection. The `cartesia` block is kept alongside so that
 one language can be switched to `engine: cartesia` (voice
 `b7187e84-fe22-4344-ba4a-bc013fcb533e`, "Sebastian", `sonic-3.6`) without touching anything
@@ -118,7 +118,7 @@ tts:
   loudnorm: true           # EBU R128, so all announcements are equally loud
   elevenlabs:
     model: eleven_v4       # or eleven_multilingual_v2 / eleven_flash_v2_5
-    voice: TX3LPaxmHKxFdv7VOQHJ
+    voice: ktkP7Nsj67dw2zcplQYt
     stability: 0.5
     similarity_boost: 0.75
     style: 0.0
