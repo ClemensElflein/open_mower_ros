@@ -595,10 +595,12 @@ void checkSafety(const ros::TimerEvent& timer_event) {
   const float last_battery_v = utils::GetFirstValid(
       {last_power.battery_voltage_adc, isBmsDataValid(last_bms) ? last_bms.voltage : 0.0f, last_power.battery_voltage});
 
-  double battery_percent = (last_battery_v - last_power_config.battery_empty_voltage) /
-                           (last_power_config.battery_full_voltage - last_power_config.battery_empty_voltage);
-  battery_percent = std::max(battery_percent, 0.0);  // Clamp from below to 0.0
-  battery_percent = std::min(battery_percent, 1.0);  // Clamp from above to 1.0
+  // The low level computes the state of charge: it knows the charge-voltage set point the charger
+  // actually applies (the chip clamps it), so recomputing a second value here from the same numbers
+  // only invited the two to drift apart.
+  const float fw_battery_pct = last_power.battery_pct;
+  const double battery_percent =
+      utils::IsValidReading(fw_battery_pct, -1.0f) ? std::min(1.0, static_cast<double>(fw_battery_pct)) : 0.0;
   high_level_status.battery_percent = battery_percent;
 
   // we are in non emergency, check if we should pause. This could be empty battery, rain or hot mower motor etc.
