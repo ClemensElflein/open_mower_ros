@@ -13,6 +13,7 @@ void PowerService::tick() {
   // Send the sensor values
   StartTransaction();
   SendBatteryVoltage(battery_volts);
+  SendBatteryPercentage(robot_.GetSimControlState().battery_percentage);
   SendChargeVoltage(charge_volts);
   SendChargeCurrent(charge_current);
   SendChargerEnabled(true);
