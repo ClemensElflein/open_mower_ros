@@ -15,6 +15,7 @@ find_package(opennav_docking REQUIRED)
 find_package(opennav_docking_core REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcpputils REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -27,7 +28,7 @@ target_link_libraries(navigation_host PRIVATE
   nav2_controller::controller_server_core nav2_lifecycle_manager::nav2_lifecycle_manager_core
   nav2_msgs::nav2_msgs__rosidl_typesupport_cpp nav2_planner::planner_server_core
   nav2_ros_common::nav2_ros_common opennav_docking::opennav_docking_core
-  rclcpp::rclcpp std_srvs::std_srvs__rosidl_typesupport_cpp)
+  rclcpp::rclcpp rcpputils::rcpputils std_srvs::std_srvs__rosidl_typesupport_cpp)
 install(TARGETS navigation_host DESTINATION lib/${PROJECT_NAME})
 
 add_library(openmower_charging_dock SHARED src/mower_charging_dock.cpp)

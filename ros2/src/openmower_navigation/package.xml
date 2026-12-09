@@ -12,6 +12,7 @@
   <depend>opennav_docking_core</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>
+  <depend>rcpputils</depend>
   <depend>std_srvs</depend>
   <depend>tf2</depend>
   <depend>tf2_geometry_msgs</depend>

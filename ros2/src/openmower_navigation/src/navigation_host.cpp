@@ -16,6 +16,7 @@
 #include "nav2_ros_common/node_thread.hpp"
 #include "opennav_docking/docking_server.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcpputils/scope_exit.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
 namespace
@@ -60,6 +61,8 @@ int serve_navigation(const sigset_t & signals)
   const auto dock = std::make_shared<opennav_docking::DockingServer>();
   const auto manager = std::make_shared<nav2_lifecycle_manager::LifecycleManager>(
     rclcpp::NodeOptions().arguments({"--ros-args", "-r", "__node:=lifecycle_manager_navigation"}));
+  // Workers release their executors before this guard runs while every node is alive.
+  const auto ros_context = rcpputils::make_scope_exit([] {rclcpp::shutdown();});
   std::vector<std::unique_ptr<nav2::NodeThread>> workers;
   for (const auto & node : {
       planner->get_node_base_interface(), controller->get_node_base_interface(),
@@ -79,9 +82,6 @@ int serve_navigation(const sigset_t & signals)
   if (status == 0) {
     stop_navigation();
   }
-  workers.clear();
-  // Nav2's pre-shutdown callbacks reference the live node objects.
-  rclcpp::shutdown();
   return status == 0 ? 0 : 1;
 }
 }  // namespace
@@ -96,12 +96,11 @@ int main(int argc, char ** argv)
   if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
     return 1;
   }
-  rclcpp::init(argc, argv, rclcpp::InitOptions{}, rclcpp::SignalHandlerOptions::None);
-  int result = 1;
   try {
-    result = serve_navigation(signals);
+    rclcpp::init(argc, argv, rclcpp::InitOptions{}, rclcpp::SignalHandlerOptions::None);
+    return serve_navigation(signals);
   } catch (const std::exception & error) {
     RCLCPP_ERROR(rclcpp::get_logger("navigation_host"), "%s", error.what());
   }
-  return result;
+  return 1;
 }
