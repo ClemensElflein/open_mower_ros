@@ -36,6 +36,26 @@ def main():
         start_new_session=True,
     )
 
+    def publish_motion(now, wheel_speed, gyro_rate=0., wheel_delay=0.):
+        wheel = TwistStamped()
+        wheel.header.stamp = (now - Duration(seconds=wheel_delay)).to_msg()
+        wheel.twist.linear.x = wheel_speed
+        wheel_pub.publish(wheel)
+        imu = Imu()
+        imu.header.stamp = now.to_msg()
+        imu.angular_velocity.z = gyro_rate
+        imu_pub.publish(imu)
+
+    def fix_message(stamp, rtk=True):
+        fix = NavSatFix()
+        fix.header.stamp = stamp
+        fix.header.frame_id = "gps"
+        fix.latitude, fix.longitude = 50., 9.
+        fix.status.status = NavSatStatus.STATUS_GBAS_FIX if rtk else NavSatStatus.STATUS_FIX
+        fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
+        fix.position_covariance[0] = fix.position_covariance[4] = 0.0004
+        return fix
+
     def emit(duration, wheel_speed, gyro_rate=0., variance=0.005, reported_speed=None,
              rtk=True, paired=True, wheel_delay=0., course_first=False, course_stamp=None):
         deadline = time.monotonic() + duration
@@ -43,21 +63,8 @@ def main():
         while time.monotonic() < deadline:
             now = node.get_clock().now()
             stamp = now.to_msg()
-            wheel = TwistStamped()
-            wheel.header.stamp = (now - Duration(seconds=wheel_delay)).to_msg()
-            wheel.twist.linear.x = wheel_speed
-            wheel_pub.publish(wheel)
-            imu = Imu()
-            imu.header.stamp = stamp
-            imu.angular_velocity.z = gyro_rate
-            imu_pub.publish(imu)
-            fix = NavSatFix()
-            fix.header.stamp = stamp
-            fix.header.frame_id = "gps"
-            fix.latitude, fix.longitude = 50., 9.
-            fix.status.status = NavSatStatus.STATUS_GBAS_FIX if rtk else NavSatStatus.STATUS_FIX
-            fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
-            fix.position_covariance[0] = fix.position_covariance[4] = 0.0004
+            publish_motion(now, wheel_speed, gyro_rate, wheel_delay)
+            fix = fix_message(stamp, rtk)
             course = GnssCourse()
             course.header.stamp = course_stamp or (
                 stamp if paired else (now - Duration(seconds=0.008)).to_msg()
@@ -107,6 +114,33 @@ def main():
         emit(0.35, -0.22, wheel_delay=0.20)
         assert status[first:] and all(not row.heading_valid for row in status[first:])
         assert status[-1].position_valid and status[-1].odometry_valid
+
+        # The receiver measured eastward movement while the wheels drove
+        # forwards. The paired measurements arrive after a stop and reversal.
+        emit(0.35, 0.12, variance=0.10)
+        first = len(status)
+        start = time.monotonic()
+        capture = node.get_clock().now()
+        publish_motion(capture, 0.12)
+        time.sleep(0.025)
+        publish_motion(node.get_clock().now(), 0.)
+        time.sleep(0.025)
+        publish_motion(node.get_clock().now(), -0.12)
+        time.sleep(max(0., 0.085 - (time.monotonic() - start)))
+        # True yaw is zero, so an eastward course from this epoch cannot
+        # support a heading of pi when compared with the reverse motion.
+        fix = fix_message(capture.to_msg())
+        fix_pub.publish(fix)
+        course_pub.publish(GnssCourse(header=fix.header, course_rad=0., variance_rad2=0.005, speed_mps=0.12))
+        deadline = time.monotonic() + 0.26
+        while time.monotonic() < deadline:
+            publish_motion(node.get_clock().now(), -0.12)
+            rclpy.spin_once(node, timeout_sec=0.01)
+            time.sleep(0.015)
+        assert status[-1].position_valid and status[-1].odometry_valid
+        assert status[first:] and all(not row.heading_valid for row in status[first:]), (
+            "The pre-reversal GNSS course established yaw using post-reversal wheel direction"
+        )
 
         emit(0.40, -0.22, gyro_rate=0.12, course_first=True)
         assert status[-1].heading_valid, "Time-aligned reverse course did not establish yaw"

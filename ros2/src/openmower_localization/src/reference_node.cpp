@@ -36,6 +36,8 @@ using Course = openmower_interfaces::msg::GnssCourse;
 using Status = openmower_interfaces::msg::LocalizationStatus;
 using Steady = std::chrono::steady_clock;
 constexpr double pi = 3.14159265358979323846;
+constexpr double course_motion_window = 0.15;
+constexpr double course_min_speed = 0.1;
 
 struct Sample {
   double stamp = -1;
@@ -119,8 +121,16 @@ class ReferenceNode : public rclcpp::Node {
         });
     wheel_sub_ = create_subscription<TwistStamped>("hardware/twist", sensors, [this](const TwistStamped& msg) {
       const auto speed = msg.twist.linear.x;
+      const auto previous = wheel_;
       if (std::isfinite(speed) && std::abs(speed) <= max_speed_ && accept(wheel_, msg.header.stamp)) {
-        if ((speed > 0) != (speed_ > 0) || std::abs(speed) < 0.03) baseline_.reset();
+        const bool changed_direction = (speed > 0) != (speed_ > 0);
+        if (changed_direction || std::abs(speed) < 0.03) baseline_.reset();
+        const double window = std::min(max_age_, course_motion_window);
+        if (changed_direction || std::abs(speed) < course_min_speed || std::abs(speed_) < course_min_speed ||
+            wheel_.stamp - previous.stamp > window ||
+            std::chrono::duration<double>(wheel_.received - previous.received).count() > window) {
+          course_motion_since_ = wheel_.stamp;
+        }
         speed_ = speed;
       }
     });
@@ -249,25 +259,27 @@ class ReferenceNode : public rclcpp::Node {
     // Qualify either arrival order using the accepted RTK fix from that epoch.
     if (!course_ || !fix_good_ || course_stamp_.stamp != fix_.stamp) return;
     const auto course = std::exchange(course_, std::nullopt);
-    constexpr double motion_alignment = 0.15;
-    const auto sample_age = std::min(max_age_, motion_alignment);
+    const auto sample_age = std::min(max_age_, course_motion_window);
     const auto aligned = [&](const Sample& motion) {
       return fresh(motion, sample_age) && std::abs(motion.stamp - course_stamp_.stamp) <= sample_age;
     };
     // A course standard deviation below atan(1/4) is the same directional
     // confidence required by the four-sigma GNSS velocity gate.
     constexpr double max_course_variance = 0.06;
-    if (course->header.frame_id.empty() || course->header.frame_id != course_fix_frame_ ||
+    // A delayed course belongs to the direction at capture, which may have
+    // been forward even while the latest wheel observation reports reverse.
+    if (course_stamp_.stamp - course_motion_since_ < sample_age ||
+        course->header.frame_id.empty() || course->header.frame_id != course_fix_frame_ ||
         !fresh(course_stamp_, sample_age) || !aligned(wheel_) || !aligned(imu_) ||
         !std::isfinite(course->course_rad) || !std::isfinite(course->variance_rad2) ||
         !std::isfinite(course->speed_mps) || course->variance_rad2 <= 0 ||
-        course->variance_rad2 > max_course_variance || course->speed_mps < 0.1 ||
-        std::abs(speed_) < 0.1 || std::abs(omega_) > 0.15) return;
+        course->variance_rad2 > max_course_variance || course->speed_mps < course_min_speed ||
+        std::abs(speed_) < course_min_speed || std::abs(omega_) > 0.15) return;
     // Remove the direction of antenna velocity in the body frame. This
     // accounts for the lever arm and reverses the course during backing up.
     const double forward = speed_ - omega_ * offset_y_;
     const double lateral = omega_ * offset_x_;
-    if (std::abs(forward) < 0.1 || std::signbit(forward) != std::signbit(speed_)) return;
+    if (std::abs(forward) < course_min_speed || std::signbit(forward) != std::signbit(speed_)) return;
     const double antenna_speed = std::hypot(forward, lateral);
     if (std::abs(course->speed_mps - antenna_speed) > std::max(0.05, 0.35 * antenna_speed)) return;
     heading(course->course_rad + course_grid_convergence_ - std::atan2(lateral, forward),
@@ -435,6 +447,7 @@ class ReferenceNode : public rclcpp::Node {
   std::optional<Course> course_;
   std::string course_fix_frame_;
   double course_grid_convergence_{};
+  double course_motion_since_{-1};
   std::optional<Anchor> baseline_;
   double travel_since_fix_{};
   std::optional<Recovery> recovery_;
