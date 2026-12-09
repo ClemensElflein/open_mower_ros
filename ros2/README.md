@@ -56,7 +56,7 @@ docker run --rm --init --network none \
   openmower-mower:local simulate
 ```
 
-The image starts as user 10001. In a physical installation mount the central configuration at `/etc/openmower/mower_params.yaml`, and writable persistent volumes at `/var/lib/openmower/data` and `/var/lib/openmower/safety`. The latter holds the physical emergency latch across backups and rollbacks. Supply the board network interface or the V1 serial devices and their group permissions for the commissioned mower. The `mower` entry point reports a missing configuration before startup. The `simulate` entry point selects the included virtual mower. See the [production qualification plan and field gates](PRODUCTION_READINESS.md).
+The image starts as user 10001. Mount the physical installation's writable configuration directory at `/etc/openmower`. It must contain `mower_params.yaml`; saving settings replaces this file atomically. Use separate writable persistent volumes at `/var/lib/openmower/data` and `/var/lib/openmower/safety`. The latter holds the physical emergency latch across backups and rollbacks. Supply the board network interface or the V1 serial devices and their group permissions for the commissioned mower. The packaged CLI uses the same physical configuration and data paths as bringup. The `simulate` command creates a writable `simulation-config/mower_params.yaml` and a separate `simulation` data directory in the simulation volume. See the [production qualification plan and field gates](PRODUCTION_READINESS.md).
 
 ## Record a fault and replay it locally
 

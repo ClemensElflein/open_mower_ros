@@ -20,7 +20,26 @@ case "${1:-mower}" in
         exit 64
       fi
     done
-    exec ros2 launch openmower_bringup mower.launch.py \
+    sim_config="${OPENMOWER_SIM_CONFIG_DIR:-$HOME/.local/share/openmower/simulation-config}/mower_params.yaml"
+    python3 - "$sim_config" <<'PY'
+from pathlib import Path
+import sys
+
+from ament_index_python.packages import get_package_share_directory
+from openmower_bringup.configuration import ConfigError, read_yaml, validate, write_config
+
+path = Path(sys.argv[1])
+try:
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        default = Path(get_package_share_directory("openmower_bringup")) / "config/simulation.yaml"
+        write_config(path, read_yaml(default))
+    if validate(read_yaml(path))["hardware"]["profile"] != "simulation":
+        raise ConfigError(f"{path} must select the simulation hardware profile.")
+except (ConfigError, OSError) as exc:
+    sys.exit(f"Cannot start the virtual mower. {exc}")
+PY
+    exec ros2 launch openmower_bringup mower.launch.py "config:=$sim_config" \
       "data_dir:=${OPENMOWER_SIM_DATA_DIR:-$HOME/.local/share/openmower/simulation}" start_sim_broker:=true "$@"
     ;;
   *) exec "$@" ;;

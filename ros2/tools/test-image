@@ -52,6 +52,7 @@ node.destroy_node()
 rclpy.shutdown()
 PY
 docker exec "$container" test -s /home/openmower/.local/share/openmower/simulation/map.json
+docker exec "$container" test -w /home/openmower/.local/share/openmower/simulation-config/mower_params.yaml
 docker stop --time 15 "$container" >/dev/null
 # A fresh process with the same volume must see the previous simulation map.
 docker run --rm --network none \

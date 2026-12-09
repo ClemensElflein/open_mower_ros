@@ -14,6 +14,15 @@ The reference release is the ROS 1 tree at `f8dca4e`. The ROS 2 starting point f
 
 Use the local binary and source checks in [the operator guide](README.md). Keep the original data volume and ROS 1 image for rollback. Copy data to a new volume for import. Before transferring a physical mower between stacks, stop the outgoing writer, independently inhibit the actuators, verify the released serial and xbot claims, and select the intended data volume. Keep the physical stop latch outside either restored data snapshot.
 
+## Compatibility choices
+
+- The V1 bridge is a standalone C++ xbot service provider. Its ROS 2 client and the physical V2 client share the hardware API. V1 RELPOSNED support is retired. A V1 blade ESC without usable measured RPM supports the explicit blade-off test.
+- The pinned V2 NMEA service can return an earlier fix after a loss-of-fix sentence. It still accepts RTCM. Navigation needs receiver-qualified positions, and a live-position caster needs a qualified GGA source. The hardware guide describes the UBX, independent observation and surveyed caster options. [V2 GNSS configuration](src/mower_comms/README.md)
+- The xbot estimator remains the positioning authority. CI measures the reference and the `robot_localization` candidate on the same input. A change of default requires representative field data.
+- Slic3r remains the default pivot-capable coverage provider. It splits sharp corners at their actual coordinates so the mower can stop the blade and align there. The plan version changes. An older stored Slic3r job needs operator review and an explicit area restart. Original map geometry remains available for preview. Community planners can use the typed action or the ROS 2 legacy-service adapter. Fields2Cover currently supports straight swaths. [Planner and controller interfaces](src/openmower_navigation/README.md)
+- YASMIN drives the mission chart. The hardware panel, MQTT clients and mower logic use one guarded command API. A process restart restores confirmed progress and requires a separate valid motion command. The first stored dock remains the compatibility default until an operator changes it. External perimeter drivers retain their documented interface. [Mission statechart and extension guide](src/openmower_mission/README.md)
+- MQTT remains the deployed app and Home Assistant transport. State, observations and commands use typed ROS 2 interfaces internally. CI exercises the pinned editable clients and an actual Home Assistant installation with an existing entity registry and automation. Local recording and the owner broker operate independently of optional project telemetry. [Gateway contracts](src/openmower_gateway/README.md)
+
 ## Field gates
 
 | Gate | Evidence to record |

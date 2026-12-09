@@ -24,7 +24,9 @@ LABEL org.opencontainers.image.title="OpenMower ROS 2" \
 # The named build context is the exact colcon install exercised on this architecture.
 COPY --from=installed / /opt/openmower/install/
 COPY --chmod=755 mower-entrypoint /usr/local/bin/mower-entrypoint
-ENV HOME=/home/openmower
+ENV HOME=/home/openmower \
+    OPENMOWER_CONFIG=/etc/openmower/mower_params.yaml \
+    OPENMOWER_DATA_DIR=/var/lib/openmower/data
 USER openmower
 WORKDIR /home/openmower
 ENTRYPOINT ["/usr/local/bin/mower-entrypoint"]
