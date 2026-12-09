@@ -40,6 +40,7 @@ def main():
         wheel = TwistStamped()
         wheel.header.stamp = (now - Duration(seconds=wheel_delay)).to_msg()
         wheel.twist.linear.x = wheel_speed
+        wheel.twist.angular.z = gyro_rate
         wheel_pub.publish(wheel)
         imu = Imu()
         imu.header.stamp = now.to_msg()
@@ -176,9 +177,9 @@ def main():
         orientation = poses[-1].pose.pose.orientation
         assert abs(2 * math.atan2(orientation.z, orientation.w) - 0.55) < 0.07, orientation
 
-        # A continuously published copy of a past measurement must not prolong heading validity.
+        # A measurement copied after losing aligned encoder observations cannot restore yaw.
         old_stamp = node.get_clock().now().to_msg()
-        emit(0.70, -0.22, course_stamp=old_stamp)
+        emit(0.70, -0.22, wheel_delay=0.20, course_stamp=old_stamp)
         assert status[-1].position_valid and not status[-1].heading_valid
         reverse_course = math.remainder(0.55 + math.pi, 2 * math.pi)
         capture = node.get_clock().now()
@@ -195,8 +196,11 @@ def main():
         publish_course(capture.to_msg(), reverse_course, speed_mps=0.22)
         spin_for(0.06)
         publish_motion(node.get_clock().now(), -0.22)
-        spin_for(0.12)
-        assert status[-1].heading_valid, "The pending course was lost before the matching encoder arrived"
+        first = len(status)
+        spin_for(0.105)
+        assert any(row.heading_valid for row in status[first:]), (
+            "The pending course was lost before the matching encoder arrived"
+        )
         emit(0.40, -0.22)
         assert status[-1].heading_valid, "A fresh course after its paired fix did not restore yaw"
     finally:

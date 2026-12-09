@@ -18,10 +18,6 @@ def apply_v1_profile(params):
     params['localization'].update(
         datum_set=True, datum_lat=DATUM_LAT, datum_long=DATUM_LONG, local_cartesian=False,
     )
-    # The simulated single-antenna receiver refreshes heading only while moving
-    # straight with GNSS enabled. Retain the dock heading through the slow reverse
-    # approach and the first turn before signed motion can supply a new baseline.
-    params['localization'].setdefault('heading_timeout', 30.0)
     # The simulated RTK fix reports 2 cm uncertainty. The estimator still
     # requires six-sigma separation and signed encoder motion at this baseline.
     params['localization'].setdefault('heading_baseline', 0.25)
