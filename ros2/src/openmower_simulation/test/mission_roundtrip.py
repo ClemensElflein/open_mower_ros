@@ -19,12 +19,13 @@ from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from sensor_msgs.msg import NavSatFix, NavSatStatus
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
 import yaml
 
 from openmower_bringup.runtime import SIM_FOOTPRINT
-from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, HardwareTelemetry, MissionState
+from openmower_interfaces.msg import ActuatorCommand, GnssCourse, HardwareStatus, HardwareTelemetry, MissionState
 from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
 from swept_footprint import verify_outlines, verify_travel
 
@@ -38,12 +39,13 @@ def area(name, kind, xmin, ymin, xmax, ymax):
     }
 
 
-def prepare(work, firmware, *, outlines=False):
+def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
     config = yaml.safe_load((stock / "simulation.yaml").read_text())
     config["hardware"]["simulation_firmware"] = firmware
+    config["parameters"]["ll"]["services"]["gps"]["protocol"] = gps_protocol
     config["nodes"]["mission"].update(outline_count=int(outlines), skip_area_outline=not outlines,
                                       skip_obstacle_outlines=not outlines, skip_fill=outlines)
     source = work / "mower.yaml"
@@ -90,17 +92,20 @@ def saved_progress(data):
 
 
 class Scenario:
-    def __init__(self, work, firmware, bridge, backend, outlines=False):
+    def __init__(self, work, firmware, bridge, backend, outlines=False, gps_protocol="UBX"):
         self.work = work
         self.firmware = firmware
         self.bridge = bridge
         self.backend = backend
         self.outlines = outlines
+        self.gps_protocol = gps_protocol
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
         self.telemetry = self.movement_allowed = self.active_plan = None
         self.observed_counts = {}
+        self.fixed_positions = 0
+        self.receiver_directions = 0
         self.transitions = []
         self.motion = None
         self.motion_permits = 0
@@ -121,6 +126,12 @@ class Scenario:
         self.node.create_subscription(Bool, "simulation/movement_allowed",
                                       lambda m: setattr(self, "movement_allowed", m.data), snapshots)
         self.node.create_subscription(Odometry, "simulation/observed_odom", self.physical_pose, 30)
+        if firmware == "v1":
+            self.node.create_subscription(NavSatFix, "hardware/fix", self.on_fix, qos_profile_sensor_data)
+            self.node.create_subscription(GnssCourse, "hardware/gnss_course", self.on_course, qos_profile_sensor_data)
+        else:
+            self.node.create_subscription(PoseWithCovarianceStamped, "hardware/gnss_local",
+                                          self.on_local_gnss, qos_profile_sensor_data)
         self.command = self.node.create_client(MissionCommand, "mission/command")
         self.trip = self.node.create_client(SetBool, "simulation/stop")
 
@@ -132,6 +143,22 @@ class Scenario:
     def observe(self, key, message):
         setattr(self, key, message)
         self.observed_counts[key] = self.observed_counts.get(key, 0) + 1
+
+    def on_fix(self, message):
+        if (message.status.status == NavSatStatus.STATUS_GBAS_FIX
+                and message.position_covariance_type == NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
+                and message.position_covariance[0] > 0):
+            self.fixed_positions += 1
+
+    def on_course(self, message):
+        if message.speed_mps > 0.1 and message.variance_rad2 > 0:
+            self.receiver_directions += 1
+
+    def on_local_gnss(self, message):
+        if message.pose.covariance[0] > 0:
+            self.fixed_positions += 1
+            if message.pose.covariance[35] > 0:
+                self.receiver_directions += 1
 
     def gateway_status(self, message):
         self.broker_connected = json.loads(message.data).get("local_connected") is True
@@ -260,7 +287,7 @@ class Scenario:
                   and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
 
     def run(self):
-        source, data = prepare(self.work, self.firmware, outlines=self.outlines)
+        source, data = prepare(self.work, self.firmware, outlines=self.outlines, gps_protocol=self.gps_protocol)
         bag = self.work / "mission-trace"
         recorder = self.launch(
             "recorder",
@@ -289,10 +316,9 @@ class Scenario:
                 "/localization/pose",
                 "/simulation/observed_odom",
                 "/localization/status",
-                *(
-                    ["/hardware/fix", "/hardware/gnss_course", "/hardware/twist", "/hardware/imu"]
-                    if self.firmware == "v1" else []
-                ),
+                "/hardware/twist",
+                "/hardware/imu",
+                *(["/hardware/fix", "/hardware/gnss_course"] if self.firmware == "v1" else ["/hardware/gnss_local"]),
                 *(["/clock"] if self.backend == "gazebo" else []),
             ],
         )
@@ -421,6 +447,15 @@ class Scenario:
             self.physical_trace, field, SIM_FOOTPRINT, profile["parameters"]["mower_logic"]["tool_width"] / 2
         )
         metrics["mission_process_loss"] = crash
+        # Both simulated NMEA receivers supply position alone. The UBX V1 receiver
+        # measures course during motion and the UBX V2 receiver supplies vehicle yaw.
+        assert self.fixed_positions > 0, "No qualified GNSS position reached the mission graph."
+        assert (self.receiver_directions > 0) == (self.gps_protocol == "UBX"), (
+            self.firmware, self.gps_protocol, self.receiver_directions
+        )
+        metrics["gps_protocol"] = self.gps_protocol
+        metrics["qualified_gnss_positions"] = self.fixed_positions
+        metrics["receiver_direction_observations"] = self.receiver_directions
         if self.outlines:
             assert self.active_plan and self.active_plan["plan_id"] == saved.plan_id
             planned = {i for i, segment in enumerate(self.active_plan["segments"]) if segment["kind"] == "cut"}
@@ -428,7 +463,6 @@ class Scenario:
                         if t.reason_code == "SEGMENT_CUT" and t.job_id == saved.job_id}
             assert planned == verified, (planned, verified)
             metrics.update(verify_outlines(self.physical_trace, field))
-        (self.work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2) + "\n")
         self.check_simulator_controls()
         self.stop(recorder)
         metadata = yaml.safe_load((bag / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
@@ -437,6 +471,7 @@ class Scenario:
             for row in metadata["topics_with_message_count"]
         }
         assert counts.get("/mission/transitions", 0) > 0 and counts.get("/hardware/status", 0) > 0, counts
+        (self.work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2) + "\n")
         print(
             f"Job completed after mission restart at confirmed sample {progress[3]}. Dock charge verified."
         )
@@ -448,13 +483,15 @@ def main():
     parser.add_argument("--firmware", choices=("v1", "v2"), default="v2")
     parser.add_argument("--bridge", default="openmower-v1-bridge")
     parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
+    parser.add_argument("--gps-protocol", choices=("UBX", "NMEA"), default="UBX",
+                        help="Receiver protocol in the central mower configuration")
     parser.add_argument("--outlines", action="store_true", help="Mow both sides of a lawn with an interior exclusion")
     args = parser.parse_args()
     args.artifacts.mkdir(parents=True, exist_ok=True)
     rclpy.init()
     work = Path(tempfile.mkdtemp(prefix=f"{args.firmware}-{args.backend}-", dir=args.artifacts))
     print(f"Mission artifacts in {work}", flush=True)
-    scenario = Scenario(work, args.firmware, args.bridge, args.backend, args.outlines)
+    scenario = Scenario(work, args.firmware, args.bridge, args.backend, args.outlines, args.gps_protocol)
     try:
         scenario.run()
     finally:

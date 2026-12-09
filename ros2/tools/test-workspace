@@ -85,7 +85,7 @@ done
 for firmware in v2 v1; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
-      --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
+      --firmware "$firmware" --gps-protocol NMEA --artifacts "$work_dir/artifacts/mission"
 done
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
@@ -104,6 +104,9 @@ python3 "$repo_dir/ros2/src/openmower_localization/test/comparison_replay.py" --
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_heading.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_nmea.py" \
+  --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-nmea"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/mower_comms/test/wire_telemetry.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/wire-telemetry"
