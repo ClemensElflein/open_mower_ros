@@ -225,7 +225,7 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         'hardware': {'code', 'online', 'emergency_known', 'emergency_latched', 'emergency_active', 'drive_ready',
                      'blade_feedback_valid', 'dock_contact', 'charging', 'battery_low', 'motor_hot', 'rain'},
         'localization': {'code', 'position_valid', 'heading_valid', 'odometry_valid', 'dock_pose_valid'},
-        'mission': {'code', 'state', 'start_allowed', 'has_job', 'blade_off_test', 'rejections'},
+        'mission': {'code', 'state', 'start_allowed', 'navigation_ready', 'has_job', 'blade_off_test', 'rejections'},
         'ntrip': {'code', 'rtcm_recent'},
         'gateway': {'local_connected', 'owner_connected'},
     }
@@ -303,11 +303,11 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         add('MISSION_STATUS_STALE', 'mission', safe_observations.get('mission', {}).get('at'))
     else:
         code = mission.get('code')
+        # For old snapshots, start authorization proves the navigation guard passed.
+        navigation_ready = mission.get('navigation_ready', mission.get('start_allowed'))
         if code in ('RECORDING_SAVE_FAILED', 'MAP_CLEAR_FAILED'):
             add(code, 'mission', mission['at'], saved_revision=revision)
-        elif code != 'NAVIGATION_NOT_READY' or not mission.get('start_allowed'):
-            # The last pause reason can outlive a recovered lifecycle. A fresh
-            # start authorization proves the navigation guard has passed.
+        elif code != 'NAVIGATION_NOT_READY' or not navigation_ready:
             add(code, 'mission', mission['at'])
         for rejection in mission.get('rejections', []):
             if rejection != 'STOP_MISSION_FIRST':

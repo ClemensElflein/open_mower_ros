@@ -16,3 +16,5 @@ uint32 confirmed_index
 bool blade_off_test
 # Cumulative plan angle offset, including while idle or recording.
 float64 angle_offset_radians
+# Current navigation lifecycle readiness, independent of other command guards.
+bool navigation_ready

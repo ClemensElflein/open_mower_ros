@@ -165,21 +165,37 @@ def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
     assert SECRET not in json.dumps(support_view(status))
 
 
-def test_navigation_diagnosis_rechecks_retained_pause_reason(installation, mower_map):
+@pytest.mark.parametrize(('navigation_ready', 'start_allowed', 'rejections', 'first_failure'), [
+    (True, False, ['MOWER_DISABLED'], 'MOWER_DISABLED'),
+    (True, False, ['NO_DOCK'], 'NO_DOCK'),
+    (False, False, ['NAVIGATION_NOT_READY'], 'NAVIGATION_NOT_READY'),
+    (False, False, ['DRIVE_NOT_READY'], 'NAVIGATION_NOT_READY'),
+    (None, False, ['MOWER_DISABLED'], 'NAVIGATION_NOT_READY'),
+    (None, True, [], None),
+])
+def test_navigation_diagnosis_rechecks_retained_pause_reason(
+        installation, mower_map, navigation_ready, start_allowed, rejections, first_failure):
     config, data = installation
     config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
-    mission = {'at': 501, 'state': 'Paused', 'code': 'NAVIGATION_NOT_READY'}
+    mission = {'at': 501, 'state': 'Paused', 'code': 'NAVIGATION_NOT_READY',
+               'start_allowed': start_allowed, 'rejections': rejections}
+    if navigation_ready is not None:
+        mission['navigation_ready'] = navigation_ready
     observations = {'hardware': {'at': 501, 'online': True}, 'mission': mission}
-    assert assess(config, data, observations=observations, now=502)['first_failure'] == 'NAVIGATION_NOT_READY'
-    # The mission retains the last pause reason even though the start guard can
-    # already authorize a fresh command.
-    mission.update(at=503, start_allowed=True)
-    ready = assess(config, data, observations=observations, now=504)
-    assert ready['ready_to_start']
-    assert ready['first_failure'] is None
-    stale = assess(config, data, observations=observations, now=510)
+    status = assess(config, data, observations=observations, now=502)
+    assert status['ready_to_start'] == start_allowed
+    assert status['first_failure'] == first_failure
+    assert status['observations']['mission']['code'] == 'NAVIGATION_NOT_READY'
+
+    # Old and current on-disk diagnostic JSON use the same schema.
+    snapshot = data / 'run/diagnostics.json'
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(json_bytes(status))
+    assert assess(config, data, now=503)['first_failure'] == first_failure
+    stale = assess(config, data, now=510)
     assert not stale['ready_to_start']
+    assert 'NAVIGATION_NOT_READY' not in {fault['code'] for fault in stale['faults']}
 
 
 def test_report_geo_free_geometry_and_receiver_rejection(report):

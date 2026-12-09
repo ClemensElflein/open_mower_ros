@@ -85,7 +85,8 @@ class Diagnostics(Node):
     def mission(self, message):
         value = self.observe('mission', message, ('state', 'blade_off_test'))
         value.update(code=self.log_code('mission', message.reason_code), has_job=bool(message.job_id),
-                     start_allowed='StartMowing' in message.allowed_commands)
+                     start_allowed='StartMowing' in message.allowed_commands,
+                     navigation_ready=getattr(message, 'navigation_ready', None))
         # Rejections describe all possible commands, including irrelevant
         # operations. The operator status prioritizes StartMowing.
         value['rejections'] = [item.split('=', 1)[1] for item in message.command_rejections

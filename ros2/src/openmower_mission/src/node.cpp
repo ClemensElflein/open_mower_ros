@@ -625,6 +625,7 @@ MissionNode::Snapshot MissionNode::snapshot() const {
   else if (state_ == State::Docked)
     result.substate = hardware_fresh() && hardware_->charging ? "Charging" : "ContactOnly";
   const auto c = conditions();
+  result.navigation_ready = c.navigation_ready;
   if (!c.navigation_ready && (state_ == State::Ready || state_ == State::Docked)) {
     result.detail = message_for("NAVIGATION_NOT_READY");
   }

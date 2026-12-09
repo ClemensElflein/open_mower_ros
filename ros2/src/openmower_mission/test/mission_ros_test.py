@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -336,7 +337,8 @@ def stop(process):
     process.wait(timeout=6)
 
 
-def check_dock_diagnostics(fixture, directory):
+@contextmanager
+def operator_doctor(fixture, directory):
     config = directory / "mower_params.yaml"
     config.write_text("schema_version: 2\nhardware: {profile: simulation}\n")
     (directory / "map.json").write_text(fixture.get_map(None, GetMap.Response()).map_json)
@@ -346,26 +348,62 @@ def check_dock_diagnostics(fixture, directory):
     observer = subprocess.Popen([executable, "--ros-args", "-p", f"config_path:={config}",
                                  "-p", f"data_dir:={directory}"])
 
-    def read_dock_status(ready):
+    def read_state(state, nav_ready):
         status = json.loads(subprocess.check_output(doctor, timeout=5))
-        if (status["state"] == "Docked" and status["mainboard_ready"] and status["ready_to_start"] == ready):
+        mission = status["observations"].get("mission", {})
+        if (status["state"] == state and status["mainboard_ready"] and mission.get("navigation_ready") is nav_ready):
             return status
         return None
 
     try:
-        blocked = until(lambda: read_dock_status(False), "doctor reporting the docked readiness problem", timeout=6)
-        assert blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
+        yield read_state
+    finally:
+        if observer.poll() is None:
+            observer.send_signal(signal.SIGINT)
+            observer.wait(timeout=6)
+
+
+def check_dock_diagnostics(fixture, directory):
+    with operator_doctor(fixture, directory) as read_state:
+        blocked = until(lambda: read_state("Docked", False), "doctor reporting the docked readiness problem", timeout=6)
+        assert not blocked["ready_to_start"] and blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
         fault = blocked["faults"][0]
         assert "lifecycle manager" in fault["check"] and "active" in fault["recovery"], fault
         fixture.navigation_active = True
         fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
                             "acknowledged, inhibited, ready")
-        recovered = until(lambda: read_dock_status(True), "doctor confirming navigation recovery", timeout=6)
-        assert "NAVIGATION_NOT_READY" not in {fault["code"] for fault in recovered["faults"]}, recovered
-    finally:
-        if observer.poll() is None:
-            observer.send_signal(signal.SIGINT)
-            observer.wait(timeout=6)
+        recovered = until(lambda: read_state("Docked", True), "doctor confirming navigation recovery", timeout=6)
+        assert recovered["ready_to_start"] and recovered["first_failure"] is None, recovered
+
+
+def check_paused_diagnostics(fixture, directory):
+    with operator_doctor(fixture, directory) as read_state:
+        assert fixture.send("StartNavigationTest", "navigation-interruption-test").accepted
+        fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
+                            "live follow action before navigation loss")
+        fixture.navigation_active = False
+        fixture.await_state(
+            lambda state: (state.state == "Paused" and state.reason_code == "NAVIGATION_NOT_READY"
+                           and "StartMowing=NAVIGATION_NOT_READY" in state.command_rejections),
+            "paused by the inactive navigation guard",
+        )
+        blocked = until(lambda: read_state("Paused", False), "doctor reporting the paused navigation problem", timeout=6)
+        assert blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
+        receipt = fixture.send("StartMowing", "paused-nav-inactive")
+        assert not receipt.accepted and receipt.reason_code == "NAVIGATION_NOT_READY", receipt
+
+        fixture.navigation_active = True
+        fixture.await_state(
+            lambda state: (state.state == "Paused" and state.reason_code == "NAVIGATION_NOT_READY"
+                           and "StartMowing=BLADE_CONFIRMATION_UNAVAILABLE" in state.command_rejections),
+            "navigation recovered with cutting still blocked",
+        )
+        recovered = until(lambda: read_state("Paused", True), "doctor reporting the remaining blocker", timeout=6)
+        assert recovered["first_failure"] == "BLADE_CONFIRMATION_UNAVAILABLE", recovered
+        assert not recovered["ready_to_start"]
+        assert fixture.send("StartMowing", "paused-nav-inactive") == receipt
+        current = fixture.send("StartMowing", "paused-blade-unavailable")
+        assert not current.accepted and current.reason_code == "BLADE_CONFIRMATION_UNAVAILABLE", current
 
 
 def scenario(fixture, executable, chart, directory):
@@ -433,6 +471,7 @@ def scenario(fixture, executable, chart, directory):
 
         fixture.feedback_available = False
         fixture.await_state(lambda value: "StartMowing" not in value.allowed_commands, "blade unavailable")
+        check_paused_diagnostics(fixture, directory)
         blades = fixture.enabled_blade_count
         assert fixture.send("StartNavigationTest", "blade-off-test").accepted
         result = fixture.await_state(lambda value: value.reason_code == "BLADE_OFF_TEST_FINISHED", "blade-off test")
