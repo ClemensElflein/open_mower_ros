@@ -2,20 +2,14 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
-from launch_ros.actions import ComposableNodeContainer, Node, PushRosNamespace, SetParameter
-from launch_ros.descriptions import ComposableNode, ParameterFile
+from launch_ros.actions import Node, PushRosNamespace, SetParameter
+from launch_ros.descriptions import ParameterFile
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
 
-NAVIGATION_NODES = (
-    ('nav2_planner', 'nav2_planner::PlannerServer', 'planner_server'),
-    ('nav2_controller', 'nav2_controller::ControllerServer', 'controller_server'),
-    ('nav2_behaviors', 'behavior_server::BehaviorServer', 'behavior_server'),
-    ('nav2_bt_navigator', 'nav2_bt_navigator::BtNavigator', 'bt_navigator'),
-    ('opennav_docking', 'opennav_docking::DockingServer', 'docking_server'),
-)
+NAVIGATION_NODES = ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server')
 SIM_FOOTPRINT = '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
 
 
@@ -30,34 +24,21 @@ def generate_launch_description():
         param_rewrites={'footprint': LaunchConfiguration('footprint'),
                         'odom_topic': LaunchConfiguration('odom_topic')}), allow_substs=True)
     transit = PathJoinSubstitution([share, 'config', 'transit.xml'])
-    nodes = []
-    for package, plugin, name in NAVIGATION_NODES:
-        extra = [{'default_nav_to_pose_bt_xml': transit}] if name == 'bt_navigator' else []
-        nodes.append(ComposableNode(package=package, plugin=plugin, name=name,
-                                    parameters=[parameters, *extra], remappings=[('cmd_vel', cmd_vel)]))
-    nodes.append(ComposableNode(
-        package='nav2_lifecycle_manager', plugin='nav2_lifecycle_manager::LifecycleManager',
-        name='lifecycle_manager_navigation', parameters=[{
-            'autostart': False,
-            'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
-            'node_names': [name for _, _, name in NAVIGATION_NODES],
-        }]))
     actions = [
         PushRosNamespace(namespace),
         SetParameter(name='use_sim_time', value=use_sim_time),
-        # The lifecycle bonds and the navigator's new BT clients share a DDS participant.
-        # Isolated executors let planner and controller callbacks run while the navigator activates.
-        ComposableNodeContainer(
-            name='navigation_container', namespace='', package='rclcpp_components',
-            executable='component_container',
-            arguments=['--isolated', '--executor-type', 'single-threaded'],
-            # Nav2 constructs the local/global costmap child nodes itself. They read the
-            # full file from process arguments, outside their parent's component parameters.
-            parameters=[parameters], composable_node_descriptions=nodes, output='screen'),
+        Node(
+            package='openmower_navigation', executable='navigation_host', output='screen',
+            parameters=[parameters, {
+                'node_names': list(NAVIGATION_NODES),
+                'autostart': False,
+                'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
+                'default_nav_to_pose_bt_xml': transit,
+            }], remappings=[('cmd_vel', cmd_vel)]),
     ]
     actions.append(Node(package='openmower_navigation', executable='activate_navigation',
                         condition=IfCondition(autostart), output='screen', parameters=[{
-                            'managed_nodes': [name for _, _, name in NAVIGATION_NODES],
+                            'managed_nodes': list(NAVIGATION_NODES),
                             'odom_topic': LaunchConfiguration('odom_topic'),
                         }]))
     return LaunchDescription([

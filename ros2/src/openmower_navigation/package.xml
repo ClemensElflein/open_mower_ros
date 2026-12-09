@@ -12,24 +12,24 @@
   <depend>opennav_docking_core</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>
+  <depend>std_srvs</depend>
   <depend>tf2</depend>
   <depend>tf2_geometry_msgs</depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>lifecycle_msgs</exec_depend>
-  <exec_depend>nav2_msgs</exec_depend>
+  <depend>nav2_msgs</depend>
   <exec_depend>nav_msgs</exec_depend>
   <exec_depend>rclpy</exec_depend>
-  <exec_depend>rclcpp_components</exec_depend>
   <exec_depend>tf2_ros_py</exec_depend>
-  <exec_depend>nav2_behaviors</exec_depend>
-  <exec_depend>nav2_bt_navigator</exec_depend>
+  <depend>nav2_behaviors</depend>
+  <depend>nav2_bt_navigator</depend>
   <exec_depend>nav2_common</exec_depend>
-  <exec_depend>nav2_controller</exec_depend>
-  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <depend>nav2_controller</depend>
+  <depend>nav2_lifecycle_manager</depend>
   <exec_depend>nav2_navfn_planner</exec_depend>
-  <exec_depend>nav2_planner</exec_depend>
+  <depend>nav2_planner</depend>
   <exec_depend>nav2_regulated_pure_pursuit_controller</exec_depend>
-  <exec_depend>opennav_docking</exec_depend>
+  <depend>opennav_docking</depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

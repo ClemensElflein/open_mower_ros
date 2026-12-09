@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <chrono>
+#include <csignal>
+#include <exception>
+#include <memory>
+#include <pthread.h>
+#include <thread>
+#include <vector>
+
+#include "nav2_behaviors/behavior_server.hpp"
+#include "nav2_bt_navigator/bt_navigator.hpp"
+#include "nav2_controller/controller_server.hpp"
+#include "nav2_lifecycle_manager/lifecycle_manager.hpp"
+#include "nav2_msgs/srv/manage_lifecycle_nodes.hpp"
+#include "nav2_planner/planner_server.hpp"
+#include "nav2_ros_common/node_thread.hpp"
+#include "opennav_docking/docking_server.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "std_srvs/srv/trigger.hpp"
+
+namespace
+{
+using namespace std::chrono_literals;
+using Manage = nav2_msgs::srv::ManageLifecycleNodes;
+
+void stop_navigation()
+{
+  const auto node = std::make_shared<rclcpp::Node>("navigation_shutdown");
+  const auto is_active = node->create_client<std_srvs::srv::Trigger>(
+    "lifecycle_manager_navigation/is_active");
+  if (!is_active->wait_for_service(250ms)) {
+    return;
+  }
+  auto active = is_active->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+  if (rclcpp::spin_until_future_complete(node, active, 500ms) != rclcpp::FutureReturnCode::SUCCESS ||
+    !active.get()->success)
+  {
+    return;
+  }
+  const auto manage = node->create_client<Manage>("lifecycle_manager_navigation/manage_nodes");
+  if (!manage->wait_for_service(250ms)) {
+    return;
+  }
+  auto request = std::make_shared<Manage::Request>();
+  request->command = Manage::Request::SHUTDOWN;
+  auto stopped = manage->async_send_request(request);
+  if (rclcpp::spin_until_future_complete(node, stopped, 2500ms) != rclcpp::FutureReturnCode::SUCCESS ||
+    !stopped.get()->success)
+  {
+    RCLCPP_WARN(node->get_logger(), "Nav2 did not confirm lifecycle shutdown.");
+  }
+}
+
+int serve_navigation(const sigset_t & signals)
+{
+  const auto planner = std::make_shared<nav2_planner::PlannerServer>();
+  const auto controller = std::make_shared<nav2_controller::ControllerServer>();
+  const auto behavior = std::make_shared<behavior_server::BehaviorServer>();
+  const auto navigator = std::make_shared<nav2_bt_navigator::BtNavigator>();
+  const auto dock = std::make_shared<opennav_docking::DockingServer>();
+  const auto manager = std::make_shared<nav2_lifecycle_manager::LifecycleManager>(
+    rclcpp::NodeOptions().arguments({"--ros-args", "-r", "__node:=lifecycle_manager_navigation"}));
+  std::vector<std::unique_ptr<nav2::NodeThread>> workers;
+  for (const auto & node : {
+      planner->get_node_base_interface(), controller->get_node_base_interface(),
+      behavior->get_node_base_interface(), navigator->get_node_base_interface(),
+      dock->get_node_base_interface(), manager->get_node_base_interface()})
+  {
+    auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    executor->add_node(node);
+    workers.push_back(std::make_unique<nav2::NodeThread>(executor));
+    // Avoid cancelling a worker before its executor has entered spin().
+    while (!executor->is_spinning()) {
+      std::this_thread::yield();
+    }
+  }
+  int received;
+  const int status = sigwait(&signals, &received);
+  if (status == 0) {
+    stop_navigation();
+  }
+  workers.clear();
+  // Nav2's pre-shutdown callbacks reference the live node objects.
+  rclcpp::shutdown();
+  return status == 0 ? 0 : 1;
+}
+}  // namespace
+
+int main(int argc, char ** argv)
+{
+  // Stop navigation in order before ROS runs the node pre-shutdown callbacks.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
+    return 1;
+  }
+  rclcpp::init(argc, argv, rclcpp::InitOptions{}, rclcpp::SignalHandlerOptions::None);
+  int result = 1;
+  try {
+    result = serve_navigation(signals);
+  } catch (const std::exception & error) {
+    RCLCPP_ERROR(rclcpp::get_logger("navigation_host"), "%s", error.what());
+  }
+  return result;
+}

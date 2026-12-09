@@ -42,10 +42,7 @@ setsid ros2 run openmower_coverage coverage_server --ros-args \
     -p "provider_action:=coverage/providers/$provider" >coverage.log 2>&1 &
 pids+=("$!")
 arguments=()
-if [[ $provider == slic3r ]]; then
-    setsid ros2 launch openmower_navigation navigation.launch.py >nav.log 2>&1 &
-    pids+=("$!")
-else
+if [[ $provider != slic3r ]]; then
     arguments+=(--coverage-only)
 fi
 timeout 110 python3 "$script_dir/smoke_navigation.py" --provider "$provider" "${arguments[@]}"

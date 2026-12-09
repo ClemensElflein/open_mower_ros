@@ -1,6 +1,7 @@
 """Exercise the vector map, DDS coverage provider and local Nav2 plant."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -188,6 +189,29 @@ def assert_costmaps(node, namespace, footprint, padding, inflation):
     print(f'Verified {namespace or "/"} costmap footprints, padding, frames and plugins', flush=True)
 
 
+@contextmanager
+def navigation_launch(log_path, *arguments):
+    with log_path.open('wb') as log:
+        command = ['ros2', 'launch', 'openmower_navigation', 'navigation.launch.py', *arguments]
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    observed = False
+    try:
+        yield
+        observed = True
+    finally:
+        signalled = proc.poll() is None
+        if signalled:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+        if observed:
+            assert signalled and proc.returncode == 0, f'Navigation launch did not stop cleanly. See {log_path}.'
+            assert '[navigation_host-1]: process has finished cleanly' in log_path.read_text(), log_path
+
+
 def verify_namespaced_costmaps(node):
     namespace = '/alternate_nav'
     footprint = [[0.34, 0.21], [0.34, -0.21], [-0.27, -0.21], [-0.27, 0.21]]
@@ -200,26 +224,14 @@ def verify_namespaced_costmaps(node):
         params['inflation_layer']['inflation_radius'] = radius
     params_file = FilePath('namespace-costmaps.yaml').resolve()
     params_file.write_text(yaml.safe_dump(config))
-    with open('namespace-nav.log', 'wb') as log:
-        command = ['ros2', 'launch', 'openmower_navigation', 'navigation.launch.py',
-                   f'namespace:={namespace}', 'autostart:=false', f'params_file:={params_file}',
-                   f'footprint:={json.dumps(footprint)}']
-        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    try:
+    with navigation_launch(FilePath('namespace-nav.log'), f'namespace:={namespace}', 'autostart:=false',
+                           f'params_file:={params_file}', f'footprint:={json.dumps(footprint)}'):
         manager = f'{namespace}/lifecycle_manager_navigation/manage_nodes'
         assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
             command=ManageLifecycleNodes.Request.CONFIGURE)).success
         assert_costmaps(node, namespace, footprint, padding, inflation)
         assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
             command=ManageLifecycleNodes.Request.CLEANUP)).success
-    finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGINT)
-            try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=3)
 
 
 def smoke(node, provider, coverage_only=False):
@@ -326,7 +338,11 @@ if __name__ == '__main__':
     rclpy.init()
     node = Plant()
     try:
-        smoke(node, args.provider, args.coverage_only)
+        if args.coverage_only:
+            smoke(node, args.provider, True)
+        else:
+            with navigation_launch(FilePath('nav.log')):
+                smoke(node, args.provider)
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
