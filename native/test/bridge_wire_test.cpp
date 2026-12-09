@@ -78,6 +78,7 @@ struct Fixture {
   Tty board, left, right, blade, gps;
   CobsFrames ll_frames, left_frames, right_frames, blade_frames;
   unsigned ll_beats{};
+  ll_high_level_state panel_state{};
   double l{}, r{}, m{};
   uint32_t lt{}, rt{}, sequence{};
   bool board_live{true}, right_live{true};
@@ -95,6 +96,8 @@ struct Fixture {
   void step() {
     for (const auto& frame : ll_frames.consume(board.read())) {
       if (frame[0] == PACKET_ID_LL_HEARTBEAT) ++ll_beats;
+      if (frame[0] == PACKET_ID_LL_HIGH_LEVEL_STATE && frame.size() == sizeof(panel_state))
+        std::memcpy(&panel_state, frame.data(), sizeof(panel_state));
       if (frame[0] == PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ) {
         auto bytes = frame;
         bytes[0] = PACKET_ID_LL_HIGH_LEVEL_CONFIG_RSP;
@@ -364,6 +367,10 @@ void run(const char* executable) {
     };
     require(until([&] { return emergency.reason == 0 && gps.connected; }, 5s, true, false), "bridge services did not become ready");
     require(fixture.ll_beats >= 4, "board did not receive zero-output heartbeats");
+    const auto panel_mode = HighLevelStatus::AUTONOMOUS;
+    require(panel.SendStateID(panel_mode) && panel.SendGpsQuality(0.75F), "panel wire request failed");
+    require(until([&] { return fixture.panel_state.current_mode == static_cast<uint8_t>(panel_mode) &&
+        fixture.panel_state.gps_quality == 75; }, 500ms, true, false), "panel mode and GPS quality did not reach V1 board");
     const auto button = [&](uint8_t id, uint8_t duration) {
       fixture.board.send(encode_packet(ll_ui_event{PACKET_ID_LL_UI_EVENT, id, duration, 0}));
     };

@@ -1,4 +1,4 @@
-"""Verify V2 live GGA and hardware telemetry through an isolated wire emulator."""
+"""Verify firmware telemetry and live GGA on isolated loopback."""
 
 import argparse
 import contextlib
@@ -74,7 +74,15 @@ def position(sentence):
     return coordinate(fields[2], fields[3], 2), coordinate(fields[4], fields[5], 3), float(fields[9])
 
 
-def test(profile, wire, comms, ntrip, path):
+def wait(predicate, node, proc, path, seconds=17):
+    until = time.monotonic() + seconds
+    while not predicate() and time.monotonic() < until:
+        assert proc.poll() is None, f"Firmware test process exited. Logs in {path}"
+        rclpy.spin_once(node, timeout_sec=0.04)
+    assert predicate(), f"Did not receive expected wire data. Logs in {path}"
+
+
+def test_v2(profile, wire, comms, ntrip, path):
     absolute = profile == "absolute"
     with contextlib.ExitStack() as stack:
         node = rclpy.create_node(f"v2_{profile}_observer")
@@ -107,22 +115,16 @@ def test(profile, wire, comms, ntrip, path):
             "emergency_latch_file": path / "latch",
         }), path / f"{profile}-comms.log")
 
-        def wait(predicate, seconds=17):
-            until = time.monotonic() + seconds
-            while not predicate() and time.monotonic() < until:
-                assert supervisor.poll() is None, "mower_comms exited"
-                rclpy.spin_once(node, timeout_sec=0.04)
-            assert predicate(), f"V2 {profile} did not receive expected wire data. Logs in {path}"
-
-        wait(lambda: telemetry and telemetry[-1].left_esc.status_valid and
-             telemetry[-1].right_esc.status_valid and telemetry[-1].charger.available)
+        await_wire = functools.partial(wait, node=node, proc=supervisor, path=path)
+        await_wire(lambda: telemetry and telemetry[-1].left_esc.status_valid and
+                   telemetry[-1].right_esc.status_valid and telemetry[-1].charger.available)
         msg = telemetry[-1]
         assert math.isnan(msg.left_esc.rpm) and not msg.left_esc.ticks_valid
         assert msg.mower_esc.running_valid and not msg.mower_esc.running and msg.mower_esc.rpm == 0.0
         assert msg.charger.battery_voltage > 0 and math.isnan(msg.charger.charger_input_current)
         assert not msg.bms.available and math.isnan(msg.bms.voltage)
         if absolute:
-            wait(lambda: bool(fixes and headings and any(gga)))
+            await_wire(lambda: bool(fixes and headings and any(gga)))
             heading = headings[-1]
             assert heading.header.frame_id == "map"
             assert any(row.header.stamp == heading.header.stamp for row in fixes)
@@ -132,14 +134,46 @@ def test(profile, wire, comms, ntrip, path):
             assert math.isclose(heading.variance_rad2, 0.03 ** 2)
             assert position(next(row for row in gga if row)) == (50.0, 12.0, 0.0)
         else:
-            wait(lambda: bool(uplink))
+            await_wire(lambda: bool(uplink))
             lat, lon, alt = position(uplink[0])
             assert 50.00010 < lat < 50.00012 and 9.00068 < lon < 9.00072 and alt == 130.0, uplink
             assert not headings
         os.killpg(firmware.pid, signal.SIGINT)
         firmware.wait(timeout=5)
-        wait(lambda: not telemetry[-1].left_esc.status_valid and not telemetry[-1].charger.available, 7)
+        await_wire(lambda: not telemetry[-1].left_esc.status_valid and not telemetry[-1].charger.available, seconds=7)
         assert math.isnan(telemetry[-1].mower_esc.rpm) and math.isnan(telemetry[-1].charger.battery_voltage)
+
+
+def test_v1(serial, bridge, comms, path):
+    with contextlib.ExitStack() as stack:
+        node = rclpy.create_node("v1_telemetry_observer")
+        stack.callback(node.destroy_node)
+        telemetry = []
+        node.create_subscription(
+            HardwareTelemetry, "hardware/telemetry", telemetry.append,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        config = path / "v1-bridge.conf"
+        fixture = child(stack, serial + args({"bridge_config": config}), path / "v1-firmware.log")
+        wait(lambda: "V1_SERIAL_READY" in (path / "v1-firmware.log").read_text(),
+             node, fixture, path, seconds=8)
+        native = child(stack, [bridge, "--config", str(config)], path / "v1-bridge.log")
+        supervisor = child(stack, comms + args({
+            "profile": "v1", "enable_gps": "true", "wheel_distance_m": 0.376, "wheel_ticks_per_m": 1600.0,
+            "emergency_latch_file": path / "v1-latch",
+        }), path / "v1-comms.log")
+        wait(lambda: telemetry and telemetry[-1].left_esc.fault_valid and telemetry[-1].right_esc.fault_valid and
+             telemetry[-1].mower_esc.running_valid and telemetry[-1].charger.available, node, supervisor, path)
+        msg = telemetry[-1]
+        assert msg.left_esc.ticks_valid and msg.right_esc.ticks_valid
+        assert msg.left_esc.temperature_motor > 0 and math.isnan(msg.left_esc.rpm)
+        assert msg.mower_esc.rpm == 0.0 and not msg.mower_esc.running
+        assert msg.charger.battery_voltage_adc > 0 and math.isnan(msg.charger.battery_voltage)
+        assert not msg.bms.available and math.isnan(msg.bms.voltage)
+        os.killpg(native.pid, signal.SIGINT)
+        native.wait(timeout=5)
+        wait(lambda: not telemetry[-1].left_esc.status_valid and not telemetry[-1].charger.available,
+             node, supervisor, path, seconds=7)
 
 
 def main():
@@ -147,19 +181,24 @@ def main():
     parser.add_argument("--wire")
     parser.add_argument("--comms")
     parser.add_argument("--ntrip")
+    parser.add_argument("--serial")
+    parser.add_argument("--bridge")
     parser.add_argument("--artifacts", type=Path)
     opt = parser.parse_args()
     wire = [opt.wire] if opt.wire else ["ros2", "run", "openmower_simulation", "wire_emulator"]
     comms = [opt.comms] if opt.comms else ["ros2", "run", "mower_comms", "mower_comms"]
     ntrip = [opt.ntrip] if opt.ntrip else ["ros2", "run", "openmower_ntrip", "ntrip_node"]
+    serial = [opt.serial] if opt.serial else ["ros2", "run", "openmower_simulation", "serial_emulator"]
     if opt.artifacts:
         opt.artifacts.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(prefix="v2-telemetry-", dir=opt.artifacts))
     rclpy.init()
     try:
         for mode in ("absolute", "local"):
-            test(mode, wire, comms, ntrip, path)
-        print(f"V2 absolute heading, local-XY GGA to caster, and typed ESC/charger availability verified. Logs in {path}")
+            test_v2(mode, wire, comms, ntrip, path)
+        if opt.bridge:
+            test_v1(serial, opt.bridge, comms, path)
+        print(f"Firmware telemetry and live GGA verified. Logs in {path}")
     finally:
         rclpy.shutdown()
 
