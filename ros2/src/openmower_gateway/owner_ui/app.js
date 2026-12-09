@@ -55,6 +55,30 @@ async function run(action) {
   }
 }
 
+export function settingsActivation(view, names = Object.keys(view.fields)) {
+  const pending = new Set();
+  const effective = view.effective_values ?? {};
+  for (const name of names) {
+    const field = view.fields[name];
+    if (!field || field.reason_code === 'NODE_OVERRIDE') continue;
+    if (!Object.hasOwn(effective, name)) {
+      pending.add('unavailable');
+    } else if (effective[name] !== view.values[name]) {
+      pending.add(field.apply_mode);
+    }
+  }
+  const notes = [];
+  if (pending.has('idle')) {
+    notes.push(pending.size === 1 ? 'Apply them while idle.' : 'Apply the live changes while idle.');
+  }
+  if (pending.has('restart')) notes.push('Restart the mower to load the restart-only changes.');
+  if (pending.has('unavailable')) {
+    notes.push(view.effective_values ? 'Some current mission values are unavailable.'
+                                     : 'Current mission values are unavailable.');
+  }
+  return notes;
+}
+
 function renderSettings(showSaved) {
   $('fields').replaceChildren();
   for (const [name, field] of Object.entries(settings.fields)) {
@@ -87,13 +111,10 @@ function renderSettings(showSaved) {
     label.append(note);
     $('fields').append(label);
   }
-  if (!settings.effective_values) {
-    $('settings-state').textContent = 'Live mission values are unavailable. Saved values are shown.';
-  } else if (settings.requires_restart) {
-    $('settings-state').textContent = 'Live settings differ from saved settings. A restart reloads the saved values.';
-  } else {
-    $('settings-state').textContent = 'Available live values match saved settings.';
-  }
+  const notes = settingsActivation(settings);
+  $('settings-state').textContent = !settings.effective_values
+    ? 'Live mission values are unavailable. Saved values are shown.'
+    : notes.join(' ') || 'Available live values match saved settings.';
 }
 
 async function loadSettings(showSaved = false) {
@@ -242,10 +263,9 @@ $('settings-apply').addEventListener('click', () => run(async () => {
 $('settings-save').addEventListener('click', () => run(async () => {
   const patch = edits();
   if (!patch) return;
-  const answer = await rpc('params.save', patch);
+  await rpc('params.save', patch);
   await loadSettings(true);
-  feedback(answer.requires_restart === false ? 'Settings saved to the mower.'
-                                             : 'Settings saved. Restart the mower to load saved values.');
+  feedback(['Settings saved to the mower.', ...settingsActivation(settings, Object.keys(patch.params))].join(' '));
 }));
 
 $('settings-rollback').addEventListener('click', () => run(async () => {
