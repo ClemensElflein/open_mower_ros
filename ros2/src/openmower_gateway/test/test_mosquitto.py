@@ -490,6 +490,21 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         local.rpc('position.history', 'track', {'job_id': 'test-job'})
         assert reply(local, 'track')['result']['segments'][0]['points'][0] == [2.0, 4.0]
 
+        fixture.state, fixture.allowed, fixture.revision = 'Ready', ['StartNavigationTest'], 44
+        test_action = 'mower_logic:idle/start_navigation_test'
+        message(local, 'actions/json', lambda msg: any(row['action_id'] == test_action and row['enabled']
+                                                       for row in json.loads(msg.payload)))
+        local.send('action', test_action)
+        spin_until(lambda: fixture.commands[-1].command == 'StartNavigationTest')
+        fixture.state, fixture.allowed, fixture.revision = 'Transit', ['Dock', 'Pause'], 45
+        fixture.blade_off = True
+        test_state = json.loads(message(local, 'robot_state/json', lambda msg: json.loads(msg.payload)[
+            'current_state'] == 'NAVIGATION_TEST').payload)
+        assert test_state['blade_off_test'] == 1 and test_state['current_area'] == 0
+        snapshot = json.loads(message(local, 'mission/state/json', lambda msg: (json.loads(msg.payload)[
+            'mission'] or {}).get('blade_off_test') is True).payload)
+        assert snapshot['mission']['state'] == 'Transit' and snapshot['mission']['current_area'] == 0
+
         spin_until(fixture.register.service_is_ready)
         result = fixture.register.call_async(RegisterMethods.Request(node_id='fixture', methods=['fixture.echo']))
         spin_until(result.done)
@@ -521,7 +536,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert json.loads(offline.payload)['current_state'] == 'UNKNOWN'
         owner.rpc('mission.command', 'stale', {'command': 'StartMowing'})
         assert reply(owner, 'stale')['error']['data']['reason_code'] == 'MISSION_UNAVAILABLE'
-        assert len(fixture.commands) == 3
+        assert len(fixture.commands) == 4
     finally:
         gateway.close()
         fixture.action.destroy()
