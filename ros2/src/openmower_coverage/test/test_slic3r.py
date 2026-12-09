@@ -1,0 +1,27 @@
+import os
+import time
+from dataclasses import replace
+
+import pytest
+from shapely.geometry import Polygon
+
+from openmower_coverage.geometry import validate_path
+from openmower_coverage.planners import plan_slic3r, sample_line
+from test_coverage import HOLE, OUTLINE, SETTINGS, samples
+
+
+@pytest.mark.parametrize('fill_type', [0, 1])
+def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
+    worker = os.environ.get('OPENMOWER_SLIC3R_WORKER')
+    if not worker:
+        pytest.skip('set OPENMOWER_SLIC3R_WORKER to a built slic3r_paths executable')
+    settings = replace(SETTINGS, fill_type=fill_type, outline_count=2, overlap_count=1,
+                       skip_area=False, skip_holes=False)
+    args = (worker, OUTLINE, [HOLE], settings, lambda: False, time.monotonic() + 10)
+    plan = plan_slic3r(*args)
+    assert len(plan) > 5
+    assert plan[0][0] == plan[0][-1]
+    assert plan[1][0] == plan[1][-1]
+    assert plan_slic3r(*args) == plan
+    for path in plan:
+        validate_path(samples(sample_line(path)), Polygon(OUTLINE, [HOLE]), settings.clearance, 1, settings)

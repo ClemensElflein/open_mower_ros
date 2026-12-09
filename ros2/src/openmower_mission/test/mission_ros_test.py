@@ -1,0 +1,323 @@
+"""Exercise the mission executable against ROS action servers and a simulated command receiver."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamped
+from nav2_msgs.action import FollowPath, NavigateToPose
+from openmower_interfaces.action import PlanCoverage
+from openmower_interfaces.msg import ActuatorCommand, CoverageSegment, HardwareStatus, LocalizationStatus, MissionState
+from openmower_interfaces.srv import AcknowledgeEmergency, GetMap, MissionCommand
+import rclpy
+from rclpy.action import ActionServer, CancelResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from std_msgs.msg import Bool
+
+
+def until(predicate, description, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if result := predicate():
+            return result
+        time.sleep(0.01)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+class Fixture(Node):
+    dock = -0.5
+    approach = -0.9
+    samples = [-0.25, 0.0, 0.25, 0.5]
+
+    def __init__(self):
+        super().__init__("mission_ros_test")
+        self.x = self.dock
+        self.last = time.monotonic()
+        self.command_received = 0.0
+        self.output = ActuatorCommand()
+        self.state = MissionState()
+        self.events = []
+        self.feedback_available = True
+        self.gnss_enabled = True
+        self.emergency_active = True
+        self.emergency_latched = True
+        self.cut_starts = []
+        self.enabled_blade_count = 0
+        self.enabled_drive_count = 0
+        group = ReentrantCallbackGroup()
+        self.io = (
+            self.create_subscription(ActuatorCommand, "hardware/command", self.receive, 10),
+            self.create_subscription(MissionState, "mission/state", self.receive_state, 10),
+            self.create_subscription(MissionState, "mission/transitions", self.events.append, 100),
+            self.create_subscription(Bool, "localization/use_gnss", self.set_gnss,
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
+        )
+        self.hardware_pub = self.create_publisher(HardwareStatus, "hardware/status", qos_profile_sensor_data)
+        self.localization_pub = self.create_publisher(LocalizationStatus, "localization/status", qos_profile_sensor_data)
+        self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, "localization/pose", qos_profile_sensor_data)
+        self.velocity_pub = self.create_publisher(TwistStamped, "cmd_vel", qos_profile_sensor_data)
+        self.command_client = self.create_client(MissionCommand, "mission/command")
+        self.fixture_services = (
+            self.create_service(GetMap, "map/get", self.get_map, callback_group=group),
+            self.create_service(AcknowledgeEmergency, "hardware/acknowledge", self.acknowledge, callback_group=group),
+        )
+        self.servers = [
+            ActionServer(self, kind, name, execute, callback_group=group,
+                         cancel_callback=lambda _: CancelResponse.ACCEPT)
+            for kind, name, execute in (
+                (NavigateToPose, "navigate_to_pose", self.navigate),
+                (FollowPath, "follow_path", self.follow),
+                (PlanCoverage, "coverage/plan", self.coverage),
+            )
+        ]
+        self.timer = self.create_timer(0.025, self.plant)
+
+    def receive(self, message):
+        self.output = message
+        self.command_received = time.monotonic()
+        self.enabled_blade_count += message.enable_blade
+        self.enabled_drive_count += message.enable_drive
+
+    def set_gnss(self, message):
+        self.gnss_enabled = message.data
+
+    def receive_state(self, message):
+        self.state = message
+
+    def pose(self, x, stamp=None):
+        msg = PoseStamped()
+        msg.header.stamp = stamp if stamp is not None else self.get_clock().now().to_msg()
+        msg.header.frame_id = "map"
+        msg.pose.position.x = x
+        msg.pose.orientation.w = 1.0
+        return msg
+
+    def plant(self):
+        current = time.monotonic()
+        active = current - self.command_received < 0.2 and not self.emergency_active and not self.emergency_latched
+        if active and self.output.enable_drive:
+            self.x += min(0.04, current - self.last) * self.output.twist.linear.x
+        self.last = current
+        pose = self.pose(self.x)
+        location = PoseWithCovarianceStamped()
+        location.header = pose.header
+        location.pose.pose = pose.pose
+        self.pose_pub.publish(location)
+        dock_contact = abs(self.x - self.dock) < 0.024
+        status = LocalizationStatus(position_valid=self.gnss_enabled, heading_valid=self.gnss_enabled,
+                                    odometry_valid=True, dock_pose_valid=dock_contact, gnss_enabled=self.gnss_enabled)
+        status.header = location.header
+        self.localization_pub.publish(status)
+        hardware = HardwareStatus(session_id="test-hardware", profile="test", online=True, emergency_known=True,
+                                  emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
+                                  drive_ready=True, blade_feedback_valid=self.feedback_available,
+                                  blade_rpm=950.0 if active and self.output.enable_blade else 0.0,
+                                  dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact)
+        hardware.header.stamp = pose.header.stamp
+        self.hardware_pub.publish(hardware)
+
+    def get_map(self, _request, reply):
+        reply.success = True
+        reply.revision = "fixture-map-v1"
+        outline = [{"x": x, "y": y} for x, y in [(-2, -2), (2, -2), (2, 2), (-2, 2)]]
+        reply.map_json = json.dumps({
+            "areas": [{"id": "lawn", "properties": {"type": "mow"}, "outline": outline}],
+            "docking_stations": [{"id": "dock", "position": {"x": self.dock, "y": 0.0},
+                                  "approach_position": {"x": self.approach, "y": 0.0}, "heading": 0.0}],
+        })
+        return reply
+
+    def acknowledge(self, request, reply):
+        reply.accepted = request.session_id == "test-hardware" and not self.emergency_active
+        if reply.accepted:
+            self.emergency_latched = False
+        return reply
+
+    def coverage(self, goal):
+        request = goal.request
+        assert request.area_id == "lawn" and request.map_revision == "fixture-map-v1" and not request.preview_only
+        segment = CoverageSegment(id="path-0", kind=CoverageSegment.CUT, direction=CoverageSegment.FORWARD)
+        segment.path.header.frame_id = "map"
+        segment.path.poses = [self.pose(x) for x in self.samples]
+        segment.sample_ids = [f"sample-{i}" for i in range(len(self.samples))]
+        goal.succeed()
+        return PlanCoverage.Result(success=True, plan_id="plan:fixture", provider="fixture", provider_version="1",
+                                   segments=[segment])
+
+    def navigate(self, goal):
+        return self.drive(goal, [goal.request.pose.pose.position.x], NavigateToPose)
+
+    def follow(self, goal):
+        samples = [pose.pose.position.x for pose in goal.request.path.poses]
+        if goal.request.goal_checker_id == "cut_goal_checker":
+            self.cut_starts.append(samples[0])
+        return self.drive(goal, samples, FollowPath)
+
+    def drive(self, goal, samples, action):
+        end = time.monotonic() + 10.0
+        target = samples[-1]
+        while time.monotonic() < end:
+            if goal.is_cancel_requested:
+                # The command receiver must stop before the action acknowledges
+                # cancellation, even when the previous source keeps publishing.
+                for _ in range(10):
+                    self.velocity(0.4)
+                    time.sleep(0.025)
+                goal.canceled()
+                return action.Result()
+            distance = target - self.x
+            if action is FollowPath:
+                feedback = FollowPath.Feedback()
+                tracking = feedback.tracking_feedback
+                tracking.robot_pose = self.pose(self.x)
+                tracking.header = tracking.robot_pose.header
+                if samples[0] < target:
+                    tracking.current_path_index = max(
+                        (i for i in range(len(samples) - 1) if self.x >= samples[i]), default=0)
+                goal.publish_feedback(feedback)
+            if abs(distance) < 0.016:
+                self.velocity(0.0)
+                time.sleep(0.05)
+                goal.succeed()
+                return action.Result()
+            self.velocity(max(-0.4, min(0.4, distance * 10)))
+            time.sleep(0.025)
+        goal.abort()
+        return action.Result(error_msg="fixture drive timed out")
+
+    def velocity(self, speed):
+        cmd = TwistStamped()
+        cmd.header.frame_id = "base_link"
+        cmd.header.stamp = self.get_clock().now().to_msg()
+        cmd.twist.linear.x = speed
+        self.velocity_pub.publish(cmd)
+
+    def send(self, command, request_id):
+        request = MissionCommand.Request(command=command, request_id=request_id)
+        future = self.command_client.call_async(request)
+        until(future.done, command)
+        return future.result()
+
+    def await_state(self, predicate, description, timeout=15):
+        try:
+            return until(lambda: predicate(self.state) and self.state, description, timeout)
+        except AssertionError as error:
+            recent = [(event.state, event.reason_code, event.detail) for event in self.events[-10:]]
+            raise AssertionError(f"{error}. Recent events {recent}; current {self.state}") from error
+
+
+def stop(process):
+    if process.poll() is not None:
+        raise AssertionError(f"mission exited unexpectedly with status {process.returncode}")
+    process.terminate()
+    process.wait(timeout=6)
+
+
+def scenario(fixture, executable, chart, directory):
+    checkpoint = str(directory / "job.checkpoint")
+    command = [executable, "--ros-args", "-p", f"checkpoint_path:={checkpoint}", "-p", f"chart_path:={chart}",
+               "-p", "publish_yasmin_viewer:=false", "-p", "dock_settle_seconds:=0.20", "-p", "enable_mower:=true"]
+    process = subprocess.Popen(command)
+    try:
+        until(fixture.command_client.service_is_ready, "mission services")
+        fixture.await_state(lambda value: value.state == "Emergency", "startup emergency")
+        assert not fixture.send("AcknowledgeEmergency", "active-cause").accepted
+        fixture.emergency_active = False
+        fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "cause clear")
+        assert fixture.send("AcknowledgeEmergency", "acknowledgement").accepted
+        fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
+                            "acknowledged, inhibited, ready")
+        for _ in range(10):
+            fixture.velocity(0.4)
+            time.sleep(0.02)
+        assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+
+        request = fixture.send("StartMowing", "initial-start")
+        assert request.accepted, request
+        fixture.await_state(lambda value: value.state == "Cutting" and value.confirmed_index >= 1,
+                            "first contiguous cut")
+        assert fixture.send("Pause", "pause").accepted
+        until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade, "inhibited permits")
+        between = fixture.send("Resume", "resume-while-cancelling")
+        assert not between.accepted and between.reason_code == "PREVIOUS_GOAL_NOT_IDLE", between
+        original = fixture.await_state(lambda value: value.state == "Paused" and "Resume" in value.allowed_commands,
+                                       "terminal cancellation")
+        assert original.confirmed_index == 1
+        stop(process)
+        process = subprocess.Popen(command)
+        restored = fixture.await_state(
+            lambda value: value.session_id != original.session_id and value.state == "Paused"
+            and "Resume" in value.allowed_commands, "restored paused job")
+        assert restored.job_id == original.job_id and restored.confirmed_index == original.confirmed_index
+
+        replay = fixture.send("StartMowing", "initial-start")
+        assert replay.accepted and replay.revision == request.revision
+        assert fixture.state.state == "Paused", "Replayed command restarted motion."
+        assert fixture.send("Resume", "resume").accepted
+        fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+                            "verified cut, return and charging")
+        assert fixture.cut_starts == [-0.25, 0.0], fixture.cut_starts
+        assert any(event.reason_code == "JOB_VERIFIED_COMPLETE" for event in fixture.events)
+
+        fixture.feedback_available = False
+        fixture.await_state(lambda value: "StartMowing" not in value.allowed_commands, "blade unavailable")
+        blades = fixture.enabled_blade_count
+        assert fixture.send("StartNavigationTest", "blade-off-test").accepted
+        result = fixture.await_state(lambda value: value.reason_code == "BLADE_OFF_TEST_FINISHED", "blade-off test")
+        assert not result.job_id and not result.confirmed_index
+        assert fixture.enabled_blade_count == blades
+
+        assert fixture.send("StartNavigationTest", "dock-preempted-test").accepted
+        fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
+                            "live follow action before preemption")
+        assert fixture.send("Dock", "dock-active-test").accepted
+        until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade,
+              "preemption inhibited permits")
+        fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+                            "dock after terminal cancellation")
+        assert any(event.reason_code == "DOCK_REQUESTED" for event in fixture.events)
+
+        assert fixture.send("StartNavigationTest", "interrupted-blade-off-test").accepted
+        fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
+                            "live follow action before process restart")
+        previous_session = fixture.state.session_id
+        stop(process)
+        process = subprocess.Popen(command)
+        fixture.await_state(lambda value: value.session_id != previous_session and value.state == "Paused"
+                            and value.reason_code == "PREVIOUS_ACTION_IDLE", "restored action cancellation")
+        assert fixture.enabled_blade_count == blades
+    finally:
+        if process.poll() is None:
+            stop(process)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("chart", type=Path)
+    args = parser.parse_args()
+    rclpy.init()
+    fixture = Fixture()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(fixture)
+    worker = threading.Thread(target=executor.spin)
+    worker.start()
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            scenario(fixture, args.executable, args.chart, Path(directory))
+    finally:
+        executor.shutdown()
+        worker.join(timeout=5)
+        fixture.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

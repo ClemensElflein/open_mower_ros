@@ -1,0 +1,118 @@
+#include <unistd.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+
+#include "openmower_mission/checkpoint.hpp"
+#include "openmower_mission/mission.hpp"
+#include "openmower_mission/progress.hpp"
+
+using namespace openmower_mission;
+using namespace std::chrono_literals;
+
+namespace {
+void require(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+}  // namespace
+
+int main() {
+  Conditions c;
+  require(!rejection(State::Ready, Command::Start, c).empty(), "Boot allowed movement");
+  require(rejection(State::Ready, Command::Record, c).empty(), "An unmapped mower cannot record");
+  c.hardware_fresh = c.emergency_clear = c.drive_ready = c.position_ready = c.heading_ready = true;
+  c.has_dock = c.has_area = c.dock_contact = true;
+  require(rejection(State::Docked, Command::Start, c) == "MOWER_DISABLED", "Mowing allowed while disabled");
+  require(rejection(State::Docked, Command::Test, c).empty(), "Disabling mowing also disabled the blade-off test");
+  c.mower_enabled = true;
+  require(rejection(State::Docked, Command::Start, c) == "BLADE_CONFIRMATION_UNAVAILABLE",
+          "Mowing allowed without measured feedback");
+  require(transition(State::Docked, Command::Test, c) == State::Undocking,
+          "The blade-off test should be possible without blade feedback");
+  c.blade_feedback = true;
+  c.has_job = true;
+  c.goal_idle = false;
+  require(transition(State::Cutting, Command::Dock, c) == State::Paused,
+          "Return to dock did not stop the active cut first");
+  require(rejection(State::Paused, Command::Resume, c) == "PREVIOUS_GOAL_NOT_IDLE",
+          "Resume allowed during unconfirmed cancellation");
+  require(transition(State::Emergency, Command::Acknowledge, c) == State::Emergency,
+          "Acknowledgement request cleared a trip before evidence");
+  require(transition(State::Emergency, Event::EmergencyCleared, c) == State::Paused,
+          "Acknowledgement restarted the job");
+  require(transition(State::Cutting, Event::Trip, c) == State::Emergency, "Emergency failed to preempt cutting");
+  require(transition(State::DockApproach, Event::Contact, c) == State::DockSettle, "Dock contact bypassed settling");
+  require(transition(State::DockSettle, Event::Settled, c) == State::Docked, "Sustained charge did not finish docking");
+
+  const auto start = Clock::now();
+  const std::vector<Point> samples{{0, 0}, {0.25, 0}, {0.5, 0}, {0.75, 0}};
+  Progress tracker(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
+  require(tracker.observe({{.1, 0}, start + 250ms, 0}), "First tracking sample rejected");
+  require(tracker.observe({{.24, 0}, start + 500ms, 0}) && tracker.confirmed() == 1, "First edge not verified");
+  require(!tracker.observe({{.75, 0}, start + 550ms, 2}) && tracker.confirmed() == 1,
+          "Impossible jump earned progress");
+  require(!tracker.observe({{.5, 0}, start + 1s, 1}), "Lost continuity was revived");
+
+  Progress resume(samples, 1, {{.25, 0}, start, 0}, .12, .08, .5);
+  require(resume.observe({{.37, 0}, start + 250ms, 0}), "Resume observations rejected");
+  require(resume.observe({{.49, 0}, start + 500ms, 0}) && resume.confirmed() == 2,
+          "Original index was not preserved on resume");
+  require(resume.observe({{.62, 0}, start + 750ms, 1}), "Second edge observation rejected");
+  require(resume.observe({{.75, 0}, start + 1s, 1}) && resume.complete(), "Verified suffix did not finish");
+
+  Progress sparse(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
+  require(!sparse.observe({{.24, 0}, start + 1s, 0}), "A tracking gap earned progress");
+  Progress crossing(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
+  require(!crossing.observe({{.05, 0}, start + 200ms, 2}), "A later crossing edge earned progress");
+  const std::vector<Point> dense{{0, 0}, {.1, 0}, {.2, 0}, {.3, 0}};
+  Progress parallel(dense, 0, {{0, .045}, start, 0}, .09, .08, .5);
+  require(parallel.observe({{.095, .045}, start + 200ms, 1}) && parallel.confirmed() == 0,
+          "A nearby parallel swath was credited before crossing the sample");
+  require(parallel.observe({{.115, .044}, start + 250ms, 1}) && parallel.confirmed() == 1,
+          "Interpolated lateral crossing of an in-corridor sample was missed");
+  require(parallel.observe({{.21, .044}, start + 450ms, 2}) && parallel.confirmed() == 2,
+          "Normal-plane tracking lost continuity at the following sample");
+
+  auto path = std::filesystem::temp_directory_path() / ("openmower-test-" + std::to_string(getpid()));
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::filesystem::remove_all(path);
+    }
+  } cleanup{path};
+
+  const auto checkpoint_path = path / "mission.checkpoint";
+  require(read_checkpoint(checkpoint_path).job_id.empty(), "Missing checkpoint did not yield an empty job");
+  Checkpoint cp;
+  cp.job_id = "job id";
+  cp.map_revision = "map revision";
+  cp.plan_id = "plan:123";
+  cp.segment = 3;
+  cp.segment_id = "segment id";
+  cp.confirmed = 22;
+  cp.sample_id = "sample id";
+  cp.pending_action = "follow_path:01234";
+  cp.emergency_latched = true;
+  cp.skipped = true;
+  write_checkpoint(checkpoint_path, cp);
+  auto restored = read_checkpoint(checkpoint_path);
+  require(restored.job_id == cp.job_id && restored.confirmed == 22 && restored.plan_id == cp.plan_id &&
+              restored.segment_id == cp.segment_id && restored.sample_id == cp.sample_id &&
+              restored.pending_action == cp.pending_action && restored.emergency_latched && restored.skipped,
+          "Atomic checkpoint did not retain the progress, owner and latch");
+  cp.confirmed = 23;
+  write_checkpoint(checkpoint_path, cp);
+  require(read_checkpoint(checkpoint_path).confirmed == 23, "A repeated checkpoint write failed");
+  std::ofstream(checkpoint_path) << "invalid";
+  bool rejected = false;
+  try {
+    read_checkpoint(checkpoint_path);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  require(rejected, "Corrupt checkpoint was treated as a fresh boot");
+  require(digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 digest differs from its test vector");
+}

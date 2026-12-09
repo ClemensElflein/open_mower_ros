@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenMower optional project telemetry worker socket
+
+[Socket]
+ListenStream=/run/openmower-telemetry/worker.sock
+SocketMode=0660
+SocketGroup=openmower
+DirectoryMode=0755
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

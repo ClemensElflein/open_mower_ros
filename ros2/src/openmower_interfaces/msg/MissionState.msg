@@ -1,0 +1,16 @@
+std_msgs/Header header
+uint64 revision
+string state
+string substate
+string reason_code
+string detail
+string[] allowed_commands
+string[] command_rejections
+string request_id
+string session_id
+string job_id
+string plan_id
+string area_id
+uint32 segment_index
+uint32 confirmed_index
+bool blade_off_test

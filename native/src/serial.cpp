@@ -1,0 +1,185 @@
+#include "serial.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <boost/crc.hpp>
+#include <charconv>
+#include <stdexcept>
+
+#include "COBS.h"
+
+namespace openmower::v1 {
+using namespace std::chrono_literals;
+namespace {
+speed_t speed(unsigned baudrate) {
+  switch (baudrate) {
+    case 9600: return B9600;
+    case 19200: return B19200;
+    case 38400: return B38400;
+    case 57600: return B57600;
+    case 115200: return B115200;
+    case 230400: return B230400;
+    case 460800: return B460800;
+    case 500000: return B500000;
+    case 576000: return B576000;
+    case 921600: return B921600;
+    default: throw std::invalid_argument("unsupported serial baud rate");
+  }
+}
+
+uint16_t checksum(Bytes bytes) {
+  boost::crc_ccitt_type crc;
+  crc.process_bytes(bytes.data(), bytes.size());
+  return crc.checksum();
+}
+}  // namespace
+
+SerialPort::SerialPort(std::string path, unsigned baudrate)
+    : path_(std::move(path)), baudrate_(baudrate), tcp_(path_.starts_with("tcp://")) {
+  if (!tcp_) speed(baudrate_);
+}
+
+SerialPort::~SerialPort() { disconnect(); }
+
+bool SerialPort::connect(Clock::time_point now) {
+  if (open()) return true;
+  if (connecting_) {
+    pollfd query{.fd = fd_, .events = POLLOUT, .revents = 0};
+    if (::poll(&query, 1, 0) <= 0) {
+      if (now >= retry_) disconnect();
+      return false;
+    }
+    socklen_t length = sizeof(error_);
+    if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error_, &length) != 0 || error_ != 0) {
+      disconnect();
+      return false;
+    }
+    connecting_ = false;
+    ++generation_;
+    return true;
+  }
+  if (path_.empty() || now < retry_) return false;
+  retry_ = now + 1s;
+  if (tcp_) {
+    const auto separator = path_.rfind(':');
+    if (separator <= 6) { error_ = EINVAL; return false; }
+    const char* end = path_.data() + path_.size();
+    unsigned port{};
+    const auto [parsed, error] = std::from_chars(path_.data() + separator + 1, end, port);
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    if (error != std::errc{} || parsed != end || port == 0 || port > 65535 ||
+        ::inet_pton(AF_INET, path_.substr(6, separator - 6).c_str(), &peer.sin_addr) != 1) {
+      error_ = EINVAL;
+      return false;
+    }
+    peer.sin_port = htons(port);
+    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd_ >= 0 && ::connect(fd_, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
+      if (errno == EINPROGRESS) { connecting_ = true; return false; }
+      error_ = errno;
+      disconnect();
+      return false;
+    }
+  } else {
+    fd_ = ::open(path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd_ >= 0) {
+      termios settings{};
+      if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) { error_ = errno; ::close(fd_); fd_ = -1; return false; }
+      if (::tcgetattr(fd_, &settings) != 0 || ::ioctl(fd_, TIOCEXCL) != 0) {
+        error_ = errno; ::close(fd_); fd_ = -1; return false;
+      }
+      ::cfmakeraw(&settings);
+      settings.c_cflag |= CLOCAL | CREAD;
+      settings.c_cflag &= ~CRTSCTS;
+      settings.c_cc[VMIN] = 1;
+      settings.c_cc[VTIME] = 0;
+      if (::cfsetspeed(&settings, speed(baudrate_)) != 0 || ::tcsetattr(fd_, TCSANOW, &settings) != 0 ||
+          ::tcflush(fd_, TCIOFLUSH) != 0) {
+        error_ = errno;
+        disconnect();
+        return false;
+      }
+    }
+  }
+  if (fd_ < 0) { error_ = errno; return false; }
+  error_ = 0;
+  ++generation_;
+  return true;
+}
+
+void SerialPort::disconnect() {
+  if (fd_ < 0) return;
+  if (!tcp_) ::ioctl(fd_, TIOCNXCL);
+  ::close(fd_);
+  fd_ = -1;
+  connecting_ = false;
+}
+
+Bytes SerialPort::read() {
+  if (!open()) return {};
+  const ssize_t count = ::read(fd_, input_.data(), input_.size());
+  if (count > 0) return {input_.data(), static_cast<size_t>(count)};
+  if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+    error_ = count == 0 ? EIO : errno;
+    disconnect();
+  }
+  return {};
+}
+
+bool SerialPort::write(Bytes data) {
+  if (!open()) return false;
+  const ssize_t count = tcp_ ? ::send(fd_, data.data(), data.size(), MSG_NOSIGNAL)
+                             : ::write(fd_, data.data(), data.size());
+  if (count == static_cast<ssize_t>(data.size())) return true;
+  // Partial frames cannot be retried after a stop has superseded the old target.
+  error_ = count < 0 ? errno : EIO;
+  disconnect();
+  return false;
+}
+
+void CobsFrames::reset() { used_ = 0; discard_ = false; }
+
+std::vector<std::vector<uint8_t>> CobsFrames::consume(Bytes data) {
+  std::vector<std::vector<uint8_t>> frames;
+  for (const auto byte : data) {
+    if (byte != 0) {
+      if (!discard_ && used_ < encoded_.size()) encoded_[used_++] = byte;
+      else discard_ = true;
+      continue;
+    }
+    if (discard_) ++errors_;
+    else if (used_) {
+      std::vector<uint8_t> frame(used_);
+      frame.resize(COBS::decode(encoded_.data(), used_, frame.data()));
+      const auto size = frame.size();
+      if (size >= 3 && checksum({frame.data(), size - 2}) ==
+          (frame[size - 2] | (static_cast<uint16_t>(frame[size - 1]) << 8))) {
+        frames.push_back(std::move(frame));
+      } else {
+        ++errors_;
+      }
+    }
+    reset();
+  }
+  return frames;
+}
+
+std::vector<uint8_t> CobsFrames::encode(Bytes payload) {
+  auto raw = std::vector<uint8_t>(payload.begin(), payload.end());
+  const uint16_t crc = checksum(payload);
+  raw.push_back(static_cast<uint8_t>(crc));
+  raw.push_back(static_cast<uint8_t>(crc >> 8));
+  std::vector<uint8_t> encoded(COBS::getEncodedBufferSize(raw.size()) + 1);
+  encoded.resize(COBS::encode(raw.data(), raw.size(), encoded.data()) + 1);
+  encoded.back() = 0;
+  return encoded;
+}
+}  // namespace openmower::v1

@@ -1,0 +1,31 @@
+uint8 FILL_LINEAR=0
+uint8 FILL_CONCENTRIC=1
+std_msgs/Header header
+string map_revision
+string area_id
+geometry_msgs/Polygon outline
+geometry_msgs/Polygon[] holes
+uint8 fill_type
+float64 angle
+float64 distance
+float64 outer_offset
+uint8 outline_count
+uint8 outline_overlap_count
+bool skip_area_outline
+bool skip_obstacle_outlines
+bool skip_fill
+bool allow_reverse
+bool allow_pivot
+float64 min_turn_radius
+float64 cut_width
+float64 clearance_radius
+bool preview_only
+---
+bool success
+string reason
+string plan_id
+string provider
+string provider_version
+openmower_interfaces/CoverageSegment[] segments
+---
+float32 progress

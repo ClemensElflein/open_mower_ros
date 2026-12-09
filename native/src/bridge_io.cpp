@@ -1,0 +1,130 @@
+// Linux xbot transport with one leased peer and source validation. The pinned
+// Service, scheduler and generated registrations still own all protocol handling.
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <thread>
+
+#include <xbot-service/Io.hpp>
+#include <xbot-service/Lock.hpp>
+#include <xbot/datatypes/ClaimPayload.hpp>
+
+#include "hardware.hpp"
+
+namespace {
+using xbot::datatypes::ClaimPayload;
+using xbot::datatypes::MessageType;
+using xbot::datatypes::XbotHeader;
+using xbot::service::ServiceIo;
+using namespace openmower::v1;
+using namespace std::chrono_literals;
+
+std::array<ServiceIo*, xbot::config::max_service_count> services{};
+Hardware* hardware{};
+std::atomic<int> socket_fd{-1};
+uint32_t peer_ip{};
+struct Sequence {
+  bool claimed{};
+  bool initialized{};
+  uint16_t number{};
+};
+
+void receive() {
+  std::array<uint8_t, xbot::config::max_packet_size> data{};
+  std::array<Sequence, xbot::config::max_service_count> claims{};
+  uint16_t owner_port{};
+  Clock::time_point owner_seen{};
+  while (true) {
+    sockaddr_in sender{};
+    socklen_t address_size = sizeof(sender);
+    const auto count = recvfrom(socket_fd, data.data(), data.size(), MSG_TRUNC,
+        reinterpret_cast<sockaddr*>(&sender), &address_size);
+    if (count < static_cast<ssize_t>(sizeof(XbotHeader)) || count > static_cast<ssize_t>(data.size()) ||
+        sender.sin_addr.s_addr != peer_ip) continue;
+    XbotHeader header;
+    std::memcpy(&header, data.data(), sizeof(header));
+    if (header.protocol_version != 1 || header.payload_size != count - sizeof(header) ||
+        header.service_id >= services.size() || services[header.service_id] == nullptr) continue;
+    const auto now = Clock::now();
+    const auto port = ntohs(sender.sin_port);
+    if (owner_port && now - owner_seen >= 3s) {
+      hardware->invalidate();
+      owner_port = 0;
+      claims = {};
+    }
+    auto& claim = claims[header.service_id];
+    if (header.message_type == MessageType::CLAIM) {
+      if (header.arg1 != 0 || header.payload_size != sizeof(ClaimPayload) || (owner_port && owner_port != port)) continue;
+      ClaimPayload request;
+      std::memcpy(&request, data.data() + sizeof(header), sizeof(request));
+      if (request.target_ip != ntohl(peer_ip) || request.target_port != port || request.heartbeat_micros == 0) continue;
+      if (claim.claimed) hardware->invalidate();
+      owner_port = port;
+      claim = {.claimed = true};
+    } else {
+      if (!owner_port || owner_port != port || !claim.claimed) continue;
+      if (header.message_type == MessageType::DATA || header.message_type == MessageType::TRANSACTION) {
+        const auto delta = static_cast<uint16_t>(header.sequence_no - claim.number);
+        if (claim.initialized && (delta == 0 || delta > INT16_MAX)) continue;
+        claim.number = header.sequence_no;
+        claim.initialized = true;
+      }
+    }
+    owner_seen = now;
+    auto* service = services[header.service_id];
+    xbot::service::Lock lock(&service->state_mutex_);
+    if (service->stopped) continue;
+    auto* packet = xbot::service::packet::allocatePacket();
+    xbot::service::packet::packetAppendData(packet, data.data(), static_cast<size_t>(count));
+    service->ioInput(packet);
+  }
+}
+}  // namespace
+
+namespace openmower::v1 {
+void configure_peer(Hardware& hw) {
+  hardware = &hw;
+  peer_ip = inet_addr(hw.config().client_ip.c_str());
+}
+}  // namespace openmower::v1
+
+namespace xbot::service {
+bool Io::registerServiceIo(ServiceIo* service) {
+  if (service->service_id_ >= services.size() || services[service->service_id_]) return false;
+  services[service->service_id_] = service;
+  return true;
+}
+
+bool Io::transmitPacket(packet::PacketPtr packet, uint32_t ip, uint16_t port) {
+  // Service threads can advertise just before the socket is initialized.
+  int fd = socket_fd.load();
+  if (fd < 0) { packet::freePacket(packet); return false; }
+  return sock::transmitPacket(&fd, packet, ip, port);
+}
+
+bool Io::transmitPacket(packet::PacketPtr packet, const char* ip, uint16_t port) {
+  return transmitPacket(packet, ntohl(inet_addr(ip)), port);
+}
+
+bool Io::getEndpoint(char* ip, size_t ip_len, uint16_t* port) {
+  int fd = socket_fd.load();
+  return fd >= 0 && sock::getEndpoint(&fd, ip, ip_len, port);
+}
+
+bool Io::start(const char* bind_ip) {
+  int fd = -1;
+  if (!sock::initialize(&fd, false, bind_ip)) return false;
+  const in_addr iface{inet_addr(bind_ip)};
+  if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof(iface)) != 0) {
+    close(fd);
+    return false;
+  }
+  socket_fd.store(fd);
+  std::thread(receive).detach();
+  return true;
+}
+}  // namespace xbot::service

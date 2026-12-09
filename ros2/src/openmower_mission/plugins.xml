@@ -1,0 +1,5 @@
+<library path="openmower_mission_graph">
+  <class name="openmower_mission/MissionState" type="openmower_mission::MissionState" base_class_type="yasmin::State">
+    <description>OpenMower mission state driven by the mission worker.</description>
+  </class>
+</library>

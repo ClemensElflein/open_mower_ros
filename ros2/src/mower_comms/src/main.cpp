@@ -1,0 +1,267 @@
+#include "authority.hpp"
+#include "channels.hpp"
+
+#include <cmath>
+#include <limits>
+#include <thread>
+
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <openmower_interfaces/msg/actuator_command.hpp>
+#include <openmower_interfaces/msg/hardware_status.hpp>
+#include <openmower_interfaces/srv/acknowledge_emergency.hpp>
+
+#include "EmergencyServiceInterfaceBase.hpp"
+#include "service_ids.h"
+
+namespace mower_comms {
+namespace {
+using ActuatorCommand = openmower_interfaces::msg::ActuatorCommand;
+using HardwareStatus = openmower_interfaces::msg::HardwareStatus;
+using AcknowledgeEmergency = openmower_interfaces::srv::AcknowledgeEmergency;
+using namespace xbot::service_ids;
+
+bool fresh(Clock::time_point stamp, Clock::time_point now, Clock::duration max_age) {
+  return stamp != Clock::time_point{} && stamp <= now && now - stamp < max_age;
+}
+
+bool safety_services_claimed(const Samples& sample) {
+  return sample.claimed[META] && sample.claimed[EMERGENCY] && sample.claimed[DIFF_DRIVE] && sample.claimed[MOWER] &&
+      sample.claimed[POWER] && sample.claimed[IMU] && sample.claimed[HIGH_LEVEL];
+}
+
+std::string emergency_description(uint16_t value) {
+  const std::pair<uint16_t, const char*> explanations[]{
+    {EmergencyReason::LATCH, "latched"}, {EmergencyReason::STOP, "stop pressed"},
+    {EmergencyReason::LIFT, "lift or tilt"}, {EmergencyReason::LIFT_MULTIPLE, "multiple lift inputs"},
+    {EmergencyReason::COLLISION, "collision"}, {EmergencyReason::COLLISION_MULTIPLE, "multiple collisions"},
+    {EmergencyReason::HIGH_LEVEL, "high-level emergency"}, {EmergencyReason::TIMEOUT_INPUTS, "input state unknown"},
+    {EmergencyReason::TIMEOUT_HIGH_LEVEL, "application heartbeat lost"}, {EmergencyReason::SERVICE_NOT_READY, "service not ready"},
+    {EmergencyReason::FIRMWARE_INCOMPATIBLE, "incompatible firmware"},
+    {EmergencyReason::MOWER_RPM_TIMEOUT, "blade feedback timed out"}, {EmergencyReason::MOWER_RPM_LIMIT, "blade RPM limit"},
+  };
+  std::string text;
+  for (const auto& [bit, label] : explanations) {
+    if (!(value & bit)) continue;
+    if (!text.empty()) text += ", ";
+    text += label;
+    value &= static_cast<uint16_t>(~bit);
+  }
+  if (value) {
+    if (!text.empty()) text += ", ";
+    text += "unrecognized emergency bits " + std::to_string(value);
+  }
+  return text;
+}
+
+class Supervisor final {
+ public:
+  Supervisor(rclcpp::Node::SharedPtr node, const Settings& config, ChannelState& shared, Channels& channels)
+      : node_(std::move(node)), config_(config), shared_(shared), channels_(channels),
+        authority_(config.emergency_latch_file, config.commissioned),
+        status_(node_->create_publisher<HardwareStatus>("hardware/status", rclcpp::QoS(1).transient_local())),
+        diagnostics_(node_->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)),
+        command_(node_->create_subscription<ActuatorCommand>("hardware/command", rclcpp::QoS(1).best_effort().durability_volatile(),
+            [this](const ActuatorCommand& msg) { command(msg); })),
+        ack_(node_->create_service<AcknowledgeEmergency>("hardware/acknowledge",
+            [this](const std::shared_ptr<AcknowledgeEmergency::Request> req, std::shared_ptr<AcknowledgeEmergency::Response> reply) {
+              std::scoped_lock lock(mutex_);
+              reply->accepted = authority_.acknowledge(req->session_id, Clock::now());
+              reply->reason = reply->accepted ? "Acknowledgement requested" : "A fresh, cleared cause and a latched emergency are required";
+            })) {}
+
+  void store_latch(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      std::optional<bool> request;
+      {
+        std::scoped_lock lock(mutex_);
+        request = authority_.storage_request();
+      }
+      if (request) {
+        const bool ok = authority_.persist(*request);
+        std::scoped_lock lock(mutex_);
+        authority_.storage_complete(*request, ok);
+      } else {
+        std::this_thread::sleep_for(20ms);
+      }
+    }
+  }
+
+  void run(std::stop_token stop) {
+    Clock::time_point next_heartbeat{}, next_diagnostic{};
+    while (!stop.stop_requested() && rclcpp::ok()) {
+      const auto sample = shared_.get();
+      const auto now = Clock::now();
+      const bool online = sample.peers_match && sample.compatible && safety_services_claimed(sample);
+      constexpr uint16_t unclear = EmergencyReason::SERVICE_NOT_READY | EmergencyReason::TIMEOUT_INPUTS |
+          EmergencyReason::TIMEOUT_HIGH_LEVEL | EmergencyReason::FIRMWARE_INCOMPATIBLE;
+      constexpr uint16_t physical_causes = EmergencyReason::STOP | EmergencyReason::LIFT | EmergencyReason::LIFT_MULTIPLE |
+          EmergencyReason::COLLISION | EmergencyReason::COLLISION_MULTIPLE | EmergencyReason::MOWER_RPM_TIMEOUT |
+          EmergencyReason::MOWER_RPM_LIMIT | EmergencyReason::HIGH_LEVEL;
+      const bool emergency_sample = fresh(sample.emergency_time, now, 1500ms);
+      const bool power_sample = fresh(sample.power_time, now, 3s);
+      const bool active = emergency_sample && (sample.emergency & physical_causes) != 0;
+      const bool emergency_known = emergency_sample && ((sample.emergency & unclear) == 0 || active);
+      const bool wheel_feedback = fresh(sample.left_time, now, 700ms) && fresh(sample.right_time, now, 700ms) &&
+          sample.left_ok && sample.right_ok;
+      const bool blade_feedback = config_.enable_blade && fresh(sample.blade_time, now, 1500ms) && fresh(sample.rpm_time, now, 1500ms) &&
+          sample.blade_ok && std::isfinite(sample.blade_rpm);
+      HardwareStatus msg;
+      msg.header.stamp = node_->now();
+      msg.header.frame_id = config_.base_frame;
+      msg.profile = config_.profile;
+      msg.online = online && power_sample && emergency_sample;
+      msg.emergency_known = msg.online && emergency_known;
+      msg.emergency_active = active;
+      msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
+      msg.blade_feedback_valid = msg.online && blade_feedback;
+      msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
+      msg.dock_contact = power_sample && config_.dock_voltage > 0 && sample.charge_voltage >= config_.dock_voltage;
+      msg.charging = power_sample && sample.charging;
+      msg.rain = fresh(sample.rain_time, now, 1500ms) && sample.rain;
+      msg.battery_low = power_sample && config_.battery_low > 0 && sample.battery_voltage < config_.battery_low;
+      msg.battery_full = power_sample && config_.battery_full > 0 && sample.battery_voltage >= config_.battery_full;
+      msg.motor_hot = blade_feedback && config_.motor_hot > 0 && sample.motor_temperature >= config_.motor_hot;
+
+      Target target;
+      bool clear, storage_ok;
+      {
+        std::scoped_lock lock(mutex_);
+        if (generation_ != sample.generation) {
+          generation_ = sample.generation;
+          authority_.invalidate();
+        }
+        authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
+            emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
+            wheel_feedback, blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact}, now);
+        msg.session_id = authority_.session();
+        msg.emergency_latched = authority_.latched() || (emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0);
+        msg.drive_ready = authority_.drive_ready();
+        storage_ok = authority_.storage_ok();
+        target = authority_.target(now);
+        clear = authority_.clear_requested(now);
+      }
+      if (!storage_ok) msg.fault_code = "HARDWARE_EMERGENCY_STORAGE";
+      else if (!sample.peers_match) msg.fault_code = "XBOT_PEER_UNAVAILABLE";
+      else if (!sample.compatible) msg.fault_code = "XBOT_FIRMWARE_PENDING";
+      else if (!msg.online || !msg.emergency_known) msg.fault_code = "HARDWARE_STATUS_STALE";
+      else if (msg.emergency_latched || msg.emergency_active) msg.fault_code = "HARDWARE_EMERGENCY";
+      else if (!wheel_feedback) msg.fault_code = "HARDWARE_DRIVE_FEEDBACK";
+      else if (!authority_.commissioned()) msg.fault_code = "HARDWARE_UNCOMMISSIONED";
+      if (now >= next_heartbeat || (clear && !last_clear_)) {
+        channels_.heartbeat(clear, !sample.compatible && !sample.firmware.empty() && config_.profile == "v2");
+        next_heartbeat = now + 500ms;
+      }
+      last_clear_ = clear;
+      channels_.send_target(target);
+      status_->publish(msg);
+      if (now >= next_diagnostic || last_fault_ != msg.fault_code) {
+        diagnostic(msg, sample);
+        last_fault_ = msg.fault_code;
+        next_diagnostic = now + 1s;
+      }
+      std::this_thread::sleep_until(now + 50ms);
+    }
+    channels_.send_target({});
+  }
+
+ private:
+  void command(const ActuatorCommand& msg) {
+    const rclcpp::Time stamp(msg.header.stamp, node_->get_clock()->get_clock_type());
+    const auto now = node_->now();
+    if (stamp.nanoseconds() <= 0 || stamp > now || (now - stamp).nanoseconds() >= 250'000'000LL ||
+        (!msg.header.frame_id.empty() && msg.header.frame_id != config_.base_frame)) return;
+    const std::scoped_lock lock(mutex_);
+    if (msg.session_id != authority_.session()) return;
+    if (msg.session_id != last_command_session_) {
+      last_command_session_ = msg.session_id;
+      last_command_stamp_ = 0;
+    }
+    if (stamp.nanoseconds() <= last_command_stamp_) return;
+    const Target requested{msg.enable_drive ? msg.twist.linear.x : 0,
+        msg.enable_drive ? msg.twist.angular.z : 0, msg.enable_blade && config_.enable_blade};
+    if (authority_.command(msg.session_id, msg.sequence, requested, Clock::now())) {
+      last_command_stamp_ = stamp.nanoseconds();
+    }
+  }
+
+  void diagnostic(const HardwareStatus& status, const Samples& sample) {
+    diagnostic_msgs::msg::DiagnosticArray array;
+    array.header = status.header;
+    diagnostic_msgs::msg::DiagnosticStatus msg;
+    msg.name = "OpenMower hardware";
+    msg.hardware_id = sample.robot_variant.empty() ? config_.profile : sample.robot_variant;
+    msg.level = status.fault_code.empty() ? msg.OK : status.emergency_latched ? msg.ERROR : msg.WARN;
+    msg.message = status.fault_code.empty() ? "Hardware feedback ready" : status.fault_code;
+    const auto add = [&msg](std::string key, std::string value) {
+      diagnostic_msgs::msg::KeyValue item;
+      item.key = std::move(key);
+      item.value = std::move(value);
+      msg.values.push_back(std::move(item));
+    };
+    add("firmware", sample.firmware.empty() ? "unknown" : sample.firmware);
+    add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
+    add("emergency", status.emergency_reason);
+    add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
+    array.status.push_back(std::move(msg));
+    diagnostics_->publish(array);
+  }
+
+  rclcpp::Node::SharedPtr node_;
+  const Settings& config_;
+  ChannelState& shared_;
+  Channels& channels_;
+  Authority authority_;
+  std::mutex mutex_;
+  uint64_t generation_{};
+  bool last_clear_{};
+  std::string last_fault_, last_command_session_;
+  int64_t last_command_stamp_{};
+  rclcpp::Publisher<HardwareStatus>::SharedPtr status_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
+  rclcpp::Subscription<ActuatorCommand>::SharedPtr command_;
+  rclcpp::Service<AcknowledgeEmergency>::SharedPtr ack_;
+};
+}  // namespace
+}  // namespace mower_comms
+
+int main(int argc, char** argv) {
+  using namespace mower_comms;
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<rclcpp::Node>("mower_comms");
+  try {
+    const Settings settings(*node);
+    ChannelState state;
+    auto context = xbot::serviceif::Start(false, settings.bind_ip);
+    try {
+      Channels channels(*node, settings, state, context);
+      Supervisor supervisor(node, settings, state, channels);
+      std::jthread safety([&supervisor](std::stop_token stop) { supervisor.run(stop); });
+      std::jthread latch_storage([&supervisor](std::stop_token stop) { supervisor.store_latch(stop); });
+      std::jthread metadata([&channels](std::stop_token stop) {
+        while (!stop.stop_requested() && rclcpp::ok()) {
+          channels.refresh_metadata();
+          for (int step = 0; step < 20 && !stop.stop_requested(); ++step) std::this_thread::sleep_for(50ms);
+        }
+      });
+      rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
+      executor.add_node(node);
+      for (auto& child : channels.nodes()) executor.add_node(child);
+      executor.spin();
+      safety.request_stop();
+      metadata.request_stop();
+      safety.join();
+      metadata.join();
+      latch_storage.request_stop();
+      latch_storage.join();
+      xbot::serviceif::Stop();
+    } catch (...) {
+      xbot::serviceif::Stop();
+      throw;
+    }
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR(node->get_logger(), "%s", e.what());
+    if (rclcpp::ok()) rclcpp::shutdown();
+    return 1;
+  }
+  if (rclcpp::ok()) rclcpp::shutdown();
+}

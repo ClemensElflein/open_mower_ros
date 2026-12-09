@@ -1,0 +1,7 @@
+<library path="openmower_charging_dock">
+  <class name="openmower_navigation::MowerChargingDock"
+         type="openmower_navigation::MowerChargingDock"
+         base_class_type="opennav_docking_core::ChargingDock">
+    <description>OpenMower hardware contact and charging qualification.</description>
+  </class>
+</library>

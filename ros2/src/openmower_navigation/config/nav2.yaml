@@ -1,0 +1,182 @@
+planner_server:
+  ros__parameters:
+    planner_plugins: [GridBased]
+    expected_planner_frequency: 2.0
+    costmap_update_timeout: 2.0
+    GridBased:
+      plugin: nav2_navfn_planner::NavfnPlanner
+      allow_unknown: false
+      tolerance: 0.05
+      use_astar: true
+
+controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    enable_stamped_cmd_vel: true
+    odom_topic: odom
+    costmap_update_timeout: 1.0
+    failure_tolerance: 0.3
+    progress_checker_plugins: [progress_checker]
+    goal_checker_plugins: [general_goal_checker, cut_goal_checker]
+    path_handler_plugins: [PathHandler]
+    controller_plugins: [FollowPath, DockPath]
+    progress_checker:
+      plugin: nav2_controller::SimpleProgressChecker
+      required_movement_radius: 0.08
+      movement_time_allowance: 8.0
+    general_goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.07
+      yaw_goal_tolerance: 0.20
+      path_length_tolerance: 0.25
+      stateful: false
+    cut_goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.025
+      yaw_goal_tolerance: 0.20
+      path_length_tolerance: 0.25
+      stateful: false
+    PathHandler:
+      plugin: nav2_controller::FeasiblePathHandler
+      prune_distance: 1.5
+      reject_unit_path: true
+    FollowPath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 0.30
+      max_linear_vel: 0.30
+      lookahead_dist: 0.25
+      min_lookahead_dist: 0.15
+      max_lookahead_dist: 0.4
+      lookahead_time: 0.7
+      use_velocity_scaled_lookahead_dist: true
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 0.55
+      allow_reversing: false
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.0
+      use_cost_regulated_linear_velocity_scaling: true
+      inflation_cost_scaling_factor: 4.0
+    DockPath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 0.12
+      max_linear_vel: 0.12
+      min_approach_linear_velocity: 0.035
+      lookahead_dist: 0.17
+      use_rotate_to_heading: false
+      allow_reversing: true
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.0
+      use_cost_regulated_linear_velocity_scaling: true
+      inflation_cost_scaling_factor: 4.0
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 4
+      height: 4
+      resolution: 0.05
+      update_frequency: 10.0
+      publish_frequency: 5.0
+      footprint: '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
+      footprint_padding: 0.01
+      track_unknown_space: true
+      always_send_full_costmap: true
+      plugins: [static_layer, inflation_layer]
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: map
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        inflation_radius: 0.55
+        cost_scaling_factor: 4.0
+        inflate_unknown: true
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: map
+      robot_base_frame: base_link
+      resolution: 0.05
+      update_frequency: 4.0
+      publish_frequency: 2.0
+      footprint: '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
+      footprint_padding: 0.01
+      track_unknown_space: true
+      always_send_full_costmap: true
+      plugins: [static_layer, inflation_layer]
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: map
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        inflation_radius: 0.60
+        cost_scaling_factor: 4.0
+        inflate_unknown: true
+
+behavior_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    behavior_plugins: [backup, drive_on_heading]
+    backup:
+      plugin: nav2_behaviors::BackUp
+      acceleration_limit: 0.3
+      deceleration_limit: -0.5
+      minimum_speed: 0.05
+    drive_on_heading:
+      plugin: nav2_behaviors::DriveOnHeading
+      acceleration_limit: 0.3
+      deceleration_limit: -0.5
+      minimum_speed: 0.05
+    cycle_frequency: 10.0
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_link
+    simulate_ahead_time: 2.0
+
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: odom
+    navigators: [navigate_to_pose]
+    navigate_to_pose:
+      plugin: nav2_bt_navigator::NavigateToPoseNavigator
+    error_code_name_prefixes: [compute_path, follow_path]
+
+docking_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    controller_frequency: 20.0
+    initial_perception_timeout: 2.0
+    wait_charge_timeout: 5.0
+    dock_approach_timeout: 20.0
+    max_retries: 2
+    dock_prestaging_tolerance: 0.20
+    base_frame: base_link
+    fixed_frame: odom
+    dock_plugins: [mower_charging_dock]
+    mower_charging_dock:
+      plugin: openmower_navigation::MowerChargingDock
+      hardware_status_topic: hardware/status
+      feedback_timeout_s: 0.5
+      charging_settle_s: 0.4
+      staging_distance: 1.0
+      allow_energized_undock: false
+    controller:
+      v_linear_min: 0.05
+      v_linear_max: 0.12
+      use_collision_detection: true
+      costmap_topic: local_costmap/costmap_raw
+      footprint_topic: local_costmap/published_footprint
+      dock_collision_threshold: 0.0
+      projection_time: 2.0
+      simulation_step: 0.05

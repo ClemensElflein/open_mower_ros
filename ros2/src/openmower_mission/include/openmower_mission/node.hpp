@@ -1,0 +1,257 @@
+#pragma once
+
+#include <action_msgs/msg/goal_status_array.hpp>
+#include <action_msgs/srv/cancel_goal.hpp>
+#include <filesystem>
+#include <functional>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <memory>
+#include <nav2_msgs/action/follow_path.hpp>
+#include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <openmower_interfaces/msg/actuator_command.hpp>
+#include <openmower_interfaces/msg/hardware_status.hpp>
+#include <openmower_interfaces/msg/localization_status.hpp>
+#include <openmower_interfaces/msg/mission_state.hpp>
+#include <openmower_interfaces/srv/acknowledge_emergency.hpp>
+#include <openmower_interfaces/srv/get_map.hpp>
+#include <openmower_interfaces/srv/get_mission_state.hpp>
+#include <openmower_interfaces/srv/mission_command.hpp>
+#include <openmower_interfaces/srv/save_map.hpp>
+#include <optional>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_listener.hpp>
+
+#include "openmower_mission/checkpoint.hpp"
+#include "openmower_mission/graph.hpp"
+#include "openmower_mission/map.hpp"
+#include "openmower_mission/progress.hpp"
+
+namespace openmower_mission {
+
+class Receipts;
+
+class MissionNode final : public rclcpp::Node {
+ public:
+  MissionNode();
+  ~MissionNode() override;
+  void attach_viewer();
+
+ private:
+  using Hardware = openmower_interfaces::msg::HardwareStatus;
+  using Localization = openmower_interfaces::msg::LocalizationStatus;
+  using Pose = geometry_msgs::msg::PoseWithCovarianceStamped;
+  using Velocity = geometry_msgs::msg::TwistStamped;
+  using Actuator = openmower_interfaces::msg::ActuatorCommand;
+  using Snapshot = openmower_interfaces::msg::MissionState;
+  using Control = openmower_interfaces::srv::MissionCommand;
+  using Inspect = openmower_interfaces::srv::GetMissionState;
+  using Acknowledge = openmower_interfaces::srv::AcknowledgeEmergency;
+  using GetMap = openmower_interfaces::srv::GetMap;
+  using SaveMap = openmower_interfaces::srv::SaveMap;
+  using Follow = nav2_msgs::action::FollowPath;
+  using Navigate = nav2_msgs::action::NavigateToPose;
+  using Segment = openmower_interfaces::msg::CoverageSegment;
+  using GoalStatus = action_msgs::msg::GoalStatusArray;
+  using Cancel = action_msgs::srv::CancelGoal;
+
+  struct Goal {
+    std::uint64_t token{};
+    State owner{State::Ready};
+    Clock::time_point deadline{};
+    Clock::time_point cancel_deadline{};
+    std::function<void()> cancel;
+    bool accepted{false};
+    bool perimeter{false};
+    bool cancelling{false};
+    bool reached_contact{false};
+  };
+
+  struct Recording {
+    Json map;
+    std::string revision;
+    std::string type{"mow"};
+    std::vector<geometry_msgs::msg::Pose> samples;
+    std::string area_id;
+    bool automatic{false};
+    bool neutral_seen{false};
+  };
+
+  void tick();
+  Conditions conditions() const;
+  bool fresh(const builtin_interfaces::msg::Time& stamp, Clock::time_point received, double seconds) const;
+  bool hardware_fresh() const;
+  bool pose_fresh() const;
+  bool blade_running() const;
+  void publish_outputs(bool inhibit = false);
+  void publish_dock_reference();
+  void publish_state(bool event = false);
+  Snapshot snapshot() const;
+  void transition_to(State next, std::string code = {}, std::string detail = {});
+  void advance(Event event, std::string code = {}, std::string detail = {});
+  void pause(std::string code, std::string detail);
+  void trip(std::string code, std::string detail);
+  bool persist();
+  void receive_hardware(const Hardware& status);
+  void receive_velocity(const Velocity& velocity, bool manual, bool perimeter = false);
+  void request_map();
+  void acknowledge();
+  void handle(const Control::Request& request, Control::Response& response);
+  void command(Command command, const std::string& argument);
+  void start(bool preview, const std::string& area);
+  void tick_schedule();
+  void tick_run();
+  void record_sample();
+  void finish_recording_part();
+  void save_recording();
+  void reset_plan(Checkpoint& checkpoint);
+
+  void request_plan();
+  void accept_plan(const Coverage::Result& result);
+  void publish_plan(const std::vector<Segment>& segments);
+  std::string canonical_digest(const Coverage::Result& result) const;
+  void start_navigation(const geometry_msgs::msg::Pose& goal);
+  void start_follow(nav_msgs::msg::Path path, const std::string& controller, bool verify_cut);
+  nav_msgs::msg::Path dock_path(bool reverse) const;
+  void skip(bool area);
+  void finish_segment();
+  void dock_failed(const std::string& detail);
+  void verify_progress(const Follow::Feedback& feedback);
+  void cancel_goal(bool reached_contact = false);
+  void recover_goal();
+  void check_recovery_status(const GoalStatus& status);
+  void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail);
+
+  template <typename Action>
+  bool send(const typename rclcpp_action::Client<Action>::SharedPtr& client, const typename Action::Goal& request,
+            const std::string& action, double timeout);
+
+  State state_{State::Ready};
+  std::unique_ptr<Graph> graph_;
+  std::shared_ptr<void> viewer_;
+  std::unique_ptr<Receipts> receipts_;
+  Clock::time_point started_{Clock::now()};
+  Clock::time_point entered_{started_};
+  Clock::time_point last_checkpoint_{started_};
+  Clock::time_point last_map_request_{};
+  Clock::time_point map_observed_{};
+  Clock::time_point last_dock_reference_{};
+  Clock::time_point ack_deadline_{};
+  Clock::time_point dry_after_{};
+  Clock::time_point rain_started_{};
+  Clock::time_point readiness_since_{};
+  Clock::time_point last_tracking_feedback_{};
+  std::filesystem::path checkpoint_path_;
+  Checkpoint checkpoint_;
+  bool storage_ok_{true};
+  std::optional<std::int64_t> map_request_id_;
+  bool ack_pending_{false};
+  bool recording_pending_{false};
+  bool restart_required_{false};
+  bool test_{false};
+  bool auto_armed_{false};
+  bool auto_return_{false};
+  bool resume_after_charge_{false};
+  bool rain_hold_{false};
+  bool reverse_undock_{true};
+  bool perimeter_undock_{false};
+  int perimeter_signal_{};
+  double battery_ready_seconds_{30};
+  double rain_debounce_seconds_{10};
+  double rain_delay_seconds_{900};
+  double dock_approach_distance_{1.0};
+  double settle_seconds_{2.0};
+  unsigned dock_retry_limit_{2};
+  double spinup_rpm_{700};
+  double spinup_seconds_{8};
+  double max_cut_speed_{0.5};
+  double corridor_{0.13};
+  double endpoint_tolerance_{0.12};
+  double drive_limit_{0.75};
+  double turn_limit_{1.5};
+  double sample_spacing_{0.2};
+  double mow_angle_increment_{0};
+  std::string mode_;
+  std::string navigate_action_;
+  std::string follow_action_;
+  std::string coverage_action_;
+  std::string perimeter_action_;
+  std::string follow_controller_;
+  std::string path_handler_;
+  std::string goal_checker_;
+  std::string cut_goal_checker_;
+  std::string progress_checker_;
+  std::string dock_controller_;
+  unsigned dock_retries_{};
+  std::uint64_t revision_{};
+  std::uint64_t sequence_{};
+  std::uint64_t goal_token_{};
+  std::string instance_id_;
+  std::string reason_;
+  std::string detail_;
+  std::string request_id_;
+  std::string ack_session_;
+  std::string recovery_action_;
+  std::optional<rclcpp::Time> ack_confirm_after_;
+  std::optional<std::int64_t> ack_request_id_;
+  std::optional<rclcpp::Time> first_charge_stamp_;
+  std::size_t last_controller_index_{};
+  bool recovery_cancel_sent_{false};
+  std::optional<Goal> goal_;
+  std::optional<Progress> progress_;
+  std::optional<Recording> recording_;
+  std::optional<Hardware> hardware_;
+  std::optional<Localization> localization_;
+  std::optional<Pose> pose_;
+  std::optional<Velocity> nav_velocity_;
+  std::optional<Velocity> manual_velocity_;
+  Clock::time_point hardware_received_{};
+  Clock::time_point localization_received_{};
+  Clock::time_point pose_received_{};
+  Clock::time_point nav_received_{};
+  Clock::time_point manual_received_{};
+  rclcpp::Time nav_armed_after_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time manual_armed_after_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time recovery_started_at_{0, 0, RCL_ROS_TIME};
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
+  Map map_;
+  Coverage::Goal coverage_settings_;
+  std::optional<Coverage::Goal> coverage_request_;
+  std::vector<Segment> segments_;
+  std::string test_area_id_;
+  std::string test_plan_id_;
+  std::size_t test_segment_{};
+  rclcpp::Publisher<Actuator>::SharedPtr actuator_pub_;
+  rclcpp::Publisher<Snapshot>::SharedPtr state_pub_;
+  rclcpp::Publisher<Snapshot>::SharedPtr event_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr recording_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr gnss_pub_;
+  rclcpp::Publisher<Pose>::SharedPtr dock_reference_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr plan_pub_;
+  rclcpp::Subscription<Hardware>::SharedPtr hardware_sub_;
+  rclcpp::Subscription<Localization>::SharedPtr localization_sub_;
+  rclcpp::Subscription<Pose>::SharedPtr pose_sub_;
+  rclcpp::Subscription<Velocity>::SharedPtr nav_sub_;
+  rclcpp::Subscription<Velocity>::SharedPtr perimeter_sub_;
+  rclcpp::Subscription<Velocity>::SharedPtr manual_sub_;
+  rclcpp::Subscription<GoalStatus>::SharedPtr recovery_sub_;
+  rclcpp::Client<Cancel>::SharedPtr recovery_client_;
+  rclcpp::Service<Control>::SharedPtr command_srv_;
+  rclcpp::Service<Inspect>::SharedPtr inspect_srv_;
+  rclcpp::Client<GetMap>::SharedPtr map_client_;
+  rclcpp::Client<SaveMap>::SharedPtr save_client_;
+  rclcpp::Client<Acknowledge>::SharedPtr ack_client_;
+  rclcpp_action::Client<Coverage>::SharedPtr coverage_client_;
+  rclcpp_action::Client<Follow>::SharedPtr follow_client_;
+  rclcpp_action::Client<Follow>::SharedPtr perimeter_client_;
+  rclcpp_action::Client<Navigate>::SharedPtr navigate_client_;
+  rclcpp::TimerBase::SharedPtr timer_;
+};
+
+}  // namespace openmower_mission

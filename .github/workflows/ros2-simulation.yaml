@@ -1,0 +1,33 @@
+name: ROS 2 simulation
+on:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  simulation:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build ROS 2 toolchain
+        run: docker build --tag openmower-ros2-ci:local ros2/docker
+      - name: Build and test hardware, mission and simulation
+        run: |
+          mkdir -p "$RUNNER_TEMP/mower-build"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/mower-build:/work" \
+            openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: simulation-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/mower-build/artifacts
+            ${{ runner.temp }}/mower-build/log
+            ${{ runner.temp }}/mower-build/build/**/test_results

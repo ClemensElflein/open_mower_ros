@@ -1,0 +1,5 @@
+---
+bool success
+string revision
+string map_json
+string reason

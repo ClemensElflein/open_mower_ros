@@ -1,0 +1,132 @@
+<?xml version='1.0' encoding='utf-8'?>
+<StateMachine name="OpenMowerMission_v1" outcomes="Shutdown" start_state="Ready">
+  <State name="Ready" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Docked" to="Docked" />
+    <Transition from="Recording" to="Recording" />
+    <Transition from="Undocking" to="Undocking" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="DockSettle" to="DockSettle" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Docked" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Ready" to="Ready" />
+    <Transition from="Recording" to="Recording" />
+    <Transition from="Undocking" to="Undocking" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="DockSettle" to="DockSettle" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Recording" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Ready" to="Ready" />
+    <Transition from="Docked" to="Docked" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Undocking" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Acquire" to="Acquire" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Acquire" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Planning" to="Planning" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Planning" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Transit" to="Transit" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Transit" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="SpinUp" to="SpinUp" />
+    <Transition from="Transfer" to="Transfer" />
+    <Transition from="NavigationTest" to="NavigationTest" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="SpinUp" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Cutting" to="Cutting" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Cutting" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Transit" to="Transit" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="Ready" to="Ready" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Transfer" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Transit" to="Transit" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="Ready" to="Ready" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="NavigationTest" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Transit" to="Transit" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="Ready" to="Ready" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="DockTransit" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="DockApproach" to="DockApproach" />
+    <Transition from="DockReacquire" to="DockReacquire" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="DockApproach" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="DockSettle" to="DockSettle" />
+    <Transition from="DockReacquire" to="DockReacquire" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="DockSettle" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Docked" to="Docked" />
+    <Transition from="DockReacquire" to="DockReacquire" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="DockReacquire" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Paused" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Recording" to="Recording" />
+    <Transition from="Undocking" to="Undocking" />
+    <Transition from="Planning" to="Planning" />
+    <Transition from="DockTransit" to="DockTransit" />
+    <Transition from="DockSettle" to="DockSettle" />
+    <Transition from="Emergency" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="Emergency" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="Ready" to="Ready" />
+    <Transition from="Paused" to="Paused" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+</StateMachine>

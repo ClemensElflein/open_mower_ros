@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>openmower_bringup</name>
+  <version>0.1.0</version>
+  <description>OpenMower startup, YAML migration and private backups.</description>
+  <maintainer email="info@openmower.de">OpenMower maintainers</maintainer>
+  <license>GPL-3.0-or-later</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-shapely</exec_depend>
+  <exec_depend>openmower_map</exec_depend>
+  <exec_depend>openmower_coverage</exec_depend>
+  <exec_depend>openmower_navigation</exec_depend>
+  <exec_depend>openmower_perimeter</exec_depend>
+  <exec_depend>diagnostic_aggregator</exec_depend>
+  <exec_depend>openmower_mission</exec_depend>
+  <exec_depend>openmower_diagnostics</exec_depend>
+  <exec_depend>openmower_gateway</exec_depend>
+  <exec_depend>openmower_ntrip</exec_depend>
+  <exec_depend>openmower_localization</exec_depend>
+  <exec_depend>mower_comms</exec_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

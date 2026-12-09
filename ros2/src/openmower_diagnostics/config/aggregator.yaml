@@ -1,0 +1,8 @@
+analyzer:
+  ros__parameters:
+    pub_rate: 1.0
+    analyzers:
+      mower:
+        type: diagnostic_aggregator/GenericAnalyzer
+        path: OpenMower
+        startswith: ['openmower_diagnostics', 'OpenMower hardware']

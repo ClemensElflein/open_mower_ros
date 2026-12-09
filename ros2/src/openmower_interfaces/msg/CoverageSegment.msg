@@ -1,0 +1,9 @@
+uint8 CUT=0
+uint8 TRANSFER=1
+int8 FORWARD=1
+int8 REVERSE=-1
+string id
+uint8 kind
+int8 direction
+string[] sample_ids
+nav_msgs/Path path

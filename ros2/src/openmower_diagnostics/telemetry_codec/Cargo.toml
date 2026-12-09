@@ -1,0 +1,10 @@
+[package]
+name = "openmower-telemetry-codec"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+bhttp = { version = "=0.7.2", default-features = false }
+hex = "=0.4.3"
+ohttp = { version = "=0.7.2", default-features = false, features = ["client", "server", "rust-hpke"] }

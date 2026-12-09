@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.22)
+project(openmower_navigation)
+
+find_package(ament_cmake REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav2_ros_common REQUIRED)
+find_package(openmower_interfaces REQUIRED)
+find_package(opennav_docking_core REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+
+add_library(openmower_charging_dock SHARED src/mower_charging_dock.cpp)
+target_compile_features(openmower_charging_dock PRIVATE cxx_std_17)
+target_include_directories(openmower_charging_dock PRIVATE include)
+target_link_libraries(openmower_charging_dock PRIVATE
+  geometry_msgs::geometry_msgs__rosidl_generator_cpp
+  nav2_ros_common::nav2_ros_common
+  openmower_interfaces::openmower_interfaces__rosidl_typesupport_cpp
+  opennav_docking_core::opennav_docking_core
+  pluginlib::pluginlib rclcpp::rclcpp tf2::tf2 tf2_geometry_msgs::tf2_geometry_msgs)
+pluginlib_export_plugin_description_file(opennav_docking_core dock_plugin.xml)
+install(TARGETS openmower_charging_dock LIBRARY DESTINATION lib)
+install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  add_executable(test_charge_observation test/test_charge_observation.cpp)
+  target_compile_features(test_charge_observation PRIVATE cxx_std_17)
+  target_include_directories(test_charge_observation PRIVATE include)
+  add_test(NAME charge_observation COMMAND test_charge_observation)
+endif()
+ament_package()

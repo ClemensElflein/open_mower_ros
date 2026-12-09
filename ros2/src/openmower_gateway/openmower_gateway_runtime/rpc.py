@@ -1,0 +1,347 @@
+"""JSON-RPC routing, typed service calls and provider leases."""
+
+import re
+import sqlite3
+import time
+import uuid
+from functools import partial
+from dataclasses import dataclass
+
+from openmower_gateway.msg import RpcRequest
+from openmower_interfaces.srv import SaveMap
+
+from .wire import MAX_PACKET, RpcError, decode, encode, parse_rpc
+
+LEASE = 15
+RPC_TIMEOUT = 5.0
+MAX_PENDING = 32
+METHOD_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\Z')
+RESERVED = ('meta.', 'ext.', 'mission.', 'map.', 'rpc.', 'diagnostics.', 'telemetry.')
+
+
+@dataclass
+class Pending:
+    deadline: float
+    done: object
+    client: object = None
+    provider: str = ''
+
+
+class Rpc:
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.pending = {}
+        self.providers = {}
+        self.methods = {
+            'rpc.ping': self.ping, 'rpc.methods': self.list_methods,
+            'mission.get_state': self.snapshot, 'mission.command': self.command,
+            'map.get': self.map_get, 'map.replace': self.map_replace,
+            'diagnostics.get': self.diagnostics, 'mowing.plan': gateway.preview.request,
+            'events.history': self.events, 'events.history.list': self.dates,
+            'events.history.delete': self.delete_events,
+            'position.history': self.positions, 'position.history.list': self.jobs,
+            'position.history.delete': self.delete_positions, 'logs.recent': self.logs,
+        }
+        self.mutations = {'mission.command', 'map.replace', 'events.history.delete',
+                          'position.history.delete'}
+        if gateway.simulation is not None:
+            self.methods['sim.state.get'] = gateway.simulation.get
+            for name in gateway.simulation.clients:
+                self.methods[name] = partial(gateway.simulation.change, name)
+                self.mutations.add(name)
+
+    def register(self, req, res):
+        expires = time.monotonic() + LEASE
+        previous = self.providers.get(req.node_id)
+        methods = set(req.methods)
+        if (not METHOD_NAME.fullmatch(req.node_id) or len(methods) > 64
+                or (previous is None and len(self.providers) >= 16)
+                or any(not METHOD_NAME.fullmatch(method) or method in self.methods
+                       or method.startswith(RESERVED) for method in methods)):
+            res.reason = 'Invalid provider, methods, or registration limit'
+            return res
+        occupied = set().union(*(names for node_id, (names, _) in self.providers.items()
+                                 if node_id != req.node_id))
+        if methods & occupied:
+            res.reason = 'Method already has a registered provider'
+            return res
+        if methods:
+            self.providers[req.node_id] = (methods, expires)
+        else:
+            self.providers.pop(req.node_id, None)
+        res.accepted = True
+        res.lease_seconds = LEASE
+        return res
+
+    def expire(self, now):
+        for node_id, (_, expires) in list(self.providers.items()):
+            if now >= expires:
+                del self.providers[node_id]
+        for key, pending in list(self.pending.items()):
+            if now >= pending.deadline:
+                del self.pending[key]
+                if pending.client is not None:
+                    pending.client.remove_pending_request(key)
+                pending.done(None, RpcError(-32001, 'ROS request timed out'))
+
+    def request(self, packet):
+        request_id = None
+        try:
+            request = parse_rpc(packet.payload)
+            request_id = request['id']
+            method = request.get('method')
+            if request.get('jsonrpc') != '2.0' or not isinstance(method, str):
+                raise RpcError(-32600, 'Invalid JSON-RPC version or method')
+            if method.startswith(('meta.', 'ext.')):
+                return
+            params = request.get('params', {})
+            if not isinstance(params, (dict, list)):
+                raise RpcError(-32602, 'Params must be an object or array')
+            provider = self.provider(method)
+            handler = self.methods.get(method)
+            if handler is None and provider is None:
+                raise RpcError(-32601, f'Method "{method[:96]}" not found')
+            if method in self.mutations or provider is not None:
+                if packet.source.read_only:
+                    raise RpcError(-32002, 'Broker connection is read-only')
+                if packet.retained or packet.duplicate:
+                    raise RpcError(-32003, 'Retained or replayed commands are rejected')
+                if not self.gateway.history.reserve(request_id):
+                    raise RpcError(-32003, 'Request ID was already used or replay storage is full')
+            if provider is not None:
+                self.forward(provider, method, params, packet, request_id)
+            else:
+                result = handler(params, packet, request_id)
+                if result is not None:
+                    self.reply(packet, request_id, result)
+        except RpcError as error:
+            self.reply(packet, request_id, error=error)
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            self.reply(packet, request_id, error=RpcError(-32602, 'Invalid method parameter(s)'))
+        except sqlite3.Error:
+            self.reply(packet, request_id, error=RpcError(-32001, 'Local history or replay store unavailable'))
+
+    @staticmethod
+    def reply(packet, request_id, result=None, error=None):
+        if not packet.source.valid(packet.generation):
+            return
+        response = {'jsonrpc': '2.0', 'id': request_id}
+        if error is not None:
+            response['error'] = {'code': error.code, 'message': str(error)}
+            if error.data is not None:
+                response['error']['data'] = error.data
+        else:
+            response['result'] = result
+        try:
+            payload = encode(response)
+            if len(payload.encode()) > MAX_PACKET:
+                raise ValueError('Response too large')
+        except (ValueError, OverflowError, RecursionError):
+            payload = encode({'jsonrpc': '2.0', 'id': request_id,
+                              'error': {'code': -32603, 'message': 'Invalid or oversized RPC response'}})
+        packet.source.publish('rpc/response', payload)
+
+    def call(self, client, request, done):
+        if not client.service_is_ready() or len(self.pending) >= MAX_PENDING:
+            done(None, RpcError(-32001, 'ROS service unavailable or gateway is busy'))
+            return
+        try:
+            future = client.call_async(request)
+        except (RuntimeError, ValueError):
+            done(None, RpcError(-32001, 'ROS service unavailable'))
+            return
+        self.pending[future] = Pending(time.monotonic() + RPC_TIMEOUT, done, client)
+
+        def completed(finished):
+            pending = self.pending.pop(finished, None)
+            if pending:
+                try:
+                    result = finished.result()
+                except Exception:
+                    pending.done(None, RpcError(-32603, 'ROS request failed'))
+                else:
+                    pending.done(result, None)
+
+        future.add_done_callback(completed)
+
+    def provider(self, method):
+        return next((node_id for node_id, (methods, _) in self.providers.items()
+                     if method in methods), None)
+
+    def forward(self, provider, method, params, packet, request_id):
+        if len(self.pending) >= MAX_PENDING:
+            raise RpcError(-32001, 'Gateway is busy')
+        call_id = uuid.uuid4().hex
+        msg = RpcRequest(node_id=provider, call_id=call_id, id=request_id, method=method,
+                         params=encode(params))
+        callback = lambda result, error: self.reply(packet, request_id, result, error)
+        self.pending[call_id] = Pending(time.monotonic() + RPC_TIMEOUT, callback, provider=provider)
+        self.gateway.provider_pub.publish(msg)
+
+    def provider_response(self, msg):
+        pending = self.pending.get(msg.call_id)
+        if pending is None or pending.provider != msg.node_id:
+            return
+        del self.pending[msg.call_id]
+        if msg.error_code:
+            pending.done(None, RpcError(msg.error_code, msg.error_message[:512]))
+            return
+        try:
+            if len(msg.result.encode()) > MAX_PACKET:
+                raise ValueError('Oversized provider reply')
+            result = decode(msg.result)
+        except (ValueError, RecursionError):
+            pending.done(None, RpcError(-32603, 'Invalid provider JSON response'))
+        else:
+            pending.done(result, None)
+
+    @staticmethod
+    def ping(*_args):
+        return 'pong'
+
+    def list_methods(self, _params, packet, _request_id):
+        names = set(self.methods)
+        if not packet.source.local:
+            names.discard('logs.recent')
+            names.discard('diagnostics.get')
+        if packet.source.read_only:
+            return sorted(names - self.mutations)
+        return sorted(names.union(*(methods for methods, _ in self.providers.values())))
+
+    def snapshot(self, _params, packet, _request_id):
+        data = self.gateway.retained.get((packet.source, 'mission/state/json'))
+        if not data:
+            raise RpcError(-32001, 'Mission snapshot is unavailable')
+        return decode(data)
+
+    def diagnostics(self, _params, packet, _request_id):
+        data = self.gateway.retained.get((packet.source, 'diagnostics/json'))
+        if not data:
+            raise RpcError(-32001, 'Operator diagnostics are unavailable')
+        return decode(data)
+
+    def command(self, params, packet, request_id):
+        if not isinstance(params, dict):
+            raise RpcError(-32602, 'Expected command, optional argument and expected_revision')
+        command = params.get('command')
+        argument = params.get('argument', '')
+        revision = params.get('expected_revision')
+        if (not isinstance(command, str) or not 1 <= len(command) <= 64
+                or not isinstance(argument, str) or len(argument) > 256
+                or (revision is not None and (type(revision) is not int or not 0 <= revision < 2**64))):
+            raise RpcError(-32602, 'Invalid mission command or revision')
+
+        def done(reply, error):
+            if error is None and not reply.accepted:
+                error = RpcError(-32002, reply.message or 'Mission rejected the command',
+                                 {'reason_code': reply.reason_code, 'revision': reply.revision})
+            result = None if error else {'accepted': True, 'revision': reply.revision,
+                                         'reason_code': reply.reason_code, 'message': reply.message}
+            self.reply(packet, request_id, result, error)
+
+        self.gateway.mission_command(command, argument, 'mqtt:' + request_id, revision, done)
+
+    def map_get(self, _params, _packet, _request_id):
+        if self.gateway.map_document is None:
+            raise RpcError(-32001, 'Map service is unavailable')
+        return {'map': self.gateway.map_document, 'revision': self.gateway.map_revision}
+
+    def map_replace(self, params, packet, request_id):
+        gateway = self.gateway
+        if gateway.map_document is None or gateway.map_writing:
+            raise RpcError(-32001, 'Map service is unavailable or saving a previous request')
+        legacy = isinstance(params, list)
+        if legacy:
+            if len(params) != 1:
+                raise RpcError(-32602, 'Missing map parameter')
+            proposed = params[0]
+            revision = gateway.map_revision
+        else:
+            proposed = params.get('map')
+            revision = params.get('expected_revision', gateway.map_revision)
+        if not isinstance(proposed, dict) or not isinstance(revision, str):
+            raise RpcError(-32602, 'Expected map object and revision')
+        if not all(isinstance(proposed.get(key), list) for key in ('areas', 'docking_stations')):
+            raise RpcError(-32602, 'Expected area and docking station lists')
+        if revision != gateway.map_revision:
+            raise RpcError(-32002, 'Map changed; refresh the current revision before saving',
+                           {'revision': gateway.map_revision})
+        # The deployed app strips fields outside its editing schema. Preserve
+        # map and record extensions for that client, including saved holes.
+        if legacy or 'expected_revision' not in params:
+            previous = gateway.map_document
+            proposed = {**previous, **proposed}
+            for key in ('areas', 'docking_stations'):
+                originals = {item['id']: item for item in previous[key]}
+                proposed[key] = [merge_record(originals.get(item['id'], {}), item) for item in proposed[key]]
+            if proposed.get('selected_dock_id') not in {dock['id'] for dock in proposed['docking_stations']}:
+                proposed.pop('selected_dock_id', None)
+        payload = encode(proposed)
+        area_count = len(proposed['areas'])
+        gateway.map_writing = True
+
+        def done(reply, error):
+            gateway.map_writing = False
+            gateway.map_refresh = 0
+            if error is None and not reply.success:
+                error = RpcError(-32002, reply.reason, {'revision': reply.revision})
+            if error:
+                self.reply(packet, request_id, error=error)
+                return
+            result = f'Successfully stored map ({area_count} areas)' if legacy else {
+                'revision': reply.revision, 'reason': reply.reason,
+            }
+            self.reply(packet, request_id, result)
+
+        self.call(gateway.map_save, SaveMap.Request(expected_revision=revision, map_json=payload), done)
+
+    @staticmethod
+    def parameter(params, name):
+        if isinstance(params, list):
+            value = params[0] if len(params) == 1 else None
+        else:
+            value = params.get(name)
+        if value is not None and (not isinstance(value, str) or len(value) > 128):
+            raise RpcError(-32602, f'Invalid {name}')
+        return value
+
+    def events(self, params, *_args):
+        return self.gateway.history.events(self.parameter(params, 'date'))
+
+    def dates(self, *_args):
+        return self.gateway.history.dates()
+
+    def delete_events(self, params, *_args):
+        return self.gateway.history.delete_events(self.parameter(params, 'date'))
+
+    def positions(self, params, *_args):
+        return self.gateway.history.track(self.parameter(params, 'job_id'))
+
+    def jobs(self, *_args):
+        return self.gateway.history.jobs()
+
+    def delete_positions(self, params, *_args):
+        mission = self.gateway.mission.message
+        return self.gateway.history.delete_track(self.parameter(params, 'job_id'),
+                                                 mission.job_id if mission else '')
+
+    def logs(self, params, packet, _request_id):
+        if not packet.source.local:
+            raise RpcError(-32601, 'Method "logs.recent" not found')
+        if not isinstance(params, dict):
+            raise RpcError(-32602, 'Expected log filter object')
+        levels = {'DEBUG': 10, 'INFO': 20, 'WARN': 30, 'ERROR': 40, 'FATAL': 50}
+        since, limit, level = params.get('since', 0), params.get('limit', 200), params.get('level', 'WARN')
+        if (type(since) not in (int, float) or type(limit) is not int or not 1 <= limit <= 500
+                or level not in levels):
+            raise RpcError(-32602, 'Invalid log filter')
+        return [{**entry, 'level': next((name for name, value in levels.items()
+                                        if value == entry['level']), 'UNKNOWN')}
+                for entry in self.gateway.logs
+                if entry['t'] > since and entry['level'] >= levels[level]][-limit:]
+
+
+def merge_record(original, edited):
+    return {**original, **edited, 'properties': {
+        **original.get('properties', {}), **edited.get('properties', {}),
+    }}

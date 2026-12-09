@@ -1,0 +1,873 @@
+#include "channels.hpp"
+
+#include <arpa/inet.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cctype>
+#include <ctime>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <random>
+#include <fstream>
+#include <iomanip>
+#include <ranges>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <openmower_interfaces/msg/mission_state.hpp>
+#include <openmower_interfaces/srv/mission_command.hpp>
+#include <sensor_msgs/msg/battery_state.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/magnetic_field.hpp>
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8_multi_array.hpp>
+#include <xbot-service-interface/HeatshrinkEncode.hpp>
+#include <xbot-service-interface/Socket.hpp>
+#include <xbot/config.hpp>
+
+#include "BmsServiceInterfaceBase.hpp"
+#include "DiffDriveServiceInterfaceBase.hpp"
+#include "EmergencyServiceInterfaceBase.hpp"
+#include "GpsServiceInterfaceBase.hpp"
+#include "HighLevelServiceInterfaceBase.hpp"
+#include "ImuServiceInterfaceBase.hpp"
+#include "InputServiceInterfaceBase.hpp"
+#include "MetaServiceInterfaceBase.hpp"
+#include "MowerServiceInterfaceBase.hpp"
+#include "PowerServiceInterfaceBase.hpp"
+#include "service_ids.h"
+
+namespace mower_comms {
+namespace {
+using namespace xbot;
+using serviceif::Context;
+using MissionState = openmower_interfaces::msg::MissionState;
+using MissionCommand = openmower_interfaces::srv::MissionCommand;
+
+uint32_t ip_address(const std::string& value) {
+  in_addr ip{};
+  if (inet_pton(AF_INET, value.c_str(), &ip) != 1 || ip.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(ip.s_addr))) {
+    throw std::invalid_argument("xbot requires explicit unicast IPv4 bind_ip and peer_ip");
+  }
+  return ntohl(ip.s_addr);
+}
+
+std::string firmware_default(const std::string& profile) {
+  return profile == "v1" ? "openmower-v1-bridge" : "OPEN_MOWER_V2";
+}
+
+rclcpp::NodeOptions child_options() { return rclcpp::NodeOptions().use_global_arguments(false); }
+
+// Generated interfaces check service type and version. Filter their view of
+// discovery before they register an interest in any non-designated endpoint.
+class PeerDiscovery final : public serviceif::ServiceDiscovery {
+ public:
+  PeerDiscovery(serviceif::ServiceDiscovery& source, const std::string& bind, uint32_t peer)
+      : source_(source), peer_(peer), observer_(config::sd_multicast_address, config::multicast_port) {
+    if (!observer_.SetMulticastIfAddress(bind) || !observer_.Start() ||
+        !observer_.JoinMulticast(config::sd_multicast_address) || !observer_.SetReceiveTimeoutMicros(100000)) {
+      throw std::runtime_error("cannot observe xbot peers on the configured link");
+    }
+    watch_ = std::jthread([this](std::stop_token stop) { observe(stop); });
+  }
+  bool ambiguous() const { return Clock::now() < conflict_until_.load(); }
+  void RegisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.RegisterCallbacks(callback); }
+  void UnregisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.UnregisterCallbacks(callback); }
+  std::unique_ptr<serviceif::ServiceInfo> GetServiceInfo(uint16_t id) override {
+    auto info = source_.GetServiceInfo(id);
+    if (!info || info->ip != peer_ || info->port == 0) return {};
+    return info;
+  }
+
+ private:
+  void observe(std::stop_token stop) {
+    std::vector<uint8_t> bytes;
+    uint16_t last_port{};
+    Clock::time_point last_seen{};
+    // Claimed services advertise every 10 seconds. Keep both observations
+    // visible briefly across that interval rather than trusting the last one.
+    constexpr auto lifetime = 12s;
+    while (!stop.stop_requested()) {
+      uint32_t source_ip{};
+      uint16_t source_port{};
+      if (!observer_.ReceivePacket(source_ip, source_port, bytes) || source_ip != peer_ ||
+          bytes.size() < sizeof(datatypes::XbotHeader)) continue;
+      datatypes::XbotHeader header;
+      std::memcpy(&header, bytes.data(), sizeof(header));
+      if (header.protocol_version != 1 || header.message_type != datatypes::MessageType::SERVICE_ADVERTISEMENT ||
+          header.service_id != service_ids::META || header.payload_size != bytes.size() - sizeof(header)) continue;
+      try {
+        const auto info = nlohmann::json::from_cbor(bytes.begin() + sizeof(header), bytes.end()).get<serviceif::ServiceInfo>();
+        if (info.service_id_ != service_ids::META || info.ip != peer_ || info.port == 0) continue;
+        const auto now = Clock::now();
+        if (last_port && info.port != last_port && now - last_seen < lifetime) conflict_until_.store(now + lifetime);
+        last_port = info.port;
+        last_seen = now;
+      } catch (const nlohmann::json::exception&) {
+        // Metadata that the pinned discovery cannot decode does not name a peer.
+      }
+    }
+  }
+
+  serviceif::ServiceDiscovery& source_;
+  uint32_t peer_;
+  serviceif::Socket observer_;
+  std::atomic<Clock::time_point> conflict_until_{};
+  std::jthread watch_;
+};
+
+template <class Base>
+class Channel : public Base {
+ public:
+  Channel(uint16_t id, const char* name, const std::string& ns, Context context, ChannelState& state)
+      : Base(id, context), node(std::make_shared<rclcpp::Node>(std::string("mower_comms_") + name, ns, child_options())),
+        state_(state) {}
+
+  rclcpp::Node::SharedPtr node;
+
+ protected:
+  void OnServiceConnected(uint16_t id) override { state_.connected(id, true); }
+  void OnServiceDisconnected(uint16_t id) override {
+    Base::OnServiceDisconnected(id);
+    state_.connected(id, false);
+  }
+  ChannelState& state_;
+};
+
+class Meta final : public Channel<MetaServiceInterfaceBase> {
+ public:
+  Meta(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
+      : Channel(service_ids::META, "meta", ns, ctx, state), config_(settings) {}
+
+  void poll() {
+    const auto old = state_.get();
+    if (!old.claimed[service_ids::META]) return;
+    uint16_t major = 0;
+    char version[50]{}, variant[50]{};
+    uint16_t version_len = sizeof(version), variant_len = sizeof(variant);
+    const bool version_ok = CallGetMajorVersion(major, 200) && CallGetFirmwareVersion(version, version_len, 200);
+    const bool variant_ok = version_ok && CallGetRobotVariant(variant, variant_len, 200);
+    const std::string firmware(version, std::min<size_t>(version_len, strnlen(version, sizeof(version))));
+    const bool is_bridge = firmware.starts_with("openmower-v1-bridge/");
+    const std::scoped_lock lock(state_.mutex);
+    if (!state_.samples.claimed[service_ids::META] || state_.samples.generation != old.generation) return;
+    state_.samples.compatible = version_ok && major == 1 && ((config_.profile == "v1") == is_bridge) &&
+        (config_.profile == "v1" || variant_ok);
+    state_.samples.firmware = version_ok ? firmware : std::string{};
+    state_.samples.robot_variant = variant_ok ? std::string(variant, strnlen(variant, sizeof(variant))) : std::string{};
+  }
+
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterRobotFirmware(config_.firmware_variant.data(), config_.firmware_variant.size());
+    return CommitTransaction();
+  }
+  const Settings& config_;
+};
+
+class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
+ public:
+  Emergency(const std::string& ns, Context ctx, ChannelState& state)
+      : Channel(service_ids::EMERGENCY, "emergency", ns, ctx, state) {}
+
+  void send(bool clear, bool incompatible) {
+    const uint16_t add = incompatible ? EmergencyReason::FIRMWARE_INCOMPATIBLE : 0;
+    uint16_t remove = EmergencyReason::HIGH_LEVEL;
+    if (!incompatible) remove |= EmergencyReason::FIRMWARE_INCOMPATIBLE;
+    if (clear) remove |= EmergencyReason::LATCH | EmergencyReason::MOWER_RPM_TIMEOUT;
+    const uint16_t data[]{add, remove};
+    SendHighLevelEmergency(data, 2);
+  }
+
+ private:
+  void OnEmergencyReasonChanged(const uint16_t& reason) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.emergency = reason;
+    state_.samples.emergency_time = Clock::now();
+  }
+};
+
+class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
+ public:
+  Drive(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
+      : Channel(service_ids::DIFF_DRIVE, "drive", ns, ctx, state), config_(settings),
+        twist_(node->create_publisher<geometry_msgs::msg::TwistStamped>("hardware/twist", rclcpp::SensorDataQoS())) {}
+
+  void send(const Target& target) {
+    const double values[]{std::clamp(target.linear / config_.linear_per_duty, -1.0, 1.0), 0, 0, 0, 0,
+        std::clamp(target.angular / config_.angular_per_duty, -1.0, 1.0)};
+    SendControlTwist(values, 6);
+  }
+
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterWheelDistance(config_.wheel_distance);
+    SetRegisterWheelTicksPerMeter(config_.ticks_per_meter);
+    return CommitTransaction();
+  }
+  void OnActualTwistChanged(const double* value, uint32_t length) override {
+    if (length != 6 || !std::all_of(value, value + length, [](double v) { return std::isfinite(v); })) return;
+    geometry_msgs::msg::TwistStamped msg;
+    msg.header.stamp = node->now();
+    msg.header.frame_id = config_.base_frame;
+    msg.twist.linear.x = value[0]; msg.twist.linear.y = value[1]; msg.twist.linear.z = value[2];
+    msg.twist.angular.x = value[3]; msg.twist.angular.y = value[4]; msg.twist.angular.z = value[5];
+    twist_->publish(msg);
+  }
+  void OnLeftESCStatusChanged(const DriveEscStatus& value) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.left_time = Clock::now();
+    state_.samples.left_ok = value == DriveEscStatus::OK || value == DriveEscStatus::RUNNING;
+  }
+  void OnRightESCStatusChanged(const DriveEscStatus& value) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.right_time = Clock::now();
+    state_.samples.right_ok = value == DriveEscStatus::OK || value == DriveEscStatus::RUNNING;
+  }
+  const Settings& config_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_;
+};
+
+class Mower final : public Channel<MowerServiceInterfaceBase> {
+ public:
+  Mower(const std::string& ns, Context ctx, ChannelState& state)
+      : Channel(service_ids::MOWER, "blade", ns, ctx, state) {}
+
+ private:
+  void OnMowerStatusChanged(const MowerEscStatus& value) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.blade_time = Clock::now();
+    state_.samples.blade_ok = value == MowerEscStatus::OK || value == MowerEscStatus::RUNNING;
+    if (!state_.samples.blade_ok) state_.samples.rpm_time = {};
+  }
+  void OnMowerMotorRPMChanged(const float& rpm) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.blade_rpm = rpm;
+    state_.samples.rpm_time = Clock::now();
+  }
+  void OnMowerMotorTemperatureChanged(const float& temperature) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.motor_temperature = temperature;
+  }
+  void OnRainDetectedChanged(const uint8_t& rain) override {
+    const std::scoped_lock lock(state_.mutex);
+    state_.samples.rain = rain != 0;
+    state_.samples.rain_time = Clock::now();
+  }
+};
+
+class Power final : public Channel<PowerServiceInterfaceBase> {
+ public:
+  Power(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
+      : Channel(service_ids::POWER, "power", ns, ctx, state), config_(settings),
+        battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/battery", rclcpp::SensorDataQoS())) {}
+
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    // V1 charge policy is entirely in the native validated board configuration.
+    if (config_.profile == "v2" && !(config_.battery_critical_low > 0 && config_.battery_critical_high > config_.battery_critical_low &&
+          config_.battery_empty > 0 && config_.battery_full > config_.battery_empty)) return false;
+    StartTransaction(true);
+    SetRegisterBatteryEmptyVoltage(config_.battery_empty);
+    SetRegisterBatteryFullVoltage(config_.battery_full);
+    SetRegisterCriticalBatteryLowVoltage(config_.battery_critical_low);
+    SetRegisterCriticalBatteryHighVoltage(config_.battery_critical_high);
+    if (config_.charge_voltage > 0.0) SetRegisterChargeVoltage(config_.charge_voltage);
+    if (config_.charge_current > 0.0) SetRegisterChargeCurrent(config_.charge_current);
+    if (config_.charge_termination_current > 0.0) SetRegisterTerminationCurrent(config_.charge_termination_current);
+    if (config_.charge_precharge_current > 0.0) SetRegisterPreChargeCurrent(config_.charge_precharge_current);
+    return CommitTransaction();
+  }
+  void OnTransactionStart(uint64_t) override {
+    voltage_ = charge_voltage_ = current_ = percentage_ = NAN;
+    charger_enabled_ = false;
+  }
+  void OnTransactionEnd() override {
+    const bool valid_voltage = std::isfinite(voltage_) && voltage_ > 0;
+    const bool charging = charger_enabled_ && std::isfinite(current_) && current_ > 0.05;
+    {
+      const std::scoped_lock lock(state_.mutex);
+      state_.samples.power_time = valid_voltage ? Clock::now() : Clock::time_point{};
+      state_.samples.battery_voltage = voltage_;
+      state_.samples.charge_voltage = charge_voltage_;
+      state_.samples.charging = charging;
+    }
+    sensor_msgs::msg::BatteryState msg;
+    msg.header.stamp = node->now();
+    msg.voltage = voltage_;
+    msg.percentage = percentage_;
+    msg.current = charging ? current_ : NAN;
+    msg.temperature = msg.charge = msg.capacity = msg.design_capacity = NAN;
+    msg.present = valid_voltage;
+    msg.power_supply_status = charging ? msg.POWER_SUPPLY_STATUS_CHARGING : msg.POWER_SUPPLY_STATUS_UNKNOWN;
+    battery_->publish(msg);
+  }
+  void OnBatteryVoltageChanged(const float& value) override { voltage_ = value; }
+  void OnBatteryVoltageADCChanged(const float& value) override { if (!std::isfinite(voltage_)) voltage_ = value; }
+  void OnChargeVoltageChanged(const float& value) override { charge_voltage_ = value; }
+  void OnChargeVoltageADCChanged(const float& value) override { if (!std::isfinite(charge_voltage_)) charge_voltage_ = value; }
+  void OnChargeCurrentChanged(const float& value) override { current_ = value; }
+  void OnBatteryPercentageChanged(const float& value) override { percentage_ = value >= 0 && value <= 1 ? value : NAN; }
+  void OnChargerEnabledChanged(const uint8_t& value) override { charger_enabled_ = value != 0; }
+  const Settings& config_;
+  rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
+  float voltage_{NAN}, charge_voltage_{NAN}, current_{NAN}, percentage_{NAN};
+  bool charger_enabled_{};
+};
+
+class Imu final : public Channel<ImuServiceInterfaceBase> {
+ public:
+  Imu(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
+      : Channel(service_ids::IMU, "imu", ns, ctx, state), config_(settings),
+        sensor_(node->create_publisher<sensor_msgs::msg::Imu>("hardware/imu", rclcpp::SensorDataQoS())),
+        mag_(node->create_publisher<sensor_msgs::msg::MagneticField>("hardware/magnetic_field", rclcpp::SensorDataQoS())) {}
+
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    const int8_t mapping[]{static_cast<int8_t>(config_.axis_remap[0]), static_cast<int8_t>(config_.axis_remap[1]),
+        static_cast<int8_t>(config_.axis_remap[2])};
+    StartTransaction(true);
+    SetRegisterAxisRemap(mapping, 3);
+    return CommitTransaction();
+  }
+  void OnAxesChanged(const double* value, uint32_t length) override {
+    if (length != 9 || !std::all_of(value, value + 6, [](double v) { return std::isfinite(v); })) return;
+    sensor_msgs::msg::Imu msg;
+    msg.header.stamp = node->now();
+    msg.header.frame_id = config_.imu_frame;
+    msg.orientation_covariance[0] = -1;
+    msg.linear_acceleration.x = value[0]; msg.linear_acceleration.y = value[1]; msg.linear_acceleration.z = value[2];
+    msg.angular_velocity.x = value[3]; msg.angular_velocity.y = value[4]; msg.angular_velocity.z = value[5];
+    sensor_->publish(msg);
+    if (!std::all_of(value + 6, value + length, [](double v) { return std::isfinite(v); })) return;
+    sensor_msgs::msg::MagneticField mag;
+    mag.header = msg.header;
+    mag.magnetic_field.x = value[6] * 1e-6;
+    mag.magnetic_field.y = value[7] * 1e-6;
+    mag.magnetic_field.z = value[8] * 1e-6;
+    mag_->publish(mag);
+  }
+  const Settings& config_;
+  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr sensor_;
+  rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr mag_;
+};
+
+std::string gga(double lat, double lon, double height, int quality) {
+  const auto coordinate = [](double value, int width) {
+    const auto degrees = static_cast<int>(std::abs(value));
+    const auto minutes = (std::abs(value) - degrees) * 60;
+    std::ostringstream result;
+    result << std::setfill('0') << std::setw(width) << degrees << std::setw(8) << std::fixed << std::setprecision(5) << minutes;
+    return result.str();
+  };
+  std::time_t now = std::time(nullptr);
+  std::tm utc{};
+  gmtime_r(&now, &utc);
+  std::ostringstream payload;
+  payload << "GPGGA," << std::put_time(&utc, "%H%M%S") << ',' << coordinate(lat, 2) << ',' << (lat < 0 ? 'S' : 'N')
+          << ',' << coordinate(lon, 3) << ',' << (lon < 0 ? 'W' : 'E') << ',' << quality << ",00,,"
+          << std::fixed << std::setprecision(2) << height << ",M,,M,,";
+  const auto text = payload.str();
+  uint8_t checksum{};
+  for (const auto c : text) checksum ^= c;
+  std::ostringstream sentence;
+  sentence << '$' << text << '*' << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << +checksum;
+  return sentence.str();
+}
+
+class Gps final : public Channel<GpsServiceInterfaceBase> {
+ public:
+  Gps(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
+      : Channel(service_ids::GPS, "gps", ns, ctx, state), config_(settings),
+        fix_(node->create_publisher<sensor_msgs::msg::NavSatFix>("hardware/fix", rclcpp::SensorDataQoS())),
+        local_(node->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("hardware/gnss_local", rclcpp::SensorDataQoS())),
+        velocity_(node->create_publisher<geometry_msgs::msg::TwistWithCovarianceStamped>("hardware/gnss_velocity", rclcpp::SensorDataQoS())),
+        gga_(node->create_publisher<std_msgs::msg::String>("hardware/gga", 1)),
+        rtcm_(node->create_subscription<std_msgs::msg::UInt8MultiArray>("hardware/rtcm", rclcpp::QoS(10),
+            [this](const std_msgs::msg::UInt8MultiArray& msg) { inject(msg.data); })) {}
+
+ private:
+  void inject(const std::vector<uint8_t>& data) {
+    // An RTCM frame has at most 1023 bytes of payload plus header and CRC.
+    if (data.empty() || data.size() > 1029) return;
+    for (size_t i = 0; i < data.size(); i += 255) {
+      if (!SendRTCM(data.data() + i, std::min<size_t>(255, data.size() - i))) break;
+    }
+  }
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterBaudrate(config_.gps_baudrate);
+    SetRegisterProtocol(config_.gps_nmea ? ProtocolType::NMEA : ProtocolType::UBX);
+    SetRegisterUart(config_.gps_uart);
+    return CommitTransaction();
+  }
+  void OnTransactionStart(uint64_t) override {
+    position_.fill(NAN);
+    velocity_sample_.fill(NAN);
+    horizontal_ = vertical_ = yaw_ = yaw_accuracy_ = NAN;
+    quality_.clear();
+    stamp_ = node->now();
+  }
+  void OnPositionChanged(const double* value, uint32_t length) override {
+    if (length == position_.size()) std::copy_n(value, length, position_.begin());
+  }
+  void OnMotionVectorENUChanged(const double* value, uint32_t length) override {
+    if (length == velocity_sample_.size()) std::copy_n(value, length, velocity_sample_.begin());
+  }
+  void OnPositionHorizontalAccuracyChanged(const double& value) override { horizontal_ = value; }
+  void OnPositionVerticalAccuracyChanged(const double& value) override { vertical_ = value; }
+  void OnFixTypeChanged(const char* value, uint32_t length) override {
+    quality_.assign(value, strnlen(value, length));
+  }
+  void OnVehicleHeadingAndAccuracyChanged(const double* value, uint32_t length) override {
+    // Deployed clients accepted the original yaw/accuracy pair. The current
+    // schema permits a third validity field as emitted by the wire emulator.
+    if ((length == 2 || (length == 3 && value[2] == 1.0)) &&
+        std::isfinite(value[0]) && std::isfinite(value[1]) && value[1] > 0) {
+      yaw_ = value[0];
+      yaw_accuracy_ = value[1];
+    }
+  }
+  void OnTransactionEnd() override {
+    const bool finite_position = std::ranges::all_of(position_, [](double v) { return std::isfinite(v); });
+    const bool finite_accuracy = std::isfinite(horizontal_) && std::isfinite(vertical_) && horizontal_ > 0 && vertical_ > 0;
+    const bool known_fix = quality_ == "FIX" || quality_ == "FLOAT" || quality_ == "SINGLE";
+    if (config_.gps_absolute || config_.profile == "v1") {
+      sensor_msgs::msg::NavSatFix msg;
+      msg.header.frame_id = config_.gps_frame;
+      msg.header.stamp = stamp_;
+      msg.latitude = position_[0]; msg.longitude = position_[1]; msg.altitude = position_[2];
+      const bool valid = finite_position && std::abs(msg.latitude) <= 90 && std::abs(msg.longitude) <= 180 && known_fix;
+      msg.status.service = sensor_msgs::msg::NavSatStatus::SERVICE_GPS;
+      msg.status.status = !valid ? sensor_msgs::msg::NavSatStatus::STATUS_NO_FIX
+          : quality_ == "FIX" ? sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX : sensor_msgs::msg::NavSatStatus::STATUS_FIX;
+      if (valid && finite_accuracy) {
+        msg.position_covariance[0] = msg.position_covariance[4] = horizontal_ * horizontal_;
+        msg.position_covariance[8] = vertical_ * vertical_;
+        msg.position_covariance_type = msg.COVARIANCE_TYPE_DIAGONAL_KNOWN;
+      }
+      fix_->publish(msg);
+      if (valid && (last_gga_ == Clock::time_point{} || Clock::now() - last_gga_ >= 10s)) {
+        std_msgs::msg::String sentence;
+        sentence.data = gga(msg.latitude, msg.longitude, msg.altitude, quality_ == "FIX" ? 4 : quality_ == "FLOAT" ? 5 : 1);
+        gga_->publish(sentence);
+        last_gga_ = Clock::now();
+      }
+    } else if (finite_position && finite_accuracy && quality_ == "FIX") {
+      geometry_msgs::msg::PoseWithCovarianceStamped msg;
+      msg.header.frame_id = "map";
+      msg.header.stamp = stamp_;
+      msg.pose.pose.position.x = position_[0]; msg.pose.pose.position.y = position_[1]; msg.pose.pose.position.z = position_[2];
+      msg.pose.pose.orientation.w = 1;
+      msg.pose.covariance[0] = msg.pose.covariance[7] = horizontal_ * horizontal_;
+      msg.pose.covariance[14] = vertical_ * vertical_;
+      msg.pose.covariance[35] = -1;
+      if (std::isfinite(yaw_) && std::isfinite(yaw_accuracy_)) {
+        msg.pose.pose.orientation.z = std::sin(yaw_ / 2);
+        msg.pose.pose.orientation.w = std::cos(yaw_ / 2);
+        msg.pose.covariance[35] = yaw_accuracy_ * yaw_accuracy_;
+      }
+      local_->publish(msg);
+    }
+    if (known_fix && std::ranges::all_of(velocity_sample_, [](double v) { return std::isfinite(v); })) {
+      geometry_msgs::msg::TwistWithCovarianceStamped msg;
+      msg.header.stamp = stamp_;
+      msg.header.frame_id = "map";
+      msg.twist.twist.linear.x = velocity_sample_[0];
+      msg.twist.twist.linear.y = velocity_sample_[1];
+      msg.twist.twist.linear.z = velocity_sample_[2];
+      // Neither pinned firmware schema supplies the velocity covariance.
+      msg.twist.covariance[0] = -1;
+      velocity_->publish(msg);
+    }
+  }
+  const Settings& config_;
+  rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr fix_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr local_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr velocity_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr gga_;
+  rclcpp::Subscription<std_msgs::msg::UInt8MultiArray>::SharedPtr rtcm_;
+  rclcpp::Time stamp_{0, 0, RCL_ROS_TIME};
+  Clock::time_point last_gga_{};
+  std::array<double, 3> position_{}, velocity_sample_{};
+  double horizontal_{NAN}, vertical_{NAN}, yaw_{NAN}, yaw_accuracy_{NAN};
+  std::string quality_;
+};
+
+class PanelCommands {
+ public:
+  explicit PanelCommands(const rclcpp::Node::SharedPtr& node) : node_(node),
+      client_(node->create_client<MissionCommand>("mission/command")),
+      feedback_(node->create_publisher<std_msgs::msg::String>("hardware/panel_result", 10)) {
+    std::random_device random;
+    token_ = std::to_string(random()) + "-" + std::to_string(random());
+  }
+
+  void send(std::string name) {
+    static const std::map<std::string, std::string> legacy{
+      {"mower_logic:stop", "Pause"}, {"mower_logic:pause", "Pause"}, {"mower_logic:continue", "Resume"},
+      {"mower_logic:start_mowing", "StartMowing"}, {"mower_logic:dock", "Dock"},
+      {"mower_logic:home", "Dock"}, {"mower_logic:reset_emergency", "AcknowledgeEmergency"},
+    };
+    if (auto match = legacy.find(name); match != legacy.end()) name = match->second;
+    if (name.empty()) return;
+    // Keep retries and acknowledgements within the mission's typed command ledger.
+    const auto now = Clock::now();
+    std::scoped_lock lock(mutex_);
+    if (name == last_ && now - last_time_ < 350ms) return;
+    last_ = name;
+    last_time_ = now;
+    if (!client_->service_is_ready()) { result(name + " rejected: mission offline"); return; }
+    if (pending_) client_->remove_pending_request(*pending_);
+    auto request = std::make_shared<MissionCommand::Request>();
+    request->request_id = "panel-" + token_ + '-' + std::to_string(++sequence_);
+    request->command = name;
+    pending_ = client_->async_send_request(request, [this, name](rclcpp::Client<MissionCommand>::SharedFuture response) {
+      const auto reply = response.get();
+      result(name + (reply->accepted ? " accepted" : " rejected: " + reply->reason_code));
+    }).request_id;
+  }
+
+ private:
+  void result(std::string text) {
+    std_msgs::msg::String msg;
+    msg.data = std::move(text);
+    feedback_->publish(msg);
+  }
+  rclcpp::Node::SharedPtr node_;
+  rclcpp::Client<MissionCommand>::SharedPtr client_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr feedback_;
+  std::mutex mutex_;
+  std::optional<int64_t> pending_;
+  std::string token_, last_;
+  Clock::time_point last_time_{};
+  uint64_t sequence_{};
+};
+
+class Panel final : public Channel<HighLevelServiceInterfaceBase> {
+ public:
+  Panel(const std::string& ns, Context ctx, ChannelState& state)
+      : Channel(service_ids::HIGH_LEVEL, "panel", ns, ctx, state), commands_(node),
+        mission_(node->create_subscription<MissionState>("mission/state", rclcpp::QoS(1).transient_local(),
+            [this](const MissionState& msg) { display(msg); })),
+        gps_(node->create_subscription<sensor_msgs::msg::NavSatFix>("hardware/fix", rclcpp::SensorDataQoS(),
+            [this](const sensor_msgs::msg::NavSatFix& msg) {
+              const float quality = msg.status.status == sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX ? 1.0F :
+                  msg.status.status == sensor_msgs::msg::NavSatStatus::STATUS_FIX ? 0.5F : 0.0F;
+              SendGpsQuality(quality);
+            })) {}
+  PanelCommands& commands() { return commands_; }
+
+ private:
+  void OnActionChanged(const char* data, uint32_t count) override { commands_.send(std::string(data, strnlen(data, count))); }
+  void display(const MissionState& msg) {
+    const auto mode = msg.state == "Recording" ? HighLevelStatus::RECORDING :
+        (msg.state == "Mowing" || msg.state == "Docking" || msg.state == "Undocking") ? HighLevelStatus::AUTONOMOUS :
+        HighLevelStatus::IDLE;
+    StartTransaction();
+    SendStateID(mode);
+    SendStateName(msg.state.data(), std::min<size_t>(msg.state.size(), 100));
+    SendSubStateName(msg.substate.data(), std::min<size_t>(msg.substate.size(), 100));
+    SendCurrentArea(-1);
+    SendCurrentPath(static_cast<int16_t>(std::min<uint32_t>(msg.segment_index, INT16_MAX)));
+    SendCurrentPathIndex(static_cast<int16_t>(std::min<uint32_t>(msg.confirmed_index, INT16_MAX)));
+    CommitTransaction();
+  }
+  PanelCommands commands_;
+  rclcpp::Subscription<MissionState>::SharedPtr mission_;
+  rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr gps_;
+};
+
+class Input final : public Channel<InputServiceInterfaceBase> {
+ public:
+  Input(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings, PanelCommands& commands)
+      : Channel(service_ids::INPUT, "input", ns, ctx, state), commands_(commands),
+        mission_(node->create_subscription<MissionState>("mission/state", rclcpp::QoS(1).transient_local(),
+          [this](const MissionState& msg) {
+            auto value = msg.state;
+            std::ranges::transform(value, value.begin(), [](unsigned char c) { return std::tolower(c); });
+            const std::scoped_lock lock(mutex_);
+            current_ = std::move(value);
+          })) {
+    using Json = nlohmann::ordered_json;
+    Json config = Json::object();
+    if (!settings.input_config_file.empty()) {
+      std::ifstream file(settings.input_config_file);
+      if (!file) throw std::invalid_argument("cannot open input_config_file");
+      file >> config;
+    } else if (settings.commissioned) {
+      throw std::invalid_argument("commissioned V2 needs input_config_file");
+    }
+    if (!config.is_object()) throw std::invalid_argument("invalid input_config_file");
+    for (auto& driver : config.items()) {
+      if (!driver.value().is_array()) throw std::invalid_argument("input config driver must contain an array");
+      for (auto& input : driver.value()) {
+        if (!input.is_object() || actions_.size() == 64) throw std::invalid_argument("invalid input definition or too many inputs");
+        actions_.push_back(input.value("actions", Json::object()).get<std::map<std::string, std::string>>());
+        input.erase("name");
+        input.erase("actions");
+      }
+    }
+    auto payload = config.dump();
+    wire_ = HeatshrinkEncode(reinterpret_cast<uint8_t*>(payload.data()), payload.size());
+    if (wire_.size() > 1400) throw std::invalid_argument("input configuration exceeds xbot packet capacity");
+  }
+
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterInputConfigs(wire_.data(), wire_.size());
+    return CommitTransaction();
+  }
+  void OnInputEventChanged(const uint8_t* data, uint32_t length) override {
+    if (length != 2 || data[0] >= actions_.size()) return;
+    const auto type = static_cast<InputEventType>(data[1]);
+    if (type != InputEventType::SHORT && type != InputEventType::LONG) return;
+    const auto& actions = actions_[data[0]];
+    const std::scoped_lock lock(mutex_);
+    auto match = actions.find(current_ + (type == InputEventType::LONG ? "/long" : "/short"));
+    if (match == actions.end()) match = actions.find(current_);
+    if (match != actions.end()) commands_.send(match->second);
+  }
+  PanelCommands& commands_;
+  std::mutex mutex_;
+  std::string current_{"idle"};
+  std::vector<std::map<std::string, std::string>> actions_;
+  std::vector<uint8_t> wire_;
+  rclcpp::Subscription<MissionState>::SharedPtr mission_;
+};
+
+class Bms final : public Channel<BmsServiceInterfaceBase> {
+ public:
+  Bms(const std::string& ns, Context ctx, ChannelState& state)
+      : Channel(service_ids::BMS, "bms", ns, ctx, state),
+        identity_(node->create_publisher<std_msgs::msg::String>("hardware/bms_identity", rclcpp::QoS(1).transient_local())),
+        battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/bms", rclcpp::SensorDataQoS())) { publish_identity({}); }
+
+  void poll() {
+    if (!state_.get().claimed[service_ids::BMS]) return;
+    std::string current;
+    if (!CallGetDeviceInfo(current, 200)) current.clear();
+    std::scoped_lock lock(mutex_);
+    if (!state_.get().claimed[service_ids::BMS] || live_ == Clock::time_point{} || Clock::now() - live_ > 2s) current.clear();
+    if (current != last_identity_) publish_identity(std::move(current));
+  }
+
+ private:
+  void publish_identity(std::string text) {
+    last_identity_ = std::move(text);
+    std_msgs::msg::String msg;
+    msg.data = last_identity_;
+    identity_->publish(msg);
+  }
+  void OnServiceDisconnected(uint16_t id) override {
+    Channel::OnServiceDisconnected(id);
+    const std::scoped_lock lock(mutex_);
+    live_ = {};
+    publish_identity({});
+  }
+  void OnTransactionStart(uint64_t) override {
+    sample_ = sensor_msgs::msg::BatteryState{};
+    sample_.header.stamp = node->now();
+    sample_.voltage = sample_.current = sample_.percentage = sample_.temperature = NAN;
+    sample_.capacity = sample_.charge = sample_.design_capacity = NAN;
+  }
+  void OnTransactionEnd() override {
+    const std::scoped_lock lock(mutex_);
+    sample_.present = std::isfinite(sample_.voltage);
+    if (sample_.present) live_ = Clock::now();
+    battery_->publish(sample_);
+  }
+  void OnVoltageChanged(const float& value) override { sample_.voltage = value; }
+  void OnCurrentChanged(const float& value) override { sample_.current = value; }
+  void OnRelativeStateOfChargeChanged(const float& value) override { sample_.percentage = value / 100.F; }
+  void OnRemainingCapacityChanged(const float& value) override { sample_.charge = value; }
+  void OnFullChargeCapacityChanged(const float& value) override { sample_.capacity = value; }
+  void OnTemperatureChanged(const float& value) override { sample_.temperature = value; }
+  void OnCellVoltagesChanged(const float* value, uint32_t length) override { sample_.cell_voltage.assign(value, value + length); }
+  std::mutex mutex_;
+  Clock::time_point live_{};
+  std::string last_identity_;
+  sensor_msgs::msg::BatteryState sample_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr identity_;
+  rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
+};
+}  // namespace
+
+Settings::Settings(rclcpp::Node& node) {
+  profile = node.declare_parameter("profile", std::string("v2"));
+  if (profile != "v1" && profile != "v2") throw std::invalid_argument("profile must be v1 or v2");
+  bind_ip = node.declare_parameter("bind_ip", std::string("127.0.0.1"));
+  peer_ip = node.declare_parameter("peer_ip", std::string("127.0.0.1"));
+  ip_address(bind_ip);
+  ip_address(peer_ip);
+  commissioned = node.declare_parameter("commissioned", false);
+  enable_blade = node.declare_parameter("enable_blade", false);
+  firmware_variant = node.declare_parameter("firmware_variant", firmware_default(profile));
+  if (firmware_variant.empty() || firmware_variant.size() > 49) throw std::invalid_argument("invalid firmware_variant");
+  input_config_file = node.declare_parameter("input_config_file", std::string{});
+  emergency_latch_file = node.declare_parameter("emergency_latch_file", std::string("/var/lib/openmower/hardware-emergency"));
+  base_frame = node.declare_parameter("base_frame", std::string("base_link"));
+  imu_frame = node.declare_parameter("imu_frame", base_frame);
+  gps_frame = node.declare_parameter("gps_frame", std::string("gps"));
+  enable_gps = node.declare_parameter("enable_gps", profile == "v2");
+  enable_bms = node.declare_parameter("enable_bms", profile == "v2");
+  enable_input = node.declare_parameter("enable_input", profile == "v2");
+  gps_absolute = node.declare_parameter("gps_absolute", true);
+  gps_nmea = node.declare_parameter("gps_nmea", false);
+  gps_baudrate = node.declare_parameter("gps_baudrate", 921600);
+  gps_uart = node.declare_parameter("gps_uart", 0);
+  if (gps_baudrate <= 0 || gps_uart < 0 || gps_uart > 255) throw std::invalid_argument("invalid GPS UART configuration");
+  axis_remap = node.declare_parameter("imu_axis_remap", std::vector<int64_t>{1, 2, 3});
+  if (axis_remap.size() != 3 || !std::ranges::all_of(axis_remap, [](auto n) { return n != 0 && n >= -3 && n <= 3; })) {
+    throw std::invalid_argument("imu_axis_remap must contain three signed, one-based axes");
+  }
+  const auto measure = [&node](const char* name, double fallback, double min, double max) {
+    const auto value = node.declare_parameter(name, fallback);
+    if (!std::isfinite(value) || value < min || value > max) throw std::invalid_argument(std::string("invalid ") + name);
+    return value;
+  };
+  wheel_distance = measure("wheel_distance_m", 0.35, 0.01, 2);
+  ticks_per_meter = measure("wheel_ticks_per_m", 1000.0, 1, 10000000);
+  linear_per_duty = measure("linear_mps_per_duty", 1.0, 0.001, 10.0);
+  angular_per_duty = measure("angular_rps_per_duty", 1.0, 0.001, 100.0);
+  blade_target = measure("blade_target", 0.4, -1.0, 1.0);
+  battery_low = measure("battery_low_voltage", 0.0, 0.0, 80.0);
+  battery_empty = measure("battery_empty_voltage", 0.0, 0.0, 80.0);
+  battery_full = measure("battery_full_voltage", 0.0, 0.0, 80.0);
+  battery_critical_low = measure("battery_critical_low_voltage", 0.0, 0.0, 80.0);
+  battery_critical_high = measure("battery_critical_high_voltage", 0.0, 0.0, 80.0);
+  dock_voltage = measure("dock_contact_voltage", 0.0, 0.0, 80.0);
+  motor_hot = measure("motor_hot_temperature", 0.0, 0.0, 150.0);
+  charge_voltage = measure("charge_voltage", 0.0, 0.0, 80.0);
+  charge_current = measure("charge_current", 0.0, 0.0, 50.0);
+  charge_termination_current = measure("charge_termination_current", 0.0, 0.0, 50.0);
+  charge_precharge_current = measure("charge_precharge_current", 0.0, 0.0, 50.0);
+}
+
+void ChannelState::connected(uint16_t id, bool connected) {
+  const std::scoped_lock lock(mutex);
+  if (id >= samples.claimed.size()) return;
+  const bool was_claimed = samples.claimed[id];
+  samples.claimed[id] = connected;
+  if (!connected || was_claimed) {
+    switch (id) {
+      case service_ids::META: samples.compatible = false; samples.firmware.clear(); samples.robot_variant.clear(); break;
+      case service_ids::EMERGENCY: samples.emergency_time = {}; break;
+      case service_ids::DIFF_DRIVE: samples.left_time = samples.right_time = {}; break;
+      case service_ids::MOWER: samples.blade_time = samples.rpm_time = samples.rain_time = {}; break;
+      case service_ids::POWER: samples.power_time = {}; break;
+      default: break;
+    }
+  }
+  if (id == service_ids::META || id == service_ids::EMERGENCY || id == service_ids::DIFF_DRIVE ||
+      id == service_ids::MOWER || id == service_ids::POWER || id == service_ids::IMU || id == service_ids::HIGH_LEVEL) {
+    ++samples.generation;
+  }
+}
+
+Samples ChannelState::get() {
+  const std::scoped_lock lock(mutex);
+  return samples;
+}
+
+struct Channels::Impl {
+  Impl(rclcpp::Node& supervisor, const Settings& settings, ChannelState& state, Context context)
+      : config(settings), shared(state), discovery(*context.serviceDiscovery, config.bind_ip, ip_address(config.peer_ip)),
+        ctx{.io = context.io, .serviceDiscovery = &discovery, .ctx = context.ctx},
+        ns(supervisor.get_namespace()), meta(ns, ctx, state, config), emergency(ns, ctx, state),
+        drive(ns, ctx, state, config), mower(ns, ctx, state), power(ns, ctx, state, config),
+        imu(ns, ctx, state, config), panel(ns, ctx, state) {
+    if (config.enable_gps) gps = std::make_unique<Gps>(ns, ctx, state, config);
+    if (config.enable_bms) bms = std::make_unique<Bms>(ns, ctx, state);
+    if (config.enable_input) input = std::make_unique<Input>(ns, ctx, state, config, panel.commands());
+    const auto sim_time = supervisor.get_parameter("use_sim_time").as_bool();
+    for (auto& node : nodes()) node->set_parameter(rclcpp::Parameter("use_sim_time", sim_time));
+    meta.Start(); emergency.Start(); drive.Start(); mower.Start(); power.Start(); imu.Start(); panel.Start();
+    if (gps) gps->Start();
+    if (bms) bms->Start();
+    if (input) input->Start();
+  }
+
+  std::vector<rclcpp::Node::SharedPtr> nodes() const {
+    std::vector<rclcpp::Node::SharedPtr> result{meta.node, emergency.node, drive.node, mower.node, power.node, imu.node, panel.node};
+    if (gps) result.push_back(gps->node);
+    if (bms) result.push_back(bms->node);
+    if (input) result.push_back(input->node);
+    return result;
+  }
+
+  bool verify_endpoints() {
+    const auto anchor = discovery.GetServiceInfo(service_ids::META);
+    bool matches = anchor != nullptr && !discovery.ambiguous();
+    if (matches) {
+      for (const auto id : {service_ids::EMERGENCY, service_ids::DIFF_DRIVE, service_ids::MOWER,
+                            service_ids::POWER, service_ids::IMU, service_ids::HIGH_LEVEL}) {
+        const auto service = discovery.GetServiceInfo(id);
+        if (!service || service->port != anchor->port) { matches = false; break; }
+      }
+      for (const auto id : {service_ids::GPS, service_ids::BMS, service_ids::INPUT}) {
+        const auto service = discovery.GetServiceInfo(id);
+        if (service && service->port != anchor->port) { matches = false; break; }
+      }
+    }
+    const std::scoped_lock lock(shared.mutex);
+    const auto port = matches ? anchor->port : 0;
+    if (port != verified_port) {
+      if (verified_port != 0) {
+        shared.samples.compatible = false;
+        shared.samples.emergency_time = shared.samples.power_time = shared.samples.left_time = shared.samples.right_time = {};
+        shared.samples.blade_time = shared.samples.rpm_time = shared.samples.rain_time = {};
+        ++shared.samples.generation;
+      }
+      verified_port = port;
+    }
+    shared.samples.peers_match = matches;
+    return matches;
+  }
+
+  const Settings& config;
+  ChannelState& shared;
+  PeerDiscovery discovery;
+  Context ctx;
+  std::string ns;
+  Meta meta;
+  Emergency emergency;
+  Drive drive;
+  Mower mower;
+  Power power;
+  Imu imu;
+  Panel panel;
+  std::unique_ptr<Gps> gps;
+  std::unique_ptr<Bms> bms;
+  std::unique_ptr<Input> input;
+  uint16_t verified_port{};
+};
+
+Channels::Channels(rclcpp::Node& node, const Settings& settings, ChannelState& state, Context context)
+    : impl_(std::make_unique<Impl>(node, settings, state, context)) {}
+Channels::~Channels() = default;
+std::vector<rclcpp::Node::SharedPtr> Channels::nodes() const { return impl_->nodes(); }
+void Channels::refresh_metadata() {
+  impl_->meta.poll();
+  if (impl_->bms) impl_->bms->poll();
+}
+void Channels::heartbeat(bool clear, bool incompatible) {
+  if (impl_->verify_endpoints()) impl_->emergency.send(clear, incompatible);
+}
+void Channels::send_target(Target target) {
+  if (!impl_->verify_endpoints()) target = {};
+  impl_->drive.send(target);
+  impl_->mower.SendMowerSpeed(target.blade && impl_->config.enable_blade ? impl_->config.blade_target : 0.F);
+}
+}  // namespace mower_comms

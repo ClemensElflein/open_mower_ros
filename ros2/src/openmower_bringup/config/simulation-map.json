@@ -1,0 +1,70 @@
+{
+  "areas": [
+    {
+      "id": "yard",
+      "properties": {
+        "name": "Simulated lawn",
+        "type": "mow",
+        "active": true
+      },
+      "outline": [
+        {
+          "x": -4,
+          "y": -2
+        },
+        {
+          "x": 0.5,
+          "y": -2
+        },
+        {
+          "x": 0.5,
+          "y": 2.4
+        },
+        {
+          "x": -4,
+          "y": 2.4
+        }
+      ]
+    },
+    {
+      "id": "flower-bed",
+      "properties": {
+        "name": "Raised bed",
+        "type": "obstacle",
+        "active": true
+      },
+      "outline": [
+        {
+          "x": -2.8,
+          "y": 0.9
+        },
+        {
+          "x": -2.2,
+          "y": 0.9
+        },
+        {
+          "x": -2.2,
+          "y": 1.5
+        },
+        {
+          "x": -2.8,
+          "y": 1.5
+        }
+      ]
+    }
+  ],
+  "docking_stations": [
+    {
+      "id": "dock",
+      "properties": {
+        "name": "CI dock",
+        "active": true
+      },
+      "position": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "heading": 0.0
+    }
+  ]
+}

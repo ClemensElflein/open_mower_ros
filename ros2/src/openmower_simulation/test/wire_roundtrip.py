@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Exercise the installed xbot client against simulated firmware on loopback."""
+import argparse
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+import rclpy
+from nav_msgs.msg import Odometry
+from openmower_interfaces.msg import ActuatorCommand, HardwareStatus
+from openmower_interfaces.srv import AcknowledgeEmergency
+from rclpy.qos import qos_profile_sensor_data
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--comms', help='Path to test build of mower_comms')
+    parser.add_argument('--backend', choices=['fast','gazebo'],default='fast')
+    parser.add_argument('--artifacts',type=Path,required=True)
+    opt = parser.parse_args()
+    opt.artifacts.mkdir(parents=True, exist_ok=True)
+    proc = []
+    logs = []
+    def launch(label, cmd):
+        log = (opt.artifacts / (label+'.log')).open('wb')
+        logs.append(log)
+        proc.append(subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT,start_new_session=True))
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            launch('firmware',['ros2','launch','openmower_simulation','plant.launch.py','plant_backend:='+opt.backend])
+            params = {'profile':'v2','bind_ip':'127.0.0.1','peer_ip':'127.0.0.1','firmware_variant':'Simulation',
+                      'commissioned':'true','enable_blade':'false','enable_input':'false','enable_bms':'false',
+                      'linear_mps_per_duty':'1.0','angular_rps_per_duty':'1.0','wheel_distance_m':'0.376',
+                      'wheel_ticks_per_m':'1600.0','dock_contact_voltage':'5.0','battery_low_voltage':'23.0',
+                      'battery_empty_voltage':'22.4','battery_critical_low_voltage':'21.5','battery_critical_high_voltage':'30.0',
+                      'battery_full_voltage':'28.0','motor_hot_temperature':'70.0','gps_absolute':'false',
+                      'emergency_latch_file':work+'/trip'}
+            binary = [opt.comms] if opt.comms else ['ros2','run','mower_comms','mower_comms']
+            launch('comms', binary+['--ros-args']+[part for k,v in params.items() for part in ('-p',k+':='+v)])
+            rclpy.init()
+            n=rclpy.create_node('wire_roundtrip_observer')
+            hw, odom = [], []
+            def set_hw(msg): hw[:]=[msg]
+            def set_odom(msg): odom[:]=[msg]
+            n.create_subscription(HardwareStatus,'hardware/status',set_hw,qos_profile_sensor_data)
+            n.create_subscription(Odometry,'simulation/observed_odom',set_odom,10)
+            pub=n.create_publisher(ActuatorCommand,'hardware/command',1)
+            ack=n.create_client(AcknowledgeEmergency,'hardware/acknowledge')
+            def until(check,timeout,description):
+                deadline=time.monotonic()+timeout
+                while time.monotonic()<deadline:
+                    if any(p.poll() is not None for p in proc): raise RuntimeError("A simulated process exited; see local logs")
+                    rclpy.spin_once(n,timeout_sec=.03)
+                    if check(): return
+                current = (hw[0].fault_code,hw[0].emergency_reason,hw[0].online) if hw else None
+                raise RuntimeError(f"Timed out waiting for {description}. Hardware observation {current}")
+            until(lambda: hw and odom and hw[0].online and hw[0].emergency_known and not hw[0].emergency_active,35,'fresh physical feedback')
+            if hw[0].emergency_latched:
+                assert ack.wait_for_service(timeout_sec=2)
+                req=AcknowledgeEmergency.Request()
+                req.session_id=hw[0].session_id
+                future=ack.call_async(req)
+                until(future.done,4,'emergency acknowledgement')
+                assert future.result().accepted, future.result().reason
+            until(lambda: hw[0].drive_ready and not hw[0].emergency_latched,10,'guarded drive readiness')
+            first=odom[0].pose.pose.position.x
+            token=hw[0].session_id
+            until(lambda: pub.get_subscription_count()>0,5,'single command subscriber')
+            seq=1
+            deadline=time.monotonic()+4
+            while time.monotonic()<deadline and odom[0].pose.pose.position.x>first-.15:
+                msg=ActuatorCommand()
+                msg.header.stamp=n.get_clock().now().to_msg()
+                msg.session_id=token
+                msg.sequence=seq
+                seq+=1
+                msg.enable_drive=True
+                msg.twist.linear.x=-.25
+                pub.publish(msg)
+                rclpy.spin_once(n,timeout_sec=.025)
+                time.sleep(.015)
+            assert odom[0].pose.pose.position.x<first-.15, "No measured reverse motion"
+            until(lambda: abs(odom[0].twist.twist.linear.x)<.015,3,'independent deadline stop')
+            assert not hw[0].blade_feedback_valid or abs(hw[0].blade_rpm)<1
+            print(f"{opt.backend}: measured reverse travel {first-odom[0].pose.pose.position.x:.3f} m; expired drive stopped")
+        finally:
+            if rclpy.ok(): rclpy.shutdown()
+            for p in reversed(proc):
+                if p.poll() is None: os.killpg(p.pid,signal.SIGINT)
+            for p in proc:
+                try: p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid,signal.SIGKILL); p.wait()
+            for log in logs: log.close()
+
+
+if __name__=='__main__':
+    main()

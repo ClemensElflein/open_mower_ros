@@ -1,0 +1,7 @@
+openmower_coverage:
+  ros__parameters:
+    action_name: coverage/plan
+    provider_action: coverage/providers/slic3r
+    frame_id: map
+    planning_timeout_s: 30.0
+    minimum_clearance_radius: 0.38

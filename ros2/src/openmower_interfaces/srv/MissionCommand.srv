@@ -1,0 +1,10 @@
+string request_id
+string command
+string argument
+bool check_revision
+uint64 expected_revision
+---
+bool accepted
+uint64 revision
+string reason_code
+string message

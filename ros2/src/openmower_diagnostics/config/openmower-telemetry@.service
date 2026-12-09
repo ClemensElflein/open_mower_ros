@@ -1,0 +1,27 @@
+[Unit]
+Description=OpenMower optional project telemetry worker
+ConditionPathExists=/etc/openmower/telemetry-deployment.json
+
+[Service]
+Type=exec
+# Adjust this path to the diagnostics installation when enabling the optional socket.
+ExecStart=/opt/openmower/lib/openmower_diagnostics/openmower_telemetry_worker
+Environment=PYTHONPATH=/opt/openmower/lib/python3.14/site-packages
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+InaccessiblePaths=-/data -/config
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryMax=96M
+CPUQuota=20%
+TasksMax=8
+RuntimeMaxSec=14
+UMask=0077

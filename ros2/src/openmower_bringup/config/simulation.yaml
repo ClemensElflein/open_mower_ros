@@ -1,0 +1,39 @@
+schema_version: 2
+hardware:
+  profile: simulation
+  model: simulated-differential-drive
+  commissioned: true
+telemetry:
+  level: NONE
+parameters:
+  ll:
+    services:
+      gps:
+        absolute_coords: false
+      diff_drive:
+        wheel_distance_m: 0.376
+        ticks_per_m: 1600
+      power:
+        battery_empty_voltage: 23.0
+        battery_full_voltage: 28.0
+        battery_critical_voltage: 21.5
+        battery_critical_high_voltage: 30.0
+  mower_logic:
+    automatic_mode: 0
+    enable_mower: true
+    tool_width: 0.22
+    mower_spinup_rpm: 1200
+nodes:
+  mower_comms:
+    firmware_variant: Simulation
+    enable_input: false
+    enable_bms: false
+    linear_mps_per_duty: 1.0
+    angular_rps_per_duty: 1.0
+    blade_target: 0.65
+    motor_hot_temperature: 70.0
+    dock_contact_voltage: 5.0
+  mission:
+    mowing_distance: 0.18
+    max_drive_speed: 0.5
+    blade_spinup_seconds: 8.0

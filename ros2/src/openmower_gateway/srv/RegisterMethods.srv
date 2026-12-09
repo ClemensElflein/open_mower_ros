@@ -1,0 +1,6 @@
+string node_id
+string[] methods
+---
+bool accepted
+string reason
+uint32 lease_seconds

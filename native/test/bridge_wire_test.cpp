@@ -1,0 +1,310 @@
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+
+#include <xbot-service-interface/XbotServiceInterface.hpp>
+#include <xbot/datatypes/ClaimPayload.hpp>
+
+#include "DiffDriveServiceInterfaceBase.hpp"
+#include "EmergencyServiceInterfaceBase.hpp"
+#include "GpsServiceInterfaceBase.hpp"
+#include "MetaServiceInterfaceBase.hpp"
+#include "MowerServiceInterfaceBase.hpp"
+#include "ll_datatypes.h"
+#include "serial.hpp"
+#include "service_ids.h"
+#include "xesc_2040_driver/xesc_2040_datatypes.h"
+#include "xesc_yfr4_driver/xesc_yfr4_datatypes.h"
+
+namespace {
+using namespace openmower::v1;
+using namespace std::chrono_literals;
+using namespace xbot;
+
+void require(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+class Tty {
+ public:
+  Tty() {
+    char path[128]{};
+    if (::openpty(&master_, &slave_, path, nullptr, nullptr) != 0) throw std::runtime_error("openpty");
+    name = path;
+    ::fcntl(master_, F_SETFL, O_NONBLOCK);
+    ::fcntl(master_, F_SETFD, FD_CLOEXEC);
+    ::fcntl(slave_, F_SETFD, FD_CLOEXEC);
+  }
+  ~Tty() { ::close(master_); ::close(slave_); }
+  void send(Bytes bytes) { ::write(master_, bytes.data(), bytes.size()); }
+  Bytes read() {
+    const auto count = ::read(master_, input_.data(), input_.size());
+    return count > 0 ? Bytes{input_.data(), static_cast<size_t>(count)} : Bytes{};
+  }
+  std::string name;
+ private:
+  int master_{-1}, slave_{-1};
+  std::array<uint8_t, 4096> input_{};
+};
+
+struct Process {
+  pid_t pid{-1};
+  ~Process() {
+    if (pid > 0) { ::kill(pid, SIGTERM); ::waitpid(pid, nullptr, 0); }
+  }
+};
+
+struct Fixture {
+  Tty board, left, right, blade, gps;
+  CobsFrames ll_frames, left_frames, right_frames, blade_frames;
+  unsigned ll_beats{};
+  double l{}, r{}, m{};
+  uint32_t lt{}, rt{};
+  bool board_live{true}, right_live{true};
+  std::vector<uint8_t> receiver;
+
+  static double duty(Tty& tty, CobsFrames& frames, double old) {
+    for (const auto& frame : frames.consume(tty.read())) {
+      if (frame[0] == XESC2040_MSG_TYPE_CONTROL && frame.size() == sizeof(Xesc2040ControlPacket)) {
+        std::memcpy(&old, frame.data() + 1, sizeof(old));
+      }
+    }
+    return old;
+  }
+
+  void step() {
+    for (const auto& frame : ll_frames.consume(board.read())) {
+      if (frame[0] == PACKET_ID_LL_HEARTBEAT) ++ll_beats;
+      if (frame[0] == PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ) {
+        auto bytes = frame;
+        bytes[0] = PACKET_ID_LL_HIGH_LEVEL_CONFIG_RSP;
+        board.send(CobsFrames::encode(Bytes(bytes).first(bytes.size() - 2)));
+      }
+    }
+    l = duty(left, left_frames, l);
+    r = duty(right, right_frames, r);
+    m = duty(blade, blade_frames, m);
+    const auto rtcm = gps.read();
+    receiver.insert(receiver.end(), rtcm.begin(), rtcm.end());
+    if (board_live) {
+      ll_status status{};
+      status.type = PACKET_ID_LL_STATUS;
+      status.status_bitmask = LL_STATUS_BIT_INITIALIZED | LL_STATUS_BIT_RASPI_POWER;
+      status.v_system = 28;
+      status.batt_percentage = 80;
+      board.send(encode_packet(status));
+      ll_imu imu{};
+      imu.type = PACKET_ID_LL_IMU;
+      imu.dt_millis = 20;
+      imu.acceleration_mss[2] = 9.81F;
+      board.send(encode_packet(imu));
+    }
+    if (std::abs(l) > 0.001) lt += 2;
+    if (std::abs(r) > 0.001) rt += 3;
+    Xesc2040StatusPacket esc{};
+    esc.message_type = XESC2040_MSG_TYPE_STATUS;
+    esc.fw_version_major = 1;
+    esc.voltage_input = 28;
+    esc.temperature_pcb = 24;
+    esc.duty_cycle = l;
+    esc.tacho_absolute = lt;
+    esc.direction = l < 0;
+    left.send(encode_packet(esc));
+    if (right_live) {
+      esc.duty_cycle = r;
+      esc.tacho_absolute = rt;
+      esc.direction = r < 0;
+      right.send(encode_packet(esc));
+    }
+    XescYFR4StatusPacket cutter{};
+    cutter.message_type = XESCYFR4_MSG_TYPE_STATUS;
+    cutter.fw_version_major = 1;
+    cutter.temperature_pcb = 29;
+    cutter.duty_cycle = m;
+    cutter.rpm = std::abs(m) > 0.1 ? 2500 : 0;
+    blade.send(encode_packet(cutter));
+  }
+};
+
+class Meta final : public MetaServiceInterfaceBase {
+ public:
+  explicit Meta(serviceif::Context ctx) : MetaServiceInterfaceBase(service_ids::META, ctx) {}
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterRobotFirmware("openmower-v1-bridge", 19);
+    return CommitTransaction();
+  }
+};
+
+class Emergency final : public EmergencyServiceInterfaceBase {
+ public:
+  explicit Emergency(serviceif::Context ctx) : EmergencyServiceInterfaceBase(service_ids::EMERGENCY, ctx) {}
+  std::atomic<uint16_t> reason{UINT16_MAX};
+  void beat() { const uint16_t data[]{0, EmergencyReason::HIGH_LEVEL}; SendHighLevelEmergency(data, 2); }
+ private:
+  void OnEmergencyReasonChanged(const uint16_t& value) override { reason = value; }
+};
+
+class Drive final : public DiffDriveServiceInterfaceBase {
+ public:
+  explicit Drive(serviceif::Context ctx) : DiffDriveServiceInterfaceBase(service_ids::DIFF_DRIVE, ctx) {}
+  std::atomic<double> speed{}, yaw{};
+  void command(double linear, double angular) { const double data[]{linear, 0, 0, 0, 0, angular}; SendControlTwist(data, 6); }
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterWheelDistance(0.4);
+    SetRegisterWheelTicksPerMeter(1000);
+    return CommitTransaction();
+  }
+  void OnActualTwistChanged(const double* value, uint32_t length) override {
+    if (length == 6) { speed = value[0]; yaw = value[5]; }
+  }
+};
+
+class Mower final : public MowerServiceInterfaceBase {
+ public:
+  explicit Mower(serviceif::Context ctx) : MowerServiceInterfaceBase(service_ids::MOWER, ctx) {}
+  std::atomic<float> rpm{};
+ private:
+  void OnMowerMotorRPMChanged(const float& value) override { rpm = value; }
+};
+
+class Gps final : public GpsServiceInterfaceBase {
+ public:
+  explicit Gps(serviceif::Context ctx) : GpsServiceInterfaceBase(service_ids::GPS, ctx) {}
+  std::atomic<bool> connected{};
+ private:
+  bool OnConfigurationRequested(uint16_t) override {
+    StartTransaction(true);
+    SetRegisterBaudrate(921600);
+    SetRegisterProtocol(ProtocolType::UBX);
+    SetRegisterUart(0);
+    return CommitTransaction();
+  }
+  void OnServiceConnected(uint16_t) override { connected = true; }
+};
+
+void esc_config(std::ostream& out, const char* name, const Tty& tty, bool yfr4) {
+  out << name << ".port=" << tty.name << '\n' << name << ".type=" << (yfr4 ? "xesc_yfr4" : "xesc_2040") << '\n'
+      << name << ".motor_current_limit=8\n" << name << ".min_pcb_temp=0\n" << name << ".max_pcb_temp=80\n";
+  if (!yfr4) {
+    out << name << ".acceleration=2\n" << name << ".min_motor_temp=0\n" << name << ".max_motor_temp=80\n";
+    for (size_t i = 0; i < 8; ++i) out << name << ".hall_table_" << i << '=' << i << '\n';
+  }
+}
+
+bool other_client_claims(const serviceif::Context& context) {
+  const auto endpoint = context.serviceDiscovery->GetServiceInfo(service_ids::DIFF_DRIVE);
+  require(endpoint != nullptr, "drive service missing during claimant test");
+  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  require(fd >= 0, "second client socket");
+  sockaddr_in my{};
+  my.sin_family = AF_INET;
+  my.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  require(::bind(fd, reinterpret_cast<sockaddr*>(&my), sizeof(my)) == 0, "second client bind");
+  socklen_t address_size = sizeof(my);
+  require(::getsockname(fd, reinterpret_cast<sockaddr*>(&my), &address_size) == 0, "second client endpoint");
+  sockaddr_in peer{};
+  peer.sin_family = AF_INET;
+  peer.sin_addr.s_addr = htonl(endpoint->ip);
+  peer.sin_port = htons(endpoint->port);
+  struct __attribute__((packed)) Packet { datatypes::XbotHeader header; datatypes::ClaimPayload claim; };
+  const Packet packet{.header = {.protocol_version = 1, .message_type = datatypes::MessageType::CLAIM,
+      .service_id = service_ids::DIFF_DRIVE, .payload_size = sizeof(datatypes::ClaimPayload)},
+      .claim = {.target_ip = INADDR_LOOPBACK, .target_port = ntohs(my.sin_port), .heartbeat_micros = 1000000}};
+  require(::sendto(fd, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) == sizeof(packet),
+      "second client claim send");
+  pollfd wait{.fd = fd, .events = POLLIN, .revents = 0};
+  const bool received = ::poll(&wait, 1, 150) > 0;
+  ::close(fd);
+  return received;
+}
+
+void run(const char* executable) {
+  Fixture fixture;
+  char directory[] = "/tmp/openmower-v1-wire-XXXXXX";
+  require(::mkdtemp(directory) != nullptr, "temporary directory");
+  const auto config = std::filesystem::path(directory) / "bridge.cfg";
+  {
+    std::ofstream out(config);
+    out << "board_port=" << fixture.board.name << "\ngps_port=" << fixture.gps.name
+        << "\ncommissioned=true\nenable_blade=true\nboard_startup_ms=0\nesc_startup_ms=0\nwheel_distance_m=0.4\nwheel_ticks_per_m=1000\n";
+    esc_config(out, "left", fixture.left, false);
+    esc_config(out, "right", fixture.right, false);
+    esc_config(out, "blade", fixture.blade, true);
+  }
+  Process bridge{::fork()};
+  require(bridge.pid >= 0, "fork bridge");
+  if (bridge.pid == 0) { ::execl(executable, executable, "--config", config.c_str(), nullptr); ::_exit(127); }
+
+  const auto context = serviceif::Start(false, "127.0.0.1");
+  Emergency emergency(context);
+  Drive drive(context);
+  Mower mower(context);
+  Gps gps(context);
+  Meta meta(context);
+  emergency.Start(); drive.Start(); mower.Start(); gps.Start(); meta.Start();
+  try {
+    const auto until = [&](auto done, Clock::duration timeout, bool heartbeat, bool command) {
+      const auto deadline = Clock::now() + timeout;
+      do {
+        fixture.step();
+        if (heartbeat) emergency.beat();
+        if (command) { drive.command(0.3, 0.2); mower.SendMowerSpeed(0.3F); }
+        if (done()) return true;
+        std::this_thread::sleep_for(20ms);
+      } while (Clock::now() < deadline);
+      return false;
+    };
+    require(until([&] { return emergency.reason == 0 && gps.connected; }, 5s, true, false), "bridge services did not become ready");
+    require(fixture.ll_beats >= 4, "board did not receive zero-output heartbeats");
+    require(until([&] { return fixture.l > 0.24 && fixture.r < -0.32 && fixture.m > 0.29 && mower.rpm == 2500 &&
+        drive.speed > 0.001 && drive.yaw > 0.001; }, 2s, true, true), "duty, measured RPM or independent odometry did not follow command");
+    require(!other_client_claims(context), "active client lost its lease to a second claimant");
+    auto version = uint16_t{};
+    require(meta.CallGetMajorVersion(version, 200) && version == 1, "bridge contract version");
+    std::vector<uint8_t> corrections(317);
+    for (size_t i = 0; i < corrections.size(); ++i) corrections[i] = static_cast<uint8_t>(i);
+    require(gps.SendRTCM(corrections.data(), 255) && gps.SendRTCM(corrections.data() + 255, 62), "RTCM chunks were rejected");
+    require(until([&] { return fixture.receiver.size() >= corrections.size(); }, 500ms, true, true), "missing short RTCM tail");
+    require(fixture.receiver == corrections, "RTCM bytes changed order or value");
+    fixture.board_live = false;
+    require(until([&] { return fixture.l == 0 && fixture.r == 0 && fixture.m == 0 &&
+        (emergency.reason & EmergencyReason::SERVICE_NOT_READY) != 0; }, 1500ms, true, true),
+        "UART loss did not stop targets and report unreadiness over xbot");
+    fixture.board_live = true;
+    require(until([&] { return emergency.reason == 0; }, 1s, true, false), "fresh board evidence did not recover");
+    require(fixture.l == 0 && fixture.r == 0 && fixture.m == 0, "old target resumed after board recovery");
+    require(until([&] { return fixture.l > 0.24 && fixture.m > 0.29; }, 1s, true, true), "fresh target did not rearm");
+    require(until([&] { return fixture.l == 0 && fixture.r == 0 && fixture.m == 0; }, 1500ms, false, true), "application heartbeat expiry did not stop targets");
+    serviceif::Stop();
+  } catch (...) {
+    serviceif::Stop();
+    std::filesystem::remove_all(directory);
+    throw;
+  }
+  std::filesystem::remove_all(directory);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  try { run(argv[1]); }
+  catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

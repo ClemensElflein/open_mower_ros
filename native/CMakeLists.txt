@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.16)
+project(openmower_v1_bridge VERSION 1.0.0 LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include(CTest)
+find_package(Boost REQUIRED)
+set(legacy "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+set(xesc "${legacy}/lib/xesc_ros")
+
+add_library(openmower_v1_serial STATIC
+  src/config.cpp src/serial.cpp src/hardware.cpp src/gps.cpp
+  "${xesc}/vesc_driver/src/vesc_packet.cpp"
+  "${xesc}/vesc_driver/src/vesc_packet_factory.cpp")
+target_include_directories(openmower_v1_serial PUBLIC src)
+target_include_directories(openmower_v1_serial SYSTEM PUBLIC
+  "${legacy}/mower_comms_v1/src"
+  "${xesc}/vesc_driver/include"
+  "${xesc}/xesc_2040_driver/include"
+  "${xesc}/xesc_yfr4_driver/include")
+target_link_libraries(openmower_v1_serial PUBLIC Boost::headers)
+
+option(OPENMOWER_BUILD_XBOT "Build the shipping xbot bridge and firmware emulator" ON)
+if(OPENMOWER_BUILD_XBOT)
+  set(XBOT_BUILD_LIB_SERVICE ON)
+  set(XBOT_BUILD_LIB_SERVICE_INTERFACE ${BUILD_TESTING})
+  include(cmake/OpenMowerXbot.cmake)
+  add_library(openmower_v1_services STATIC src/bridge.cpp src/bridge_io.cpp)
+  target_link_libraries(openmower_v1_services PUBLIC openmower_v1_serial)
+  target_include_directories(openmower_v1_services SYSTEM PUBLIC "${OPENMOWER_SERVICES_DIR}")
+  foreach(service IN ITEMS Meta Emergency DiffDrive Mower Power Imu HighLevel Gps)
+    string(REGEX REPLACE "([a-z])([A-Z])" "\\1_\\2" schema "${service}")
+    string(TOLOWER "${schema}" schema)
+    target_add_service(openmower_v1_services "${service}Service" "${OPENMOWER_SERVICES_DIR}/${schema}_service.json")
+  endforeach()
+  add_executable(openmower-v1-bridge src/main.cpp)
+  target_link_libraries(openmower-v1-bridge PRIVATE openmower_v1_services)
+  install(TARGETS openmower-v1-bridge RUNTIME DESTINATION bin)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(v1_serial_test test/serial_test.cpp)
+  target_link_libraries(v1_serial_test PRIVATE openmower_v1_serial util)
+  add_test(NAME v1_serial COMMAND v1_serial_test)
+endif()
+
+if(BUILD_TESTING AND OPENMOWER_BUILD_XBOT)
+  add_executable(v1_bridge_wire_test test/bridge_wire_test.cpp)
+  target_link_libraries(v1_bridge_wire_test PRIVATE openmower_v1_serial util)
+  target_include_directories(v1_bridge_wire_test SYSTEM PRIVATE "${OPENMOWER_SERVICES_DIR}")
+  foreach(service IN ITEMS meta emergency diff_drive mower gps)
+    string(REPLACE "_" ";" words "${service}")
+    set(class_name "")
+    foreach(word IN LISTS words)
+      string(SUBSTRING "${word}" 0 1 initial)
+      string(TOUPPER "${initial}" initial)
+      string(SUBSTRING "${word}" 1 -1 tail)
+      string(APPEND class_name "${initial}${tail}")
+    endforeach()
+    target_add_service_interface(v1_bridge_wire_test "${class_name}ServiceInterface" "${OPENMOWER_SERVICES_DIR}/${service}_service.json")
+  endforeach()
+  add_test(NAME v1_bridge_wire COMMAND v1_bridge_wire_test $<TARGET_FILE:openmower-v1-bridge>)
+  set_tests_properties(v1_bridge_wire PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+endif()

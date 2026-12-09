@@ -1,0 +1,116 @@
+from pathlib import Path
+import json
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler
+from launch.event_handlers import OnProcessIO
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+from openmower_bringup.configuration import ConfigError, atomic_write, native_bridge_settings, read_yaml
+from openmower_bringup.bridge_log import BridgeLog
+from openmower_bringup.runtime import runtime
+
+
+def share(package):
+    return Path(get_package_share_directory(package))
+
+
+def start(context):
+    option = lambda key: LaunchConfiguration(key).perform(context)
+    config_path = Path(option('config')).expanduser().resolve()
+    cfg = read_yaml(config_path)
+    profile = cfg.get('hardware', {}).get('profile')
+    simulated = profile == 'simulation'
+    data = Path(option('data_dir')).expanduser()
+    if not data.is_absolute():
+        raise ConfigError("data_dir must be an absolute installation directory")
+    data.mkdir(mode=0o700,parents=True,exist_ok=True)
+    params = runtime(cfg,data)
+    common = {'use_sim_time': simulated and option('plant_backend')=='gazebo'}
+    actions = []
+
+    def node(package, executable, values):
+        return Node(package=package,executable=executable,output='screen',parameters=[values,common])
+
+    def include(package, filename, args):
+        src = PythonLaunchDescriptionSource(str(share(package)/'launch'/filename))
+        return IncludeLaunchDescription(src,launch_arguments=args.items())
+
+    if simulated:
+        map_path = Path(params['map']['path'])
+        if not map_path.exists() and not (data/'map.bag').exists():
+            # A simultaneous bringup must never replace a user-created map.
+            from tempfile import NamedTemporaryFile
+            with NamedTemporaryFile(dir=data) as tmp:
+                tmp.write((share('openmower_bringup')/'config/simulation-map.json').read_bytes())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                try:
+                    os.link(tmp.name,map_path)
+                except FileExistsError:
+                    pass
+        actions.append(include('openmower_simulation','plant.launch.py',
+                               {'plant_backend':option('plant_backend'),'bind_ip':'127.0.0.1'}))
+    elif profile=='v1' and option('start_v1_bridge')=='true':
+        bridge = data/'run/v1-bridge.conf'
+        atomic_write(bridge,native_bridge_settings(cfg).encode())
+        process=ExecuteProcess(cmd=[option('v1_bridge_binary'),'--config',str(bridge)],output='screen')
+        log=BridgeLog(data/'run/v1-health.jsonl')
+        actions.extend([RegisterEventHandler(OnProcessIO(target_action=process,
+                         on_stdout=lambda event: log.feed(event.text))),process])
+    inp = cfg.get('parameters',{}).get('ll',{}).get('services',{}).get('input',{}).get('config_file')
+    if inp and not params['mower_comms'].get('input_config_file'):
+        path = Path(inp)
+        old_prefix = '/opt/open_mower_ros/src/open_mower/params/'
+        if str(path).startswith(old_prefix):
+            path = share('openmower_bringup')/'legacy/params'/str(path)[len(old_prefix):]
+        if not path.is_absolute(): path = config_path.parent/path
+        generated=data/'run/input.json'
+        atomic_write(generated,json.dumps(read_yaml(path),allow_nan=False).encode())
+        params['mower_comms']['input_config_file']=str(generated)
+    actions.extend([
+        node('mower_comms','mower_comms',params['mower_comms']),
+        node('openmower_localization','reference_node',params['localization']),
+        node('openmower_map','map_server',params['map']),
+        node('openmower_coverage','coverage_server',params['coverage']),
+        node('openmower_mission','mission_node',params['mission']),
+    ])
+    if option('start_gateway')=='true':
+        actions.append(node('openmower_gateway','mqtt_gateway',params['gateway']))
+    if option('start_diagnostics')=='true':
+        actions.append(node('openmower_diagnostics','diagnostics_node',dict(config_path=str(config_path),
+                       data_dir=str(data),map_path=params['map']['path'],ntrip_enabled=bool(params['ntrip'].get('host')) and not simulated)))
+        actions.append(Node(package='diagnostic_aggregator', executable='aggregator_node', name='analyzer',
+                            parameters=[str(share('openmower_diagnostics')/'config/aggregator.yaml'),common]))
+    if params['mission'].get('perimeter_signal',0):
+        actions.append(node('openmower_perimeter','perimeter_node',params['perimeter']))
+    if params['coverage'].get('provider_action','coverage/providers/slic3r')=='coverage/providers/slic3r':
+        actions.append(node('openmower_coverage','slic3r_provider',{}))
+    if params['coverage'].get('provider_action')=='coverage/providers/example':
+        actions.append(node('openmower_coverage','example_provider',{}))
+    if params['coverage'].get('provider_action')=='coverage/providers/legacy':
+        actions.append(node('openmower_coverage','legacy_provider',params['legacy_provider']))
+    nav_args={str(k):str(v) for k,v in params['navigation'].items()}
+    nav_args['use_sim_time']=str(common['use_sim_time']).lower()
+    actions.append(include('openmower_navigation','navigation.launch.py',nav_args))
+    if params['ntrip'].get('host') and not simulated:
+        actions.append(node('openmower_ntrip','ntrip_node',params['ntrip']))
+    return actions
+
+
+def generate_launch_description():
+    root = share('openmower_bringup')
+    return LaunchDescription([
+        DeclareLaunchArgument('config',default_value=str(root/'config/simulation.yaml')),
+        DeclareLaunchArgument('data_dir',default_value=str(Path.home()/'.local/share/openmower/ros2-simulation')),
+        DeclareLaunchArgument('plant_backend',default_value='fast',choices=['fast','gazebo']),
+        DeclareLaunchArgument('start_v1_bridge',default_value='true',choices=['true','false']),
+        DeclareLaunchArgument('start_gateway',default_value='true',choices=['true','false']),
+        DeclareLaunchArgument('start_diagnostics',default_value='true',choices=['true','false']),
+        DeclareLaunchArgument('v1_bridge_binary',default_value='openmower-v1-bridge'),
+        OpaqueFunction(function=start),
+    ])

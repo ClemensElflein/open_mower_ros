@@ -1,0 +1,633 @@
+"""Bridge external app contracts to ROS mission, map and observation interfaces."""
+
+import math
+import os
+import pathlib
+import queue
+import sqlite3
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass
+
+import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
+from nav_msgs.msg import Path
+from openmower_gateway.msg import RpcRequest, RpcResponse
+from openmower_gateway.srv import RegisterMethods
+from openmower_interfaces.msg import HardwareStatus, LocalizationStatus, MissionState
+from openmower_interfaces.srv import GetMap, MissionCommand, SaveMap
+from rcl_interfaces.msg import Log
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import BatteryState
+from std_msgs.msg import String
+
+from .history import History
+from .preview import Preview
+from .rpc import Rpc
+from .simulation import Simulation
+from .transport import Broker, RemoteSocket
+from .wire import (
+    ACTIONS, ACTION_BY_ID, LEGACY_STATE, RpcError, action_enabled, bson, decode, encode, legacy_map, teleop,
+)
+
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                     reliability=ReliabilityPolicy.RELIABLE)
+FRESH_SECONDS = 1.5
+COMMAND_SECONDS = 1.0
+
+
+@dataclass
+class Observation:
+    message: object = None
+    received: float = 0.0
+
+
+class Gateway(Node):
+    def __init__(self):
+        super().__init__('mqtt_gateway')
+        param = lambda name, default: self.declare_parameter(name, default).value
+        fallback = pathlib.Path(os.environ.get('XDG_STATE_HOME', pathlib.Path.home() / '.local/state'))
+        history_path = param('history_path', str(fallback / 'openmower/gateway.sqlite3'))
+        self.deadman_seconds = param('deadman_seconds', 0.25)
+        if not 0.10 <= self.deadman_seconds <= 0.5:
+            raise ValueError('deadman_seconds must be between 0.10 and 0.5')
+        self.version = param('version', 'ros2')
+        self.datum = {
+            'lat': param('datum_lat', 0.0), 'long': param('datum_long', 0.0),
+            'height': param('datum_height', 0.0),
+        }
+        if not param('datum_set', False):
+            self.datum = None
+        elif (not all(math.isfinite(value) for value in self.datum.values())
+              or abs(self.datum['lat']) > 90 or abs(self.datum['long']) > 180):
+            raise ValueError('Invalid MQTT datum')
+        self.history = History(history_path)
+        self.logs = deque(maxlen=500)
+        self.ingress = queue.Queue(maxsize=64)
+        self.mission = Observation()
+        self.hardware = Observation()
+        self.location = Observation()
+        self.pose = Observation()
+        self.battery = Observation()
+        self.motion = None
+        self.manual_ready_at = 0.0
+        self.neutral_generation = None
+        self.legacy_edges = {}
+        self.map_document = None
+        self.map_revision = ''
+        self.map_refresh = 0.0
+        self.map_reading = False
+        self.map_writing = False
+        self.retained = {}
+        self.broker_generation = {}
+        self.last_state_report = 0.0
+        self.last_status = None
+        self.last_events = {}
+        self.active_plan = None
+        self.recording_overlay = []
+        self.external_overlay = []
+        self.local = Broker(param('mqtt_host', '127.0.0.1'), param('mqtt_port', 1883),
+                            param('mqtt_prefix', ''), self.enqueue, local=True)
+        self.brokers = [self.local]
+        owner_host = param('external_mqtt_host', '')
+        owner_port = param('external_mqtt_port', 1883)
+        owner_prefix = param('external_mqtt_topic_prefix', '')
+        owner_user = param('external_mqtt_username', '')
+        owner_password = param('external_mqtt_password', '')
+        owner_tls = param('external_mqtt_tls', False)
+        owner_read_only = param('external_mqtt_read_only', False)
+        if param('external_mqtt_enabled', False):
+            self.brokers.append(Broker(owner_host, owner_port, owner_prefix, self.enqueue,
+                                       local=False, username=owner_user, password=owner_password,
+                                       tls=owner_tls, read_only=owner_read_only))
+        socket_host = param('legacy_remote_host', '127.0.0.1')
+        socket_port = param('legacy_remote_port', 9002)
+        self.remote = None
+
+        self.manual = self.create_publisher(TwistStamped, 'cmd_vel_manual', qos_profile_sensor_data)
+        self.status = self.create_publisher(String, 'gateway/status', LATCHED)
+        self.command_client = self.create_client(MissionCommand, 'mission/command')
+        self.map_get = self.create_client(GetMap, 'map/get')
+        self.map_save = self.create_client(SaveMap, 'map/save')
+        self.provider_pub = self.create_publisher(RpcRequest, 'xbot/rpc/request', 20)
+        self.preview = Preview(self)
+        self.simulation = Simulation(self) if param('simulation_enabled', False) else None
+        self.rpc = Rpc(self)
+        self.create_service(RegisterMethods, 'xbot/rpc/register', self.rpc.register)
+        self.create_subscription(RpcResponse, 'xbot/rpc/response', self.rpc.provider_response, 20)
+        self.create_subscription(MissionState, 'mission/state', self.receive_mission, LATCHED)
+        self.create_subscription(HardwareStatus, 'hardware/status',
+                                 lambda msg: self.observe(self.hardware, msg), qos_profile_sensor_data)
+        self.create_subscription(LocalizationStatus, 'localization/status',
+                                 lambda msg: self.observe(self.location, msg), qos_profile_sensor_data)
+        self.create_subscription(PoseWithCovarianceStamped, 'localization/pose',
+                                 self.receive_pose, qos_profile_sensor_data)
+        self.create_subscription(BatteryState, 'hardware/battery', self.receive_battery,
+                                 qos_profile_sensor_data)
+        self.create_subscription(String, 'map/json', self.map_changed, LATCHED)
+        self.create_subscription(String, 'diagnostics/operator', self.receive_diagnostics, LATCHED)
+        self.create_subscription(String, 'map/overlay/json', self.receive_overlay, LATCHED)
+        self.create_subscription(String, 'mission/active_plan', self.receive_plan, LATCHED)
+        self.create_subscription(Path, 'mission/recording_path', self.receive_recording, LATCHED)
+        self.create_subscription(Log, '/rosout', self.receive_log, 50)
+        self.create_timer(0.025, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+        self.publish_json('version/json', {'version': self.version}, retained=True)
+        self.publish('version', bson({'version': self.version}), retained=True, local_only=True)
+        self.publish('version', encode({'version': self.version}), retained=True, owner_only=True)
+        self.publish_json('capabilities/json', {'rpc': 1, 'map:json': 1, 'mqtt:params': 1,
+                                               'events': 1, 'position': 1}, retained=True)
+        params = {}
+        if self.datum:
+            params = {f'/ll/services/gps/datum_{key}': value for key, value in self.datum.items()}
+        self.publish_json('params/json', params, retained=True)
+        self.sensor_info()
+        self.event('BOOTED')
+        if param('legacy_remote_enabled', False):
+            self.remote = RemoteSocket(socket_host, socket_port, self.enqueue)
+        for broker in self.brokers:
+            broker.start()
+
+    def close(self):
+        if self.context.ok():
+            self.stop_motion()
+        self.event('SHUTDOWN')
+        if self.remote:
+            self.remote.close()
+        for broker in self.brokers:
+            broker.close()
+        self.history.close()
+
+    def enqueue(self, packet):
+        try:
+            self.ingress.put_nowait(packet)
+        except queue.Full:
+            # Command deadlines and the mission watchdog handle absent frames.
+            pass
+
+    def publish(self, topic, payload, retained=False, local_only=False, owner_only=False):
+        for broker in self.brokers:
+            if (local_only and not broker.local) or (owner_only and broker.local):
+                continue
+            if retained:
+                key = (broker, topic)
+                if self.retained.get(key) == payload:
+                    continue
+                self.retained[key] = payload
+            broker.publish(topic, payload, retained)
+
+    def publish_json(self, topic, value, retained=False):
+        self.publish(topic, encode(value), retained)
+
+    def legacy_bson(self, topic, value, retained=False):
+        self.publish(topic + '/bson', bson({'d': value}), retained, local_only=True)
+
+    def observe(self, target, msg):
+        current = time.monotonic()
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 10**9 + stamp.nanosec
+        # A latched sample may predate gateway startup by an arbitrary amount.
+        age = (self.get_clock().now().nanoseconds - stamp_ns) / 10**9
+        if stamp_ns and -0.15 <= age <= FRESH_SECONDS:
+            target.message = msg
+            target.received = current
+
+    def fresh(self, target, now):
+        if target.message is None or now - target.received > FRESH_SECONDS:
+            return None
+        stamp = target.message.header.stamp
+        age = (self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 10**9
+        return target.message if -0.15 <= age <= FRESH_SECONDS else None
+
+    def receive_mission(self, msg):
+        prior = self.mission.message
+        self.observe(self.mission, msg)
+        if self.mission.message is not msg:
+            return
+        if (prior is None or prior.session_id != msg.session_id or prior.state != msg.state
+                or self.mission.received < self.manual_ready_at):
+            self.stop_motion()
+            self.neutral_generation = None
+            self.manual_ready_at = self.mission.received
+        if prior is not None and prior.session_id != msg.session_id:
+            self.legacy_edges.clear()
+
+    def receive_pose(self, msg):
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        if (msg.header.frame_id == 'map' and all(math.isfinite(value) for value in
+                (p.x, p.y, q.x, q.y, q.z, q.w)) and
+                0.99 <= math.hypot(q.x, q.y, q.z, q.w) <= 1.01):
+            self.observe(self.pose, msg)
+
+    def receive_battery(self, msg):
+        self.observe(self.battery, msg)
+
+    def receive_log(self, msg):
+        self.logs.append({'t': msg.stamp.sec + msg.stamp.nanosec / 10**9, 'level': msg.level,
+                          'node': msg.name[:128], 'msg': msg.msg[:512]})
+
+    def receive_diagnostics(self, msg):
+        try:
+            report = decode(msg.data)
+            if isinstance(report, dict):
+                self.publish('diagnostics/json', encode(report), retained=True, local_only=True)
+        except (ValueError, RecursionError):
+            self.get_logger().warning('Invalid operator diagnostics JSON')
+
+    def receive_overlay(self, msg):
+        try:
+            overlay = decode(msg.data)
+            if isinstance(overlay, dict) and isinstance(overlay.get('polygons'), list):
+                self.external_overlay = overlay['polygons']
+                self.publish_overlay()
+        except (ValueError, RecursionError):
+            self.get_logger().warning('Invalid map overlay JSON')
+
+    def receive_recording(self, msg):
+        self.recording_overlay = [
+            {'x': pose.pose.position.x, 'y': pose.pose.position.y}
+            for pose in msg.poses
+            if math.isfinite(pose.pose.position.x) and math.isfinite(pose.pose.position.y)
+        ][:5000]
+        self.publish_overlay()
+
+    def receive_plan(self, msg):
+        try:
+            plan = decode(msg.data)
+            if (isinstance(plan, dict) and isinstance(plan.get('segments'), list)
+                    and all(isinstance(item.get('points'), list) for item in plan['segments'])):
+                self.active_plan = plan
+                self.publish_overlay()
+        except (ValueError, RecursionError, AttributeError):
+            self.get_logger().warning('Invalid active plan JSON')
+
+    def publish_overlay(self):
+        def polygon(points, color):
+            return {'poly': points, 'is_closed': False, 'line_width': 0.06, 'color': color}
+
+        polygons = list(self.external_overlay)
+        segments = self.active_plan['segments'] if self.active_plan else []
+        # The old app expects order-preserving coordinates, without the coverage sample IDs.
+        remaining = 12000
+        for segment in segments:
+            points = segment['points']
+            if remaining < 2:
+                break
+            if len(points) < 2:
+                continue
+            step = max(1, math.ceil(len(points) / min(1500, remaining - 1)))
+            kept = [*points[::step], points[-1]] if (len(points) - 1) % step else points[::step]
+            try:
+                line = [{'x': float(x), 'y': float(y)} for x, y in kept
+                        if math.isfinite(float(x)) and math.isfinite(float(y))]
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if len(line) > 1:
+                remaining -= len(line)
+                polygons.append(polygon(line, 'blue' if segment.get('kind') == 'cut' else 'gray'))
+        if len(self.recording_overlay) > 1:
+            polygons.append(polygon(self.recording_overlay, 'green'))
+        overlay = {'polygons': polygons}
+        self.publish_json('map_overlay/json', overlay, retained=True)
+        self.legacy_bson('map_overlay', overlay, retained=True)
+
+    def manual_permitted(self, now):
+        mission = self.fresh(self.mission, now)
+        hardware = self.fresh(self.hardware, now)
+        return bool(mission and mission.state == 'Recording' and hardware and hardware.online
+                    and hardware.drive_ready and hardware.emergency_known
+                    and not hardware.emergency_active and not hardware.emergency_latched)
+
+    def velocity(self, linear, angular):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.twist.linear.x, msg.twist.angular.z = float(linear), float(angular)
+        self.manual.publish(msg)
+
+    def stop_motion(self):
+        if self.motion:
+            self.motion = None
+            self.velocity(0, 0)
+
+    def teleoperate(self, packet, now):
+        if (packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
+                or not self.manual_permitted(now) or packet.received < self.manual_ready_at):
+            return
+        source = (packet.source, packet.generation)
+        if self.motion and self.motion[:2] != source:
+            return
+        try:
+            speed, turn = teleop(packet.payload)
+        except ValueError:
+            return
+        if not -1 <= speed <= 1 or not -1 <= turn <= 1:
+            return
+        if speed == turn == 0:
+            self.motion = None
+            self.neutral_generation = source
+            self.velocity(0, 0)
+            return
+        if self.neutral_generation != source:
+            # The deployed clients begin with a nonzero frame and repeat while held.
+            # Present neutral to mission first; only the next fresh frame may move.
+            self.neutral_generation = source
+            self.velocity(0, 0)
+            return
+        self.motion = (*source, packet.received + self.deadman_seconds)
+        self.velocity(speed, turn)
+
+    def map_changed(self, msg):
+        self.map_refresh = 0
+        if not msg.data:
+            self.clear_map()
+
+    def clear_map(self):
+        self.map_document, self.map_revision = None, ''
+        for topic in ('map/json', 'map/bson'):
+            self.publish(topic, b'', retained=True, local_only=topic.endswith('/bson'))
+
+    def refresh_map(self, now):
+        if self.map_reading or now < self.map_refresh:
+            return
+        self.map_refresh = now + 2.0
+        if not self.map_get.service_is_ready():
+            self.clear_map()
+            return
+        self.map_reading = True
+
+        def done(reply, error):
+            self.map_reading = False
+            if error or not reply.success:
+                self.clear_map()
+                return
+            try:
+                doc = decode(reply.map_json)
+                shown = legacy_map(doc)
+                if self.datum and 'datum' not in shown:
+                    shown['datum'] = self.datum
+                self.publish_json('map/json', shown, retained=True)
+                self.legacy_bson('map', shown, retained=True)
+                self.map_document, self.map_revision = doc, reply.revision
+            except (ValueError, KeyError, TypeError, RecursionError):
+                self.clear_map()
+                self.get_logger().warning('Map service returned invalid vector JSON')
+
+        self.rpc.call(self.map_get, GetMap.Request(), done)
+
+    def mission_command(self, command, argument, request_id, expected_revision, done):
+        mission = self.fresh(self.mission, time.monotonic())
+        if mission is None or not self.command_client.service_is_ready():
+            raise RpcError(-32001, 'Mission state or command service is unavailable',
+                           {'reason_code': 'MISSION_UNAVAILABLE'})
+        if expected_revision is not None and expected_revision != mission.revision:
+            raise RpcError(-32002, 'Mission state has changed',
+                           {'reason_code': 'STALE_REVISION', 'revision': mission.revision})
+        if command not in mission.allowed_commands:
+            reason = dict(item.split('=', 1) for item in mission.command_rejections
+                          if '=' in item).get(command, 'COMMAND_UNAVAILABLE')
+            raise RpcError(-32002, 'Mission command is unavailable',
+                           {'reason_code': reason, 'revision': mission.revision})
+        request = MissionCommand.Request(command=command, argument=argument, request_id=request_id,
+                                         check_revision=True, expected_revision=mission.revision)
+        self.rpc.call(self.command_client, request, done)
+
+    def legacy_action(self, packet, now):
+        if packet.retained or packet.duplicate or now - packet.received > COMMAND_SECONDS:
+            return
+        try:
+            action = ACTION_BY_ID.get(packet.payload.decode())
+        except UnicodeError:
+            return
+        mission = self.fresh(self.mission, now)
+        if not action or not action_enabled(action, mission):
+            return
+        previous = self.legacy_edges.get(action.command)
+        if previous is not None and (now - previous[0] < 0.8 or previous[1] == mission.revision):
+            return
+        self.legacy_edges[action.command] = (now, mission.revision)
+        try:
+            self.mission_command(action.command, action.argument, 'mqtt-legacy:' + uuid.uuid4().hex,
+                                 mission.revision, lambda reply, error: None)
+        except RpcError:
+            pass
+
+    def sensor_info(self):
+        sensors = []
+        for sensor, name, unit, desc, value_type in (
+            ('om_v_battery', 'V Battery', 'V', 'VOLTAGE', 'DOUBLE'),
+            ('om_charge_current', 'Charge Current', 'A', 'CURRENT', 'DOUBLE'),
+            ('om_charge_state', 'Charge State', '', 'UNKNOWN', 'STRING'),
+            ('om_mow_motor_rpm', 'Mow Motor Revolutions', 'rpm', 'REVOLUTIONS', 'DOUBLE'),
+            ('om_gps_accuracy', 'GPS Accuracy', 'm', 'UNKNOWN', 'DOUBLE'),
+            ('battery_percentage', 'Battery', '%', 'PERCENT', 'DOUBLE'),
+        ):
+            sensors.append({'sensor_id': sensor, 'sensor_name': name, 'value_type': value_type,
+                            'value_description': desc, 'unit': unit, 'has_min_max': False,
+                            'min_value': 0, 'max_value': 0, 'has_critical_low': False,
+                            'lower_critical_value': 0, 'has_critical_high': False,
+                            'upper_critical_value': 0})
+        self.publish_json('sensor_infos/json', sensors, retained=True)
+        self.legacy_bson('sensor_infos', sensors, retained=True)
+
+    def sensor(self, name, value):
+        if isinstance(value, str) or math.isfinite(value):
+            self.publish(f'sensors/{name}/data', str(value))
+            self.legacy_bson(f'sensors/{name}', value)
+
+    def event(self, kind, **attributes):
+        try:
+            event = self.history.event(kind, attributes)
+        except sqlite3.Error:
+            now = time.time()
+            event = {'id': uuid.uuid4().hex, 't': now, 'type': kind, **attributes}
+        self.publish_json('events/json', event)
+
+    @staticmethod
+    def pose_data(pose, localization):
+        initial = {'x': 0.0, 'y': 0.0, 'heading': 0.0, 'pos_accuracy': 0.0,
+                   'heading_accuracy': 0.0, 'heading_valid': 0}
+        if pose is None:
+            return initial
+        p, q = pose.pose.pose.position, pose.pose.pose.orientation
+        covariance = pose.pose.covariance
+        xy_cov = max(covariance[0], covariance[7], 0)
+        yaw_cov = max(covariance[35], 0)
+        return {'x': p.x, 'y': p.y,
+                'heading': math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
+                'pos_accuracy': math.sqrt(xy_cov) if math.isfinite(xy_cov) else 0.0,
+                'heading_accuracy': math.sqrt(yaw_cov) if math.isfinite(yaw_cov) else 0.0,
+                'heading_valid': int(bool(localization and localization.heading_valid))}
+
+    def report(self, now):
+        mission = self.fresh(self.mission, now)
+        hardware = self.fresh(self.hardware, now)
+        localization = self.fresh(self.location, now)
+        pose = self.fresh(self.pose, now)
+        battery = self.fresh(self.battery, now)
+        fresh_position = bool(pose and localization and localization.position_valid)
+        online = bool(mission and hardware and hardware.online)
+        if mission is None:
+            availability = 'MISSION_UNAVAILABLE'
+        elif not hardware or not hardware.online:
+            availability = hardware.fault_code if hardware and hardware.fault_code else 'HARDWARE_STATUS_STALE'
+        else:
+            availability = 'ONLINE'
+        state = LEGACY_STATE.get(mission.state, mission.state) if mission else 'UNKNOWN'
+        pose_view = self.pose_data(self.pose.message, localization if pose else None)
+        estop = self.hardware.message
+        blades = bool(hardware and hardware.blade_feedback_valid and abs(hardware.blade_rpm) > 1)
+        attributes = {'job_id': mission.job_id if mission else '',
+                      'session_id': mission.session_id if mission else '', 'blades': blades}
+        percent = battery.percentage if battery and math.isfinite(battery.percentage) else -1
+        area_index = next((index for index, area in enumerate(
+            self.map_document['areas'] if self.map_document else [])
+            if mission and area['id'] == mission.area_id), -1)
+        progress = 0.0
+        if mission and self.active_plan and mission.plan_id == self.active_plan.get('plan_id'):
+            segments = self.active_plan['segments']
+            if mission.segment_index < len(segments):
+                samples = max(1, len(segments[mission.segment_index]['points']) - 1)
+                progress = min(1.0, (mission.segment_index + mission.confirmed_index / samples) / len(segments))
+        legacy = {
+            'battery_percentage': min(1.0, max(0.0, percent)), 'battery_known': percent >= 0,
+            'gps_percentage': int(fresh_position), 'current_action_progress': progress,
+            'current_state': state, 'current_sub_state': mission.substate if mission else '',
+            'current_area': area_index, 'current_path': mission.segment_index if mission and mission.plan_id else -1,
+            'current_path_index': mission.confirmed_index if mission and mission.plan_id else -1,
+            'emergency': int(bool(estop and (estop.emergency_active or estop.emergency_latched))),
+            'emergency_known': bool(hardware and hardware.emergency_known),
+            'is_charging': int(bool(hardware and hardware.charging)),
+            'rain_detected': int(bool(hardware and hardware.rain)), 'pose': pose_view,
+            'available': online, 'position_available': fresh_position,
+        }
+        snapshot = {
+            'schema_version': 1, 'available': online, 'availability_reason': availability,
+            'mission': ({
+                'state': mission.state, 'substate': mission.substate, 'revision': mission.revision,
+                'reason_code': mission.reason_code, 'detail': mission.detail,
+                'allowed_commands': list(mission.allowed_commands),
+                'command_rejections': list(mission.command_rejections), 'job_id': mission.job_id,
+                'session_id': mission.session_id, 'request_id': mission.request_id, 'area_id': mission.area_id,
+                'plan_id': mission.plan_id, 'segment_index': mission.segment_index,
+                'confirmed_index': mission.confirmed_index, 'blade_off_test': mission.blade_off_test,
+            } if mission else None),
+            'robot_state': legacy, 'map_revision': self.map_revision or None,
+            'hardware': {'online': bool(hardware and hardware.online),
+                         'reason_code': hardware.fault_code if hardware else 'HARDWARE_STATUS_STALE',
+                         'session_id': hardware.session_id if hardware else '',
+                         'drive_ready': bool(hardware and hardware.drive_ready),
+                         'blade_feedback_valid': bool(hardware and hardware.blade_feedback_valid),
+                         'dock_contact': bool(hardware and hardware.dock_contact),
+                         'emergency_reason': hardware.emergency_reason if hardware else ''},
+            'localization': {'position_valid': fresh_position,
+                             'heading_valid': bool(localization and localization.heading_valid),
+                             'reason_code': localization.fault_code if localization else 'LOCALIZATION_STALE'},
+        }
+        self.publish('availability', 'online' if online else 'offline', retained=True)
+        self.publish_json('mission/state/json', snapshot, retained=True)
+        self.publish_json('robot_state/json', legacy)
+        if self.simulation:
+            self.simulation.report()
+        self.legacy_bson('robot_state', legacy)
+        actions = [{'action_id': action.id, 'action_name': action.label,
+                    'enabled': action_enabled(action, mission)} for action in ACTIONS]
+        self.publish('actions/json', encode(actions), retained=True, local_only=True)
+        self.legacy_bson('actions', actions, retained=True)
+        if len(self.brokers) > 1:
+            owner_actions = ([{**action, 'enabled': False} for action in actions]
+                             if self.brokers[1].read_only else actions)
+            self.publish('actions/json', encode(owner_actions), retained=True, owner_only=True)
+        if fresh_position:
+            position = {axis: pose_view[axis] for axis in ('x', 'y', 'heading')}
+            self.publish_json('position/json', {**position, 'attributes': attributes})
+            try:
+                self.history.point(position['x'], position['y'], attributes)
+            except sqlite3.Error:
+                self.get_logger().warning('Could not write position history', throttle_duration_sec=10)
+        if battery:
+            self.sensor('om_v_battery', battery.voltage)
+            self.sensor('om_charge_current', battery.current)
+            if percent >= 0:
+                self.sensor('battery_percentage', percent * 100)
+        if hardware:
+            self.sensor('om_charge_state', 'Charging' if hardware.charging else 'Not charging')
+            if hardware.blade_feedback_valid:
+                self.sensor('om_mow_motor_rpm', hardware.blade_rpm)
+        if fresh_position:
+            self.sensor('om_gps_accuracy', pose_view['pos_accuracy'])
+        changes = {'STATE': {'state': state}, 'GPS': {'available': fresh_position},
+                   'EMERGENCY': {'active': bool(legacy['emergency']), 'known': legacy['emergency_known']},
+                   'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
+                   'mission_reason': mission.reason_code if mission else ''}}
+        if mission and mission.area_id:
+            changes['AREA'] = {'area_id': mission.area_id, 'area_name': mission.area_id}
+        for kind, detail in changes.items():
+            value = (detail, attributes['job_id'], attributes['session_id'])
+            if self.last_events.get(kind) != value:
+                self.event(kind, **detail, job_id=attributes['job_id'], session_id=attributes['session_id'])
+                self.last_events[kind] = value
+        gateway_status = {
+            'schema_version': 1, 'availability': online, 'reason_code': availability,
+            'local_connected': self.local.connected,
+            'owner_connected': len(self.brokers) > 1 and self.brokers[1].connected,
+            'local_connection_issue': self.local.connection_issue,
+            'owner_connection_issue': self.brokers[1].connection_issue if len(self.brokers) > 1 else '',
+            'owner_read_only': len(self.brokers) > 1 and self.brokers[1].read_only,
+        }
+        if self.last_status != gateway_status:
+            self.status.publish(String(data=encode(gateway_status)))
+            self.last_status = gateway_status
+
+    def tick(self):
+        now = time.monotonic()
+        reconnected = [broker for broker in self.brokers if broker.connected and
+                       self.broker_generation.get(broker) != broker.generation]
+        if self.motion:
+            source, generation, deadline = self.motion
+            if now >= deadline or not source.valid(generation) or not self.manual_permitted(now):
+                self.stop_motion()
+                self.neutral_generation = None
+        self.rpc.expire(now)
+        self.preview.expire(now)
+        for _ in range(16):
+            try:
+                packet = self.ingress.get_nowait()
+            except queue.Empty:
+                break
+            if not packet.source.valid(packet.generation):
+                continue
+            if packet.topic == 'teleop':
+                self.teleoperate(packet, now)
+            elif packet.topic == 'action':
+                self.legacy_action(packet, now)
+            elif now - packet.received <= COMMAND_SECONDS:
+                self.rpc.request(packet)
+        self.refresh_map(now)
+        if reconnected or now - self.last_state_report >= 0.5:
+            self.report(now)
+            self.last_state_report = now
+        for broker in reconnected:
+            self.broker_generation[broker] = broker.generation
+            for (target, topic), payload in self.retained.items():
+                if target is broker:
+                    broker.publish(topic, payload, True)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = Gateway()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.close()
+            node.destroy_node()
+        rclpy.try_shutdown()

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>mower_comms</name>
+  <version>1.0.0</version>
+  <description>Shared ROS 2 client for OpenMower firmware and the V1 serial bridge.</description>
+  <maintainer email="maintainers@openmower.de">OpenMower contributors</maintainer>
+  <license>GPL-3.0-or-later</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>openmower_interfaces</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

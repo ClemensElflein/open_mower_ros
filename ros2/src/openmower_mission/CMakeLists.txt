@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.20)
+project(openmower_mission)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_options(-Wall -Wextra -Wpedantic)
+
+find_package(ament_cmake REQUIRED)
+find_package(action_msgs REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav2_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(nlohmann_json REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(openmower_interfaces REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(SQLite3 REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tinyxml2 REQUIRED)
+find_package(yasmin 6.1.4 EXACT REQUIRED)
+find_package(yasmin_viewer REQUIRED)
+
+add_library(openmower_mission_core STATIC src/checkpoint.cpp src/mission.cpp src/progress.cpp)
+set_target_properties(openmower_mission_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(openmower_mission_core PUBLIC include)
+target_link_libraries(openmower_mission_core PUBLIC OpenSSL::Crypto)
+
+add_library(openmower_mission_graph SHARED src/graph.cpp)
+target_link_libraries(openmower_mission_graph PRIVATE openmower_mission_core tinyxml2::tinyxml2 pluginlib::pluginlib yasmin::yasmin)
+pluginlib_export_plugin_description_file(yasmin plugins.xml)
+
+add_executable(mission_node src/node.cpp src/execution.cpp src/map.cpp)
+target_link_libraries(mission_node PRIVATE
+  openmower_mission_core openmower_mission_graph nlohmann_json::nlohmann_json SQLite::SQLite3
+  action_msgs::action_msgs ament_index_cpp::ament_index_cpp geometry_msgs::geometry_msgs
+  nav2_msgs::nav2_msgs nav_msgs::nav_msgs openmower_interfaces::openmower_interfaces
+  rclcpp::rclcpp rclcpp_action::rclcpp_action std_msgs::std_msgs
+  tf2_geometry_msgs::tf2_geometry_msgs tf2_ros::tf2_ros yasmin::yasmin yasmin_viewer::yasmin_viewer)
+
+install(TARGETS openmower_mission_graph LIBRARY DESTINATION lib)
+install(TARGETS mission_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY graph DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  enable_testing()
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_executable(mission_core_test test/mission_core_test.cpp)
+  target_link_libraries(mission_core_test PRIVATE openmower_mission_core)
+  add_test(NAME mission_core_test COMMAND mission_core_test)
+  add_executable(mission_graph_test test/mission_graph_test.cpp)
+  target_link_libraries(mission_graph_test PRIVATE openmower_mission_core openmower_mission_graph yasmin::yasmin)
+  add_test(NAME mission_graph_test COMMAND mission_graph_test "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  add_test(NAME mission_ros_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_ros_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=127")
+endif()
+
+ament_package()

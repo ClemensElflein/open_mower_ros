@@ -1,0 +1,848 @@
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <numbers>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <type_traits>
+
+#include "openmower_mission/node.hpp"
+
+namespace openmower_mission {
+namespace {
+
+using namespace std::chrono_literals;
+
+Point point(const geometry_msgs::msg::Pose& pose) {
+  return {pose.position.x, pose.position.y};
+}
+
+bool aligned(const geometry_msgs::msg::Pose& actual, const geometry_msgs::msg::Pose& target, double tolerance) {
+  return distance(point(actual), point(target)) <= tolerance &&
+         std::abs(std::remainder(yaw(actual) - yaw(target), 2 * std::numbers::pi)) <= 0.35;
+}
+
+std::string uuid_text(const rclcpp_action::GoalUUID& id) {
+  std::ostringstream result;
+  result << std::hex << std::setfill('0');
+  for (const auto byte : id) result << std::setw(2) << static_cast<unsigned int>(byte);
+  return result.str();
+}
+
+std::chrono::duration<double> seconds(double duration) {
+  return std::chrono::duration<double>(duration);
+}
+
+}  // namespace
+
+void MissionNode::tick() {
+  const auto current = Clock::now();
+  request_map();
+  if (!recovery_action_.empty()) recover_goal();
+  const auto c = conditions();
+  if (state_ != State::Emergency && (!c.hardware_fresh || !c.emergency_clear) && current - started_ > 3s) {
+    trip("HARDWARE_STATUS_UNKNOWN", "The hardware status or physical emergency cause is unknown.");
+  }
+  if (state_ == State::Emergency && ack_pending_ && current > ack_deadline_) {
+    if (ack_request_id_) ack_client_->remove_pending_request(*ack_request_id_);
+    ack_request_id_.reset();
+    ack_pending_ = false;
+    transition_to(State::Emergency, "HARDWARE_ACKNOWLEDGEMENT_TIMEOUT",
+                  "Wait for the hardware service and acknowledge again.");
+  }
+  if (state_ == State::Emergency && ack_confirm_after_) {
+    if (!hardware_fresh() || hardware_->session_id != ack_session_) {
+      ack_confirm_after_.reset();
+      transition_to(State::Emergency, "ACKNOWLEDGEMENT_EVIDENCE_LOST",
+                    "Wait for fresh hardware and acknowledge again.");
+    } else if (rclcpp::Time(hardware_->header.stamp) > *ack_confirm_after_ && hardware_->emergency_known &&
+               !hardware_->emergency_active && !hardware_->emergency_latched) {
+      checkpoint_.emergency_latched = false;
+      ack_confirm_after_.reset();
+      if (persist()) {
+        advance(Event::EmergencyCleared, "EMERGENCY_ACKNOWLEDGED", "Issue a separate command to move.");
+      } else {
+        checkpoint_.emergency_latched = true;
+        transition_to(State::Emergency, "CHECKPOINT_UNAVAILABLE", "Cannot durably acknowledge the emergency.");
+      }
+    } else if (current > ack_deadline_) {
+      ack_confirm_after_.reset();
+      transition_to(State::Emergency, "ACKNOWLEDGEMENT_UNCONFIRMED", "The physical stop has not been confirmed clear.");
+    }
+  }
+
+  if (goal_) {
+    if (goal_->cancelling && current >= goal_->cancel_deadline) {
+      if (goal_->cancel) goal_->cancel();
+      goal_->cancel_deadline = current + 3s;
+      if (reason_ != "ACTION_CANCEL_TIMEOUT") {
+        transition_to(state_, "ACTION_CANCEL_TIMEOUT", "Waiting for the previous action to reach a terminal state.");
+      }
+    } else if (!goal_->cancelling && current >= goal_->deadline) {
+      pause("ACTION_TIMEOUT", "The owned action exceeded its deadline.");
+    }
+  }
+
+  if (hardware_fresh() && hardware_->rain) {
+    if (rain_started_ == Clock::time_point{}) rain_started_ = current;
+    if (current - rain_started_ >= seconds(rain_debounce_seconds_)) {
+      rain_hold_ = true;
+      dry_after_ = current + std::chrono::duration_cast<Clock::duration>(seconds(rain_delay_seconds_));
+    }
+  } else {
+    rain_started_ = {};
+    if (current >= dry_after_) rain_hold_ = false;
+  }
+
+  const bool running = is_job_state(state_) || is_dock_state(state_);
+  if (running && Clock::now() - map_observed_ > 5s) {
+    pause("MAP_UNAVAILABLE", "The map service has not confirmed the current revision.");
+  } else if (running && !c.drive_ready) {
+    pause("DRIVE_NOT_READY", "The hardware reported that the drive is unavailable.");
+  } else if (needs_global_fix(state_) && !(c.position_ready && c.heading_ready)) {
+    pause("LOCALIZATION_NOT_READY", "The map pose or heading is stale or unavailable.");
+  } else if ((state_ == State::DockApproach || state_ == State::Undocking) && !c.odometry_ready) {
+    pause("LOCAL_ODOMETRY_STALE", "The local pose estimate is stale during docking or undocking.");
+  } else if (is_job_state(state_) && !test_ && !c.mower_enabled) {
+    pause("MOWER_DISABLED", "Mowing was disabled while the job was active.");
+  } else if (is_job_state(state_) && (rain_hold_ || c.power_hold)) {
+    auto_return_ = !test_;
+    pause(rain_hold_ ? "RAIN_RETURN" : "CHARGE_OR_COOLING_RETURN",
+          "The mowing job is paused and will wait for safe conditions.");
+  } else if (state_ == State::Cutting && !blade_running()) {
+    pause("BLADE_CONFIRMATION_LOST", "Measured blade motion fell below the configured threshold.");
+  } else if (state_ == State::Cutting && goal_ && goal_->accepted && current - last_tracking_feedback_ > 750ms) {
+    pause("TRACKING_EVIDENCE_STALE", "Cutting stopped because path feedback was no longer fresh.");
+  }
+
+  tick_schedule();
+  if (state_ != State::Emergency) tick_run();
+
+  if (state_ == State::Recording && recording_ && !recording_pending_ && recording_->automatic &&
+      recording_->type != "dock" && recording_->samples.size() < 5000 && conditions().position_ready) {
+    record_sample();
+  }
+  if ((state_ == State::Ready || state_ == State::Docked) && hardware_fresh()) {
+    if (state_ == State::Ready && hardware_->dock_contact)
+      advance(Event::DockDetected, "DOCK_CONTACT", {});
+    else if (state_ == State::Docked && !hardware_->dock_contact)
+      advance(Event::DockLost, "DOCK_CONTACT_LOST", {});
+  }
+  publish_dock_reference();
+  publish_outputs();
+  publish_state();
+}
+
+void MissionNode::tick_schedule() {
+  const auto c = conditions();
+  if (auto_return_ && state_ == State::Paused && rejection(state_, Command::Dock, c).empty()) {
+    auto_return_ = false;
+    dock_retries_ = 0;
+    transition_to(transition(state_, Command::Dock, c), "RETURN_TO_DOCK", {});
+  }
+
+  const bool ready = state_ == State::Docked && c.dock_contact && hardware_->charging && hardware_->battery_full &&
+                     !c.rain_hold && !c.power_hold;
+  const bool awaiting_job = (c.has_job && resume_after_charge_) || (!c.has_job && auto_armed_);
+  if (!ready || !awaiting_job) {
+    readiness_since_ = {};
+    return;
+  }
+  if (readiness_since_ == Clock::time_point{}) readiness_since_ = Clock::now();
+  if (Clock::now() - readiness_since_ >= seconds(battery_ready_seconds_) &&
+      rejection(state_, Command::Start, c).empty()) {
+    start(false, "");
+  }
+}
+
+void MissionNode::tick_run() {
+  if (!storage_ok_ || !recovery_action_.empty()) return;
+  if (state_ == State::DockApproach && hardware_fresh() && hardware_->dock_contact) {
+    if (goal_) {
+      if (!goal_->cancelling) cancel_goal(true);
+    } else {
+      advance(Event::Contact, "DOCK_CONTACT", {});
+    }
+    return;
+  }
+  if (goal_) return;
+  const auto c = conditions();
+  if ((state_ == State::DockApproach || state_ == State::Undocking) &&
+      (!c.odometry_ready || localization_->gnss_enabled || localization_received_ <= entered_)) {
+    if (Clock::now() - entered_ > 3s) {
+      pause("GNSS_GATE_UNCONFIRMED", "The estimator did not confirm the requested local-odometry mode.");
+    }
+    return;
+  }
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  switch (state_) {
+    case State::Undocking:
+      if (!reverse_undock_ && !perimeter_undock_) {
+        pause("UNDOCK_REVERSE_UNSUPPORTED", "This model configuration does not permit reversing.");
+      } else if (!map_.dock() || !pose_ || !aligned(pose_->pose.pose, map_.dock()->station, endpoint_tolerance_)) {
+        pause("UNDOCK_POSE_UNVERIFIED", "The robot pose is too far from the recorded charging pose.");
+      } else {
+        start_follow(dock_path(true), dock_controller_, false);
+      }
+      break;
+    case State::Acquire:
+      if (c.position_ready && c.heading_ready && !c.dock_contact) {
+        advance(Event::PoseAcquired, "LOCALIZATION_ACQUIRED", {});
+      } else if (Clock::now() - entered_ > 15s) {
+        pause("UNDOCK_LOCALIZATION_TIMEOUT", "No usable field pose was acquired after undocking.");
+      }
+      break;
+    case State::Planning: request_plan(); break;
+    case State::Transit: {
+      if (index >= segments_.size()) throw std::logic_error("No segment for transit");
+      const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+      start_navigation(segments_[index].path.poses.at(suffix).pose);
+      break;
+    }
+    case State::SpinUp:
+      if (blade_running()) {
+        advance(Event::BladeReady, "BLADE_CONFIRMED", {});
+      } else if (Clock::now() - entered_ > seconds(spinup_seconds_)) {
+        pause("BLADE_SPINUP_TIMEOUT", "The blade did not reach the configured measured RPM.");
+      }
+      break;
+    case State::Cutting:
+    case State::Transfer:
+    case State::NavigationTest: {
+      if (index >= segments_.size()) throw std::logic_error("No segment to follow");
+      auto path = segments_[index].path;
+      start_follow(std::move(path), follow_controller_, state_ == State::Cutting);
+      break;
+    }
+    case State::DockReacquire:
+      if (c.position_ready && c.heading_ready) {
+        advance(Event::PoseAcquired, "DOCK_RETRY_LOCALIZATION_READY", {});
+      } else if (Clock::now() - entered_ > 15s) {
+        pause("DOCK_RETRY_LOCALIZATION_TIMEOUT", "Wait for a usable pose and heading before retrying docking.");
+      }
+      break;
+    case State::DockTransit:
+      if (map_.dock())
+        start_navigation(map_.dock()->approach);
+      else
+        pause("NO_DOCK", "A docking station is required.");
+      break;
+    case State::DockApproach: start_follow(dock_path(false), dock_controller_, false); break;
+    case State::DockSettle:
+      if (c.dock_contact && hardware_->charging) {
+        if (!first_charge_stamp_) first_charge_stamp_ = rclcpp::Time(hardware_->header.stamp);
+        if ((rclcpp::Time(hardware_->header.stamp) - *first_charge_stamp_).seconds() >= settle_seconds_) {
+          advance(Event::Settled, "DOCK_CHARGING_CONFIRMED", {});
+        }
+      } else {
+        first_charge_stamp_.reset();
+        if (Clock::now() - entered_ > seconds(settle_seconds_ + 8.0)) {
+          dock_failed("Dock contact was not followed by sustained charging.");
+        }
+      }
+      break;
+    default: break;
+  }
+}
+
+template <typename Action>
+bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& client,
+                       const typename Action::Goal& request, const std::string& action, double timeout) {
+  if (goal_ || !recovery_action_.empty()) throw std::logic_error("Attempted to replace a live action goal");
+  if (!client->action_server_is_ready()) {
+    pause("ACTION_SERVER_UNAVAILABLE", action + " is unavailable.");
+    return false;
+  }
+  const auto token = ++goal_token_;
+  const auto owner = state_;
+  goal_.emplace();
+  goal_->token = token;
+  goal_->owner = owner;
+  goal_->perimeter = action == perimeter_action_;
+  goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
+  using Handle = rclcpp_action::ClientGoalHandle<Action>;
+  typename rclcpp_action::Client<Action>::SendGoalOptions callbacks;
+  callbacks.goal_response_callback = [this, token, client, action](typename Handle::SharedPtr handle) {
+    if (!goal_ || goal_->token != token) return;
+    if (!handle) {
+      const auto owner = goal_->owner;
+      const auto cancelling = goal_->cancelling;
+      goal_.reset();
+      checkpoint_.pending_action.clear();
+      if (!persist()) {
+        pause("CHECKPOINT_UNAVAILABLE", "Could not record action rejection.");
+      } else if (!cancelling && owner == state_) {
+        goal_finished(owner, false, false, "The action server rejected the goal.");
+      }
+      return;
+    }
+    goal_->accepted = true;
+    goal_->cancel = [this, client, handle] {
+      try {
+        client->async_cancel_goal(handle);
+      } catch (const std::exception& error) {
+        RCLCPP_WARN(get_logger(), "Cancel request failed while awaiting action result: %s", error.what());
+      }
+    };
+    if (checkpoint_.pending_action != action + ":" + uuid_text(handle->get_goal_id())) {
+      pause("ACTION_OWNER_MISMATCH", "The action response does not belong to the recorded goal.");
+      return;
+    }
+    if (goal_->cancelling || goal_->owner != state_) {
+      goal_->cancel();
+    } else {
+      nav_armed_after_ = now();
+      nav_velocity_.reset();
+      last_tracking_feedback_ = Clock::now();
+      last_controller_index_ = 0;
+      if (state_ == State::Cutting && progress_ && pose_) {
+        // Refresh the initial observation after action acceptance. No pose
+        // sampled while waiting for acceptance is credited to the path.
+        try {
+          const auto& segment = segments_.at(checkpoint_.segment);
+          std::vector<Point> samples;
+          for (const auto& pose : segment.path.poses) samples.push_back(point(pose.pose));
+          progress_.emplace(std::move(samples), checkpoint_.confirmed,
+                            Observation{point(pose_->pose.pose), pose_received_, 0}, corridor_, endpoint_tolerance_,
+                            max_cut_speed_);
+        } catch (const std::exception& error) {
+          pause("TRACKING_START_UNVERIFIED", error.what());
+        }
+      }
+    }
+  };
+  if constexpr (std::is_same_v<Action, Follow>) {
+    callbacks.feedback_callback = [this, token](typename Handle::SharedPtr,
+                                                std::shared_ptr<const Follow::Feedback> feedback) {
+      if (goal_ && goal_->token == token && goal_->accepted && !goal_->cancelling && goal_->owner == state_ &&
+          state_ == State::Cutting) {
+        verify_progress(*feedback);
+      }
+    };
+  }
+  callbacks.result_callback = [this, token](const typename Handle::WrappedResult& result) {
+    if (!goal_ || goal_->token != token) return;
+    // UNKNOWN lacks a confirmed terminal state. Keep the owner and the
+    // persistent lock even when the action transport ceased responding.
+    if (result.code == rclcpp_action::ResultCode::UNKNOWN) {
+      pause("ACTION_TERMINAL_UNKNOWN", "The server could not confirm the action's terminal state.");
+      return;
+    }
+    const auto owner = goal_->owner;
+    const auto cancelled = goal_->cancelling;
+    const auto contact = goal_->reached_contact;
+    publish_outputs(true);
+    goal_.reset();
+    nav_velocity_.reset();
+    checkpoint_.pending_action.clear();
+    if (!persist()) {
+      pause("CHECKPOINT_UNAVAILABLE", "Could not record the terminal action.");
+      return;
+    }
+    if (owner != state_ || (cancelled && !contact)) return;
+    const bool success = result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result;
+    try {
+      if constexpr (std::is_same_v<Action, Coverage>) {
+        if (success && result.result->success)
+          accept_plan(*result.result);
+        else
+          pause("COVERAGE_PLAN_FAILED", result.result ? result.result->reason : "The coverage provider failed.");
+      } else {
+        goal_finished(owner, success && result.result->error_code == 0, contact,
+                      result.result ? result.result->error_msg : "The navigation server failed.");
+      }
+    } catch (const std::exception& error) {
+      pause("ACTION_RESULT_INVALID", error.what());
+    }
+  };
+  try {
+    client->async_send_goal(request, callbacks);
+  } catch (const std::exception& error) {
+    // The transport can fail after submitting a request. Recover by its
+    // recorded UUID, following the same path as a restarted process.
+    recovery_action_ = checkpoint_.pending_action;
+    recovery_client_.reset();
+    recovery_sub_.reset();
+    recovery_cancel_sent_ = false;
+    goal_.reset();
+    pause("ACTION_SEND_FAILED", error.what());
+    return false;
+  }
+  return true;
+}
+
+void MissionNode::cancel_goal(bool reached_contact) {
+  if (!goal_ || goal_->cancelling) return;
+  publish_outputs(true);
+  goal_->cancelling = true;
+  goal_->reached_contact = reached_contact;
+  goal_->cancel_deadline = Clock::now() + 3s;
+  if (goal_->cancel) goal_->cancel();
+}
+
+void MissionNode::recover_goal() {
+  const auto separator = recovery_action_.rfind(':');
+  if (separator == std::string::npos) return;
+  const auto action = recovery_action_.substr(0, separator);
+  if (action != coverage_action_ && action != follow_action_ && action != navigate_action_ &&
+      action != perimeter_action_)
+    return;
+  if (!recovery_sub_) {
+    recovery_sub_ =
+        create_subscription<GoalStatus>(action + "/_action/status", rclcpp::QoS(1).reliable().transient_local(),
+                                        [this](GoalStatus::ConstSharedPtr status) { check_recovery_status(*status); });
+    recovery_client_ = create_client<Cancel>(action + "/_action/cancel_goal");
+  }
+  const auto uuid = recovery_action_.substr(separator + 1);
+  if (uuid.size() != 32 || recovery_cancel_sent_ || !recovery_client_->service_is_ready()) return;
+  auto request = std::make_shared<Cancel::Request>();
+  for (std::size_t i = 0; i < request->goal_info.goal_id.uuid.size(); ++i) {
+    request->goal_info.goal_id.uuid[i] = static_cast<std::uint8_t>(std::stoul(uuid.substr(2 * i, 2), nullptr, 16));
+  }
+  recovery_cancel_sent_ = true;
+  recovery_client_->async_send_request(request, [this](rclcpp::Client<Cancel>::SharedFuture future) {
+    const auto response = future.get();
+    if (response->return_code == Cancel::Response::ERROR_GOAL_TERMINATED ||
+        response->return_code == Cancel::Response::ERROR_UNKNOWN_GOAL_ID) {
+      checkpoint_.pending_action.clear();
+      if (persist()) {
+        recovery_action_.clear();
+        transition_to(state_, "PREVIOUS_ACTION_IDLE", "The server confirmed that the previous goal is inactive.");
+      }
+    }
+  });
+}
+
+void MissionNode::check_recovery_status(const GoalStatus& status) {
+  if (recovery_action_.empty()) return;
+  const auto expected = recovery_action_.substr(recovery_action_.rfind(':') + 1);
+  bool found_terminal = false;
+  bool any_active = false;
+  bool updated_since_boot = false;
+  for (const auto& entry : status.status_list) {
+    const bool terminal = entry.status >= action_msgs::msg::GoalStatus::STATUS_SUCCEEDED &&
+                          entry.status <= action_msgs::msg::GoalStatus::STATUS_ABORTED;
+    any_active = any_active || !terminal;
+    found_terminal =
+        found_terminal || (!expected.empty() && uuid_text(entry.goal_info.goal_id.uuid) == expected && terminal);
+    updated_since_boot = updated_since_boot || rclcpp::Time(entry.goal_info.stamp) >= recovery_started_at_;
+  }
+  if (found_terminal || (expected.empty() && updated_since_boot && !any_active)) {
+    checkpoint_.pending_action.clear();
+    if (persist()) {
+      recovery_action_.clear();
+      transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal is terminal.");
+    }
+  }
+}
+
+void MissionNode::start_navigation(const geometry_msgs::msg::Pose& pose) {
+  Navigate::Goal request;
+  request.pose.header.stamp = now();
+  request.pose.header.frame_id = "map";
+  request.pose.pose = pose;
+  send<Navigate>(navigate_client_, request, navigate_action_, 240);
+}
+
+void MissionNode::start_follow(nav_msgs::msg::Path path, const std::string& controller, bool verify_cut) {
+  if (verify_cut) {
+    if (!pose_fresh() || !blade_running())
+      throw std::runtime_error("Fresh pose and measured blade motion are required.");
+    std::vector<Point> points;
+    for (const auto& pose : path.poses) points.push_back(point(pose.pose));
+    progress_.emplace(std::move(points), checkpoint_.confirmed, Observation{point(pose_->pose.pose), pose_received_, 0},
+                      corridor_, endpoint_tolerance_, max_cut_speed_);
+  }
+  if (is_job_state(state_) && !test_ && state_ != State::Undocking) {
+    path.poses.erase(path.poses.begin(), path.poses.begin() + static_cast<std::ptrdiff_t>(checkpoint_.confirmed));
+  }
+  if (path.poses.size() < 2) throw std::runtime_error("The requested segment does not have a usable suffix.");
+  const bool dock = state_ == State::DockApproach || state_ == State::Undocking;
+  Follow::Goal request;
+  path.header.frame_id = "map";
+  path.header.stamp = now();
+  for (auto& pose : path.poses) pose.header = path.header;
+  request.path = std::move(path);
+  const bool perimeter =
+      perimeter_signal_ != 0 && (state_ == State::DockApproach || (state_ == State::Undocking && perimeter_undock_));
+  if (perimeter) {
+    const auto mode = state_ == State::Undocking ? "perimeter_undock:" : "perimeter_dock:";
+    request.controller_id = mode + std::to_string(perimeter_signal_);
+    send<Follow>(perimeter_client_, request, perimeter_action_, 240);
+    return;
+  }
+  request.controller_id = controller;
+  request.path_handler_id = path_handler_;
+  request.goal_checker_id = verify_cut ? cut_goal_checker_ : goal_checker_;
+  request.progress_checker_id = progress_checker_;
+  send<Follow>(follow_client_, request, follow_action_, dock ? 45 : 600);
+}
+
+nav_msgs::msg::Path MissionNode::dock_path(bool reverse) const {
+  if (!map_.dock()) throw std::logic_error("No docking station configured");
+  const auto& dock = *map_.dock();
+  const auto& start = reverse ? dock.station : dock.approach;
+  const auto& end = reverse ? dock.approach : dock.station;
+  const auto length = distance(point(start), point(end));
+  if (length > 8.0) throw std::invalid_argument("Dock ingress is longer than eight metres.");
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  const auto steps = static_cast<std::size_t>(std::ceil(length / 0.1));
+  for (std::size_t i = 0; i <= steps; ++i) {
+    geometry_msgs::msg::PoseStamped stamped;
+    stamped.pose = start;
+    const double ratio = static_cast<double>(i) / static_cast<double>(steps);
+    stamped.pose.position.x += ratio * (end.position.x - start.position.x);
+    stamped.pose.position.y += ratio * (end.position.y - start.position.y);
+    path.poses.push_back(stamped);
+  }
+  return path;
+}
+
+void MissionNode::goal_finished(State owner, bool success, bool reached_contact, const std::string& detail) {
+  if (owner == State::DockApproach) {
+    if ((success || reached_contact) && hardware_fresh() && hardware_->dock_contact) {
+      advance(Event::Contact, "DOCK_CONTACT", {});
+    } else {
+      dock_failed(detail.empty() ? "The approach ended without verified dock contact." : detail);
+    }
+    return;
+  }
+  if (!success || !pose_fresh()) {
+    if (owner == State::DockTransit)
+      dock_failed(detail);
+    else
+      pause("NAVIGATION_FAILED", detail.empty() ? "Navigation did not finish with a fresh pose." : detail);
+    return;
+  }
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  switch (owner) {
+    case State::Undocking:
+      if (!map_.dock() ||
+          (perimeter_undock_
+               ? !hardware_fresh() || hardware_->dock_contact ||
+                     distance(point(pose_->pose.pose), point(map_.dock()->station)) <
+                         distance(point(map_.dock()->approach), point(map_.dock()->station)) - endpoint_tolerance_
+               : !aligned(pose_->pose.pose, map_.dock()->approach, endpoint_tolerance_))) {
+        pause("UNDOCK_ENDPOINT_UNVERIFIED", "A fresh pose did not confirm the intended dock exit.");
+      } else {
+        advance(Event::Undocked, "UNDOCKED", {});
+      }
+      break;
+    case State::DockTransit:
+      if (!map_.dock() || !aligned(pose_->pose.pose, map_.dock()->approach, endpoint_tolerance_)) {
+        dock_failed("The approach pose or alignment was not independently confirmed.");
+      } else {
+        advance(Event::DockAligned, "DOCK_ALIGNED", {});
+      }
+      break;
+    case State::Transit: {
+      const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+      if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.at(suffix).pose, endpoint_tolerance_)) {
+        pause("SEGMENT_START_UNVERIFIED", "The mower did not reach the planned segment start pose.");
+      } else {
+        advance(Event::AtSegment, "AT_SEGMENT_START", {});
+      }
+      break;
+    }
+    case State::Cutting:
+    case State::Transfer:
+    case State::NavigationTest:
+      if (owner == State::Cutting && progress_ && blade_running() && Clock::now() - last_tracking_feedback_ < 750ms) {
+        const auto verified = progress_->observe({point(pose_->pose.pose), pose_received_, last_controller_index_});
+        if (!verified) progress_.reset();
+      }
+      if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.back().pose, endpoint_tolerance_) ||
+          (owner == State::Cutting && (!progress_ || !progress_->complete() || !blade_running()))) {
+        pause("SEGMENT_ENDPOINT_UNVERIFIED", "The action result lacked independent evidence for the entire segment.");
+      } else {
+        finish_segment();
+      }
+      break;
+    default: break;
+  }
+}
+
+void MissionNode::dock_failed(const std::string& detail) {
+  if (dock_retries_++ < dock_retry_limit_ && pose_fresh() && !conditions().dock_contact) {
+    advance(Event::RetryDock, "DOCK_RETRY", detail);
+  } else {
+    pause("DOCK_FAILED", detail.empty() ? "Inspect the approach and charger contact." : detail);
+  }
+}
+
+void MissionNode::verify_progress(const Follow::Feedback& feedback) {
+  const auto& tracking = feedback.tracking_feedback;
+  auto robot_pose = tracking.robot_pose;
+  try {
+    if (robot_pose.header.frame_id != "map") {
+      try {
+        robot_pose = tf_buffer_->transform(robot_pose, "map");
+      } catch (const tf2::ExtrapolationException&) {
+        // The controller and estimator run on independent clocks. A current
+        // controller observation can precede delivery of the next TF sample.
+        // Only use a transform within one observation period of its timestamp.
+        const auto latest = tf_buffer_->lookupTransform("map", robot_pose.header.frame_id, tf2::TimePointZero);
+        const auto skew = rclcpp::Time(robot_pose.header.stamp) - rclcpp::Time(latest.header.stamp);
+        if (std::abs(skew.seconds()) > 0.1) throw;
+        tf2::doTransform(tracking.robot_pose, robot_pose, latest);
+      }
+    }
+  } catch (const tf2::TransformException& error) {
+    pause("TRACKING_FRAME_UNAVAILABLE", error.what());
+    return;
+  }
+  if (!progress_ || !pose_fresh() || !blade_running() || !fresh(tracking.header.stamp, Clock::now(), 0.5) ||
+      !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_ ||
+      !(distance(point(robot_pose.pose), point(pose_->pose.pose)) <= corridor_)) {
+    pause("TRACKING_EVIDENCE_INVALID", "Independent pose, controller index and fresh blade feedback are required.");
+    return;
+  }
+  last_tracking_feedback_ = Clock::now();
+  last_controller_index_ = tracking.current_path_index;
+  if (!progress_->observe({point(pose_->pose.pose), pose_received_, last_controller_index_})) {
+    pause("TRACKING_CONTINUITY_LOST", "The mower left the verified portion of the cutting path.");
+    return;
+  }
+  const auto& segment = segments_.at(checkpoint_.segment);
+  const auto safe_suffix = std::min(progress_->confirmed(), segment.path.poses.size() - 2);
+  if (safe_suffix > checkpoint_.confirmed) {
+    checkpoint_.confirmed = safe_suffix;
+    checkpoint_.sample_id = segment.sample_ids.at(safe_suffix);
+    if (Clock::now() - last_checkpoint_ >= 2s && !persist()) {
+      pause("CHECKPOINT_UNAVAILABLE", "Failed to write the verified cutting progress.");
+    }
+  }
+}
+
+void MissionNode::request_plan() {
+  const auto area = test_ ? test_area_id_ : checkpoint_.area_id;
+  if (map_.revision().empty() || (!test_ && map_.revision() != checkpoint_.map_revision)) {
+    restart_required_ = !test_;
+    pause("MAP_REVISION_CHANGED", "Review the map and explicitly restart the area.");
+    return;
+  }
+  coverage_request_ = map_.coverage(area, coverage_settings_, test_ ? 0.0 : checkpoint_.angle_offset);
+  coverage_request_->header.stamp = now();
+  send<Coverage>(coverage_client_, *coverage_request_, coverage_action_, 90);
+}
+
+std::string MissionNode::canonical_digest(const Coverage::Result& result) const {
+  const auto& request = coverage_request_.value();
+  Json payload{{"schema", 1},
+               {"map_revision", request.map_revision},
+               {"area_id", request.area_id},
+               {"plan_id", result.plan_id},
+               {"provider", result.provider},
+               {"provider_version", result.provider_version},
+               {"cut_width", request.cut_width},
+               {"clearance_radius", request.clearance_radius},
+               {"spacing", request.distance},
+               {"angle", request.angle},
+               {"outer_offset", request.outer_offset},
+               {"fill_type", request.fill_type},
+               {"outline_count", request.outline_count},
+               {"outline_overlap_count", request.outline_overlap_count},
+               {"skip_area_outline", request.skip_area_outline},
+               {"skip_obstacle_outlines", request.skip_obstacle_outlines},
+               {"skip_fill", request.skip_fill},
+               {"allow_reverse", request.allow_reverse},
+               {"allow_pivot", request.allow_pivot},
+               {"min_turn_radius", request.min_turn_radius},
+               {"segments", Json::array()}};
+  for (const auto& segment : result.segments) {
+    Json path{{"id", segment.id},
+              {"kind", segment.kind},
+              {"direction", segment.direction},
+              {"frame", segment.path.header.frame_id},
+              {"ids", segment.sample_ids},
+              {"samples", Json::array()}};
+    for (const auto& sample : segment.path.poses) {
+      const auto& p = sample.pose.position;
+      const auto& q = sample.pose.orientation;
+      path["samples"].push_back(Json::array({p.x, p.y, p.z, q.x, q.y, q.z, q.w}));
+    }
+    payload["segments"].push_back(std::move(path));
+  }
+  return digest(payload.dump());
+}
+
+void MissionNode::accept_plan(const Coverage::Result& result) {
+  if (!coverage_request_ || coverage_request_->map_revision != map_.revision() ||
+      !result.plan_id.starts_with("plan:") || result.provider.empty() || result.provider_version.empty() ||
+      result.segments.empty() || result.segments.size() > 20000) {
+    throw std::invalid_argument("The coverage result has no executable plan identity.");
+  }
+  std::set<std::string> segment_ids;
+  std::size_t sample_count = 0;
+  bool has_cut = false;
+  for (const auto& segment : result.segments) {
+    const auto& path = segment.path;
+    sample_count += path.poses.size();
+    if (sample_count > 1000000 || segment.id.empty() || !segment_ids.insert(segment.id).second ||
+        (segment.kind != Segment::CUT && segment.kind != Segment::TRANSFER) ||
+        (segment.direction != Segment::FORWARD &&
+         (segment.direction != Segment::REVERSE || !coverage_request_->allow_reverse)) ||
+        path.header.frame_id != "map" || path.poses.size() < 2 || segment.sample_ids.size() != path.poses.size()) {
+      throw std::invalid_argument("The coverage result has an invalid segment.");
+    }
+    has_cut = has_cut || segment.kind == Segment::CUT;
+    std::set<std::string> ids;
+    for (std::size_t i = 0; i < path.poses.size(); ++i) {
+      const auto& pose = path.poses[i];
+      const auto& position = pose.pose.position;
+      const auto& q = pose.pose.orientation;
+      const auto norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+      if (pose.header.frame_id != "map" || !std::isfinite(position.x) || !std::isfinite(position.y) ||
+          !std::isfinite(position.z) || !(std::abs(norm - 1.) <= 0.02) || segment.sample_ids[i].empty() ||
+          !ids.insert(segment.sample_ids[i]).second ||
+          (i > 0 && distance(point(pose.pose), point(path.poses[i - 1].pose)) <= 1e-5)) {
+        throw std::invalid_argument("The coverage result has an invalid or repeated sample.");
+      }
+    }
+  }
+  if (!has_cut) throw std::invalid_argument("The coverage plan has no cutting segments.");
+
+  if (test_) {
+    segments_ = result.segments;
+    test_plan_id_ = result.plan_id;
+    advance(Event::PlanReady, "BLADE_OFF_PLAN_READY", {});
+    return;
+  }
+
+  const auto computed = canonical_digest(result);
+  if (!checkpoint_.digest.empty()) {
+    if (checkpoint_.digest != computed || checkpoint_.segment >= result.segments.size()) {
+      restart_required_ = true;
+      pause("RESTART_AREA_REQUIRED", "The regenerated plan differs from the verified checkpoint.");
+      return;
+    }
+    const auto& saved = result.segments[checkpoint_.segment];
+    if (checkpoint_.segment_id != saved.id || checkpoint_.confirmed + 1 >= saved.sample_ids.size() ||
+        checkpoint_.sample_id != saved.sample_ids[checkpoint_.confirmed]) {
+      restart_required_ = true;
+      pause("RESTART_AREA_REQUIRED", "The saved path identity or original sample no longer matches.");
+      return;
+    }
+  }
+  segments_ = result.segments;
+  checkpoint_.plan_id = result.plan_id;
+  checkpoint_.provider = result.provider;
+  checkpoint_.provider_version = result.provider_version;
+  checkpoint_.digest = computed;
+  checkpoint_.segment_id = segments_.at(checkpoint_.segment).id;
+  checkpoint_.sample_id = segments_.at(checkpoint_.segment).sample_ids.at(checkpoint_.confirmed);
+  if (!persist()) {
+    pause("CHECKPOINT_UNAVAILABLE", "Could not write the accepted plan identity.");
+    return;
+  }
+  publish_plan(segments_);
+  advance(Event::PlanReady, "COVERAGE_PLAN_READY", {});
+}
+
+void MissionNode::publish_plan(const std::vector<Segment>& segments) {
+  Json payload{{"map_revision", map_.revision()},
+               {"job_id", checkpoint_.job_id},
+               {"area_id", checkpoint_.area_id},
+               {"plan_id", checkpoint_.plan_id},
+               {"segments", Json::array()}};
+  for (const auto& segment : segments) {
+    Json output{{"kind", segment.kind == Segment::CUT ? "cut" : "transit"}, {"points", Json::array()}};
+    for (const auto& sample : segment.path.poses) {
+      output["points"].push_back(Json::array({sample.pose.position.x, sample.pose.position.y}));
+    }
+    payload["segments"].push_back(std::move(output));
+  }
+  std_msgs::msg::String message;
+  message.data = payload.dump();
+  plan_pub_->publish(message);
+}
+
+void MissionNode::finish_segment() {
+  if (test_) {
+    transition_to(state_, "BLADE_OFF_SEGMENT_VERIFIED", {});
+    if (++test_segment_ < segments_.size()) {
+      advance(Event::NextSegment, "BLADE_OFF_NEXT_SEGMENT", {});
+    } else {
+      advance(Event::Finished, "BLADE_OFF_TEST_FINISHED", {});
+      test_ = false;
+      segments_.clear();
+    }
+    return;
+  }
+
+  const auto& completed = segments_.at(checkpoint_.segment);
+  checkpoint_.confirmed = completed.path.poses.size() - 1;
+  transition_to(state_, completed.kind == Segment::CUT ? "SEGMENT_CUT" : "TRANSFER_VERIFIED", {});
+  checkpoint_.confirmed = 0;
+  Event event = Event::NextSegment;
+  std::string reason = "NEXT_SEGMENT";
+  if (++checkpoint_.segment < segments_.size()) {
+    const auto& next = segments_[checkpoint_.segment];
+    checkpoint_.segment_id = next.id;
+    checkpoint_.sample_id = next.sample_ids.front();
+  } else {
+    auto area = std::ranges::find(map_.areas(), checkpoint_.area_id);
+    if (area == map_.areas().end()) throw std::invalid_argument("The active area disappeared from the map.");
+    reset_plan(checkpoint_);
+    if (++area != map_.areas().end()) {
+      checkpoint_.area_id = *area;
+      event = Event::NextArea;
+      reason = "NEXT_AREA";
+    } else {
+      reason = checkpoint_.skipped ? "JOB_FINISHED_WITH_SKIPS" : "JOB_VERIFIED_COMPLETE";
+      if (!checkpoint_.skipped) {
+        checkpoint_.angle_offset =
+            std::remainder(checkpoint_.angle_offset + mow_angle_increment_, 2 * std::numbers::pi);
+      }
+      checkpoint_.job_id.clear();
+      checkpoint_.area_id.clear();
+      checkpoint_.map_revision.clear();
+      checkpoint_.skipped = false;
+      event = Event::Finished;
+    }
+  }
+  if (!persist()) {
+    pause("CHECKPOINT_UNAVAILABLE", "Could not record completed progress.");
+    return;
+  }
+  advance(event, reason, {});
+  if (event != Event::NextSegment) {
+    segments_.clear();
+    publish_plan({});
+  }
+}
+
+void MissionNode::skip(bool area) {
+  publish_outputs(true);
+  cancel_goal();
+  const auto reason = area ? "AREA_SKIPPED" : "SEGMENT_SKIPPED";
+  transition_to(State::Paused, reason, "Deliberate skip recorded separately from verified mowing.");
+  checkpoint_.skipped = true;
+  checkpoint_.confirmed = 0;
+  if (!area && ++checkpoint_.segment < segments_.size()) {
+    checkpoint_.segment_id = segments_[checkpoint_.segment].id;
+    checkpoint_.sample_id = segments_[checkpoint_.segment].sample_ids.front();
+  } else {
+    auto active = std::ranges::find(map_.areas(), checkpoint_.area_id);
+    reset_plan(checkpoint_);
+    if (active == map_.areas().end() || ++active == map_.areas().end()) {
+      checkpoint_.job_id.clear();
+      checkpoint_.area_id.clear();
+      checkpoint_.map_revision.clear();
+      checkpoint_.skipped = false;
+      resume_after_charge_ = auto_armed_ = false;
+    } else {
+      checkpoint_.area_id = *active;
+    }
+    segments_.clear();
+  }
+  if (!persist())
+    pause("CHECKPOINT_UNAVAILABLE", "Could not durably record the skip.");
+  else
+    publish_state();
+}
+
+}  // namespace openmower_mission

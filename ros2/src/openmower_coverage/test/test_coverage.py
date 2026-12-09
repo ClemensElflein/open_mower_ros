@@ -1,0 +1,61 @@
+import math
+import time
+from dataclasses import replace
+
+import pytest
+from shapely.geometry import Polygon
+
+from openmower_coverage.geometry import Settings, authorize_area, stable_id, validate_path
+from openmower_coverage.planners import PlanCanceled, plan_example, sample_line
+
+
+OUTLINE = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+HOLE = [(4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0)]
+SETTINGS = Settings(0, 0.45, 0.4, 0.0, 0, 0, True, True, False, False, True, 0.0, 0.22, 0.38)
+
+
+def outline(points):
+    return [{'x': x, 'y': y} for x, y in points]
+
+
+def samples(polyline):
+    headings = [math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in zip(polyline, polyline[1:])]
+    return [(x, y, yaw) for (x, y), yaw in zip(polyline, headings + headings[-1:])]
+
+
+def test_map_exclusion_cannot_be_omitted_from_the_request():
+    document = {'areas': [{'id': 'lawn', 'properties': {'type': 'mow'}, 'outline': outline(OUTLINE)},
+                          {'id': 'hole', 'properties': {'type': 'obstacle'}, 'outline': outline(HOLE)}]}
+    cut, drive, holes = authorize_area(document, 'lawn', OUTLINE, [])
+    assert len(holes) == 1 and cut.area == drive.area == 96.0
+    with pytest.raises(ValueError, match='swept clearance'):
+        validate_path([(2.0, 5.0, 0.0), (8.0, 5.0, 0.0)], cut, SETTINGS.clearance, 1, SETTINGS)
+    with pytest.raises(ValueError, match='differs'):
+        authorize_area(document, 'lawn', [(x + 1, y) for x, y in OUTLINE], [])
+
+
+def test_example_clips_rotate_and_spacing_and_keeps_stable_samples():
+    args = (OUTLINE, [HOLE], SETTINGS, lambda: False, time.monotonic() + 10)
+    plan = plan_example(*args)
+    assert len(plan) > 10
+    assert stable_id(plan_example(*args)) == stable_id(plan)
+    cut = Polygon(OUTLINE, [HOLE])
+    for path in plan:
+        validate_path(samples(sample_line(path)), cut, SETTINGS.clearance, 1, SETTINGS)
+    with pytest.raises(PlanCanceled):
+        plan_example(OUTLINE, [], SETTINGS, lambda: True, time.monotonic() + 10)
+    with pytest.raises(ValueError, match='supports linear'):
+        plan_example(OUTLINE, [], replace(SETTINGS, fill_type=1), lambda: False, time.monotonic() + 10)
+
+
+def test_clearance_direction_and_turning_requirements_are_independent():
+    cut = Polygon(OUTLINE, [HOLE])
+    close_to_wall = [(0.3, 1.0, math.pi / 2), (0.3, 3.0, math.pi / 2)]
+    with pytest.raises(ValueError, match='swept clearance'):
+        validate_path(close_to_wall, cut, SETTINGS.clearance, 1, SETTINGS)
+    with pytest.raises(ValueError, match='prohibited driving direction'):
+        validate_path(close_to_wall, cut, SETTINGS.clearance, -1, SETTINGS)
+    corner = samples([(1, 1), (2, 1), (2, 2)])
+    with pytest.raises(ValueError, match='unsupported turn'):
+        validate_path(corner, cut, SETTINGS.clearance, 1, replace(SETTINGS, pivot=False))
+    validate_path(corner, cut, SETTINGS.clearance, 1, SETTINGS)

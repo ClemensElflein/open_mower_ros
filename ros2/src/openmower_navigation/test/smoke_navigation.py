@@ -1,0 +1,222 @@
+"""Exercise the vector map, DDS coverage provider and local Nav2 plant."""
+
+import argparse
+import json
+import math
+import time
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import Point32, PoseStamped, TransformStamped, TwistStamped
+from lifecycle_msgs.srv import GetState
+from nav2_msgs.action import DockRobot, FollowPath, NavigateToPose
+from nav_msgs.msg import Odometry, Path
+from openmower_interfaces.action import PlanCoverage
+from openmower_interfaces.msg import HardwareStatus
+from openmower_interfaces.srv import GetMap, SaveMap
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+
+
+OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+HOLE = [(7.0, 4.0), (9.0, 4.0), (9.0, 6.0), (7.0, 6.0)]
+
+
+def area(identifier, kind, ring):
+    return {'id': identifier, 'properties': {'type': kind}, 'outline': [{'x': x, 'y': y} for x, y in ring]}
+
+
+class Plant(Node):
+    def __init__(self):
+        super().__init__('navigation_smoke_plant')
+        self.x, self.y, self.yaw = 2.0, 2.0, 0.0
+        self.command = None
+        self.command_time = 0.0
+        self.last = time.monotonic()
+        self.dynamic_tf = TransformBroadcaster(self)
+        self.static_tf = StaticTransformBroadcaster(self)
+        self.static_tf.sendTransform(self.transform('map', 'odom', 0.0, 0.0, 0.0))
+        self.odom = self.create_publisher(Odometry, 'odom', 10)
+        self.hardware = self.create_publisher(HardwareStatus, 'hardware/status', 10)
+        self.create_subscription(TwistStamped, 'cmd_vel', self.velocity, 10)
+        self.create_timer(0.02, self.step)
+
+    def velocity(self, message):
+        self.command = message.twist
+        self.command_time = time.monotonic()
+
+    def transform(self, parent, child, x, y, yaw):
+        transform = TransformStamped()
+        transform.header.stamp = self.get_clock().now().to_msg()
+        transform.header.frame_id = parent
+        transform.child_frame_id = child
+        transform.transform.translation.x = x
+        transform.transform.translation.y = y
+        transform.transform.rotation.z = math.sin(yaw / 2.0)
+        transform.transform.rotation.w = math.cos(yaw / 2.0)
+        return transform
+
+    def pose(self, x, y):
+        pose = PoseStamped()
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.header.frame_id = 'map'
+        pose.pose.position.x = x
+        pose.pose.position.y = y
+        pose.pose.orientation.w = 1.0
+        return pose
+
+    def step(self):
+        now = time.monotonic()
+        dt = min(now - self.last, 0.05)
+        self.last = now
+        forward = 0.0
+        yaw_rate = 0.0
+        if self.command is not None and now - self.command_time <= 0.2:
+            forward = self.command.linear.x
+            yaw_rate = self.command.angular.z
+        self.yaw += dt * yaw_rate
+        self.x += dt * forward * math.cos(self.yaw)
+        self.y += dt * forward * math.sin(self.yaw)
+        transform = self.transform('odom', 'base_link', self.x, self.y, self.yaw)
+        self.dynamic_tf.sendTransform(transform)
+        odom = Odometry(header=transform.header, child_frame_id='base_link')
+        odom.pose.pose.position.x = self.x
+        odom.pose.pose.position.y = self.y
+        odom.pose.pose.orientation = transform.transform.rotation
+        odom.twist.twist.linear.x = forward
+        odom.twist.twist.angular.z = yaw_rate
+        self.odom.publish(odom)
+        contact = self.x >= 4.52 and abs(self.y - 2.0) < 0.10
+        status = HardwareStatus(session_id='smoke', online=True, dock_contact=contact, charging=contact)
+        status.header.stamp = transform.header.stamp
+        self.hardware.publish(status)
+
+    def wait(self, future, timeout=10.0):
+        rclpy.spin_until_future_complete(self, future, timeout_sec=timeout)
+        if not future.done():
+            raise TimeoutError('ROS request did not complete')
+        return future.result()
+
+    def call(self, service_type, name, request):
+        with rclpy_client(self, service_type, name) as client:
+            assert client.wait_for_service(timeout_sec=15.0), name
+            return self.wait(client.call_async(request))
+
+    def action(self, action_type, name, request, timeout=30.0, feedback_callback=None):
+        client = ActionClient(self, action_type, name)
+        try:
+            assert client.wait_for_server(timeout_sec=10.0), name
+            goal = self.wait(client.send_goal_async(request, feedback_callback=feedback_callback))
+            assert goal.accepted, f'{name} rejected goal'
+            result = self.wait(goal.get_result_async(), timeout)
+            if result.status != GoalStatus.STATUS_SUCCEEDED:
+                raise RuntimeError(f'{name} failed: {result.result}')
+            return result.result
+        finally:
+            client.destroy()
+
+
+class rclpy_client:
+    def __init__(self, node, service_type, name):
+        self.node = node
+        self.client = node.create_client(service_type, name)
+
+    def __enter__(self):
+        return self.client
+
+    def __exit__(self, *_):
+        self.node.destroy_client(self.client)
+
+
+def legacy_fixture(node):
+    from openmower_interfaces.msg import LegacyCoveragePath
+    from openmower_interfaces.srv import LegacyPlanPath
+
+    def plan(request, response):
+        if request.angle == 0.8:
+            time.sleep(0.7)
+        strip = LegacyCoveragePath(classification=LegacyCoveragePath.CUT, direction=1)
+        strip.path = Path(header=node.pose(1.0, 2.0).header,
+                          poses=[node.pose(1.0 + index * 0.1, 2.0) for index in range(30)])
+        response.success = True
+        response.paths = [strip]
+        return response
+
+    node.create_service(LegacyPlanPath, 'coverage/legacy/plan_path', plan)
+
+
+def smoke(node, provider, coverage_only=False):
+    original = node.call(GetMap, 'map/get', GetMap.Request())
+    assert original.success, original.reason
+    document = {'areas': [area('yard', 'mow', OUTLINE), area('hazard', 'obstacle', HOLE)],
+                'docking_stations': [], 'test_metadata': 'must survive'}
+    saved = node.call(SaveMap, 'map/save', SaveMap.Request(expected_revision=original.revision,
+                                                          map_json=json.dumps(document)))
+    assert saved.success, saved.reason
+    readback = node.call(GetMap, 'map/get', GetMap.Request())
+    assert readback.revision == saved.revision and json.loads(readback.map_json) == document
+
+    goal = PlanCoverage.Goal(map_revision=saved.revision, area_id='yard', fill_type=0, angle=0.1,
+                             distance=0.2, allow_pivot=True, cut_width=0.22, clearance_radius=0.38)
+    goal.header.frame_id = 'map'
+    goal.outline.points = [Point32(x=x, y=y, z=0.0) for x, y in OUTLINE]
+    if provider == 'legacy':
+        legacy_fixture(node)
+        goal.angle = 0.8
+        try:
+            node.action(PlanCoverage, 'coverage/plan', goal)
+        except RuntimeError as error:
+            if 'coverage request expired' not in str(error):
+                raise
+        else:
+            raise AssertionError('late legacy response was accepted')
+        goal.angle = 0.1
+    result = node.action(PlanCoverage, 'coverage/plan', goal)
+    assert result.success and result.plan_id.startswith('plan:') and result.provider == provider
+    assert len(result.segments) >= (1 if provider == 'legacy' else 10)
+    goal.preview_only = True
+    preview = node.action(PlanCoverage, 'coverage/plan', goal)
+    assert preview.plan_id == result.plan_id.replace('plan:', 'preview:')
+    print(f'Validated {len(result.segments)} segments from {provider} and the preview digest', flush=True)
+    if coverage_only:
+        return
+
+    deadline = time.monotonic() + 30.0
+    for name in ('planner_server', 'controller_server', 'bt_navigator', 'docking_server'):
+        while True:
+            state = node.call(GetState, f'{name}/get_state', GetState.Request()).current_state
+            if state.label == 'active':
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'{name} still in lifecycle state {state.label}')
+            rclpy.spin_once(node, timeout_sec=0.1)
+
+    node.action(NavigateToPose, 'navigate_to_pose', NavigateToPose.Goal(pose=node.pose(3.0, 2.0)))
+    indices = []
+    path = Path(header=node.pose(node.x, node.y).header,
+                poses=[node.pose(3.0 + index * 0.1, 2.0) for index in range(9)])
+    goal = FollowPath.Goal(path=path, controller_id='FollowPath', goal_checker_id='cut_goal_checker',
+                           progress_checker_id='progress_checker', path_handler_id='PathHandler')
+    node.action(FollowPath, 'follow_path', goal,
+                feedback_callback=lambda msg: indices.append(msg.feedback.tracking_feedback.current_path_index))
+    assert indices and max(indices) > 0 and node.x > 3.65
+    dock = DockRobot.Goal(use_dock_id=False, dock_pose=node.pose(4.6, 2.0), dock_type='mower_charging_dock',
+                          max_staging_time=20.0, navigate_to_staging_pose=True)
+    docked = node.action(DockRobot, 'dock_robot', dock)
+    assert docked.success and node.x >= 4.52
+    print(f'Nav2 transit, FollowPath indices and charging completed at ({node.x:.2f}, {node.y:.2f})', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--provider', choices=['slic3r', 'example', 'legacy'], default='slic3r')
+    parser.add_argument('--coverage-only', action='store_true')
+    args = parser.parse_args()
+    rclpy.init()
+    node = Plant()
+    try:
+        smoke(node, args.provider, args.coverage_only)
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
