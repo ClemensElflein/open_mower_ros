@@ -5,6 +5,7 @@
   <maintainer email="info@openmower.de">OpenMower maintainers</maintainer>
   <license>GPL-3.0-or-later</license><buildtool_depend>ament_cmake</buildtool_depend>
   <depend>geographiclib</depend><depend>boost</depend>
+  <depend>openmower_interfaces</depend>
   <depend>rclcpp</depend><depend>nav_msgs</depend><depend>geometry_msgs</depend>
   <depend>std_msgs</depend><depend>std_srvs</depend><exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>ros_gz_sim</exec_depend><depend>ros_gz_interfaces</depend><depend>rosgraph_msgs</depend>

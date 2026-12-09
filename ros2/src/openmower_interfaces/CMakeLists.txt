@@ -29,6 +29,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/MissionCommand.srv"
   "srv/PerimeterControl.srv"
   "srv/SaveMap.srv"
+  "srv/DisplaceSimulation.srv"
+  "srv/SetSimulationVoltage.srv"
   DEPENDENCIES std_msgs geometry_msgs nav_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

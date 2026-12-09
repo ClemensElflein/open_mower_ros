@@ -23,7 +23,7 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
-Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. For the V1 serial plant, use `simulation_firmware:=v1` with the fast backend. The V1 plant models the board, wheel ESCs and GNSS receiver as serial devices. Both firmware paths run the production communications process. The default map contains a dock, a lawn and a raised bed. Tests use independent plant observations to check travel, stopping and contact. Separate sensor-replay tests inject GNSS noise, outliers, stale observations and loss of fixes.
+Set `plant_backend:=gazebo` on the same launch command to use headless Jetty physics. Both backends support `simulation_firmware:=v1` and `simulation_firmware:=v2`. V1 models the board, wheel ESCs and GNSS receiver as serial devices behind the standalone bridge. V2 speaks the firmware's xbot services. Gazebo supplies chassis pose, wheel motion and charger contact. The default yard includes a dock, lawn and raised bed. The tests compare the swept blade and chassis against saved geometry and exercise forced process death with a recoverable job.
 
 The optional simulation broker listens on loopback at port 1883 for MQTT and port 9001 for MQTT over WebSocket. Omit `start_sim_broker:=true` if an existing broker already serves that mower. The physical profile uses the installation's configured broker.
 
@@ -41,7 +41,47 @@ ros2 service call /mission/command openmower_interfaces/srv/MissionCommand \
 
 The state message lists the commands the mower can accept and explains rejected commands. `StartNavigationTest` keeps the blade off and earns no mowing progress. `StartMowing` requires measured blade feedback. After an emergency, clear the cause, acknowledge it and issue a separate command. `Pause`, `Resume` and `Dock` all use the same service as the panel and MQTT gateway. To reproduce a failure, keep the test's `artifacts` directory, which contains launch logs and the synthetic mission checkpoint and event history.
 
-Each full mission test records a bounded MCAP trace in its artifact directory. Replay it in a separate ROS domain with `ros2 bag play <mission-trace-directory>`; `ros2 bag info <mission-trace-directory>` lists the recorded topics. The tests record only the synthetic CI mower. The normal mower launch leaves bag recording off.
+Each full mission test records a bounded MCAP trace. Run `ros2 bag info <mission-trace-directory>` to inspect it. Use the replay command below to see positions and mission transitions.
+
+## Run the packaged mower
+
+After building and testing as above, leave the build container. Package its install directory on the same architecture.
+
+```sh
+ros2/tools/package-image .ros2-work/build/install openmower-mower:local openmower-ros2:local
+ros2/tools/test-image openmower-mower:local
+docker volume create openmower-simulation
+docker run --rm --init --network none \
+  -v openmower-simulation:/home/openmower/.local/share/openmower \
+  openmower-mower:local simulate
+```
+
+The image starts as user 10001. In a physical installation mount the central configuration at `/etc/openmower/mower_params.yaml`, and writable persistent volumes at `/var/lib/openmower/data` and `/var/lib/openmower/safety`. The latter holds the physical emergency latch across backups and rollbacks. Supply the board network interface or the V1 serial devices and their group permissions for the commissioned mower. The `mower` entry point reports a missing configuration before startup. The `simulate` entry point selects the included virtual mower. See the [production qualification plan and field gates](PRODUCTION_READINESS.md).
+
+## Record a fault and replay it locally
+
+Recording defaults to off. To retain local observations, add the following to the central YAML. A ROS bag can contain precise positions, device details and operator inputs. It stays in the installation's chosen directory. Project telemetry consent is managed separately.
+
+```yaml
+recording:
+  mode: diagnostics
+  split_mib: 64
+  files_per_session: 8
+  snapshot_cache_mib: 8
+  snapshot_seconds: 120
+```
+
+`diagnostics` records selected sensors, transforms, state and command evidence. `all` records all public topics. The optional snapshot keeps a rolling memory buffer even with `mode: off`. Save the recent window with the first command. List the recorded topics or open the observation-only player with the other commands.
+
+```sh
+ros2 service call /openmower_snapshot/snapshot rosbag2_interfaces/srv/Snapshot '{}'
+ros2 bag info /path/to/recordings/SESSION/snapshot
+ros2 launch openmower_bringup replay.launch.py bag:=/path/to/recordings/SESSION/snapshot rviz:=true
+```
+
+Each launch writes a private session under `data_dir/recordings`. Set `recording.directory` to an absolute path for another disk. The file limit applies per recorder within a session. Previous sessions remain available for archiving. The player publishes sensors, the saved map and state under `/replay/`. Its RViz preset uses those same names. Headless playback works with `rviz:=false`.
+
+The importer reads `OM_ENABLE_RECORDING`, `OM_ENABLE_RECORDING_ALL`, `RECORDINGS_PATH`, `OM_SNAPSHOT_DURATION` and `OM_SNAPSHOT_MEMORY_PER_TOPIC`. ROS 2 uses an aggregate snapshot cache. The old per-topic MiB value becomes the initial total MiB limit. Set `snapshot_cache_mib` to the memory budget appropriate for the mower.
 
 ## Import settings and make a backup
 

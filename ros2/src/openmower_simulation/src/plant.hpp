@@ -18,6 +18,9 @@ struct Observation {
 struct Target {
   double vx{}, wz{};
 };
+struct Placement {
+  double x{}, y{}, yaw{};
+};
 
 // Both backends use the same firmware watchdogs. Only one backend integrates motion.
 class Plant {
@@ -77,6 +80,20 @@ class Plant {
   void low_battery(bool low) {
     std::lock_guard lock(mutex_);
     sample_.battery = low ? 22. : 28.4;
+  }
+  bool set_voltage(double volts) {
+    if (!std::isfinite(volts) || volts < 0 || volts > 100.) return false;
+    std::lock_guard lock(mutex_);
+    sample_.battery = volts;
+    return true;
+  }
+  Placement dock() const { return {dock_x_, dock_y_, dock_yaw_}; }
+  bool external() const { return external_; }
+  void place(const Placement& target) {
+    std::lock_guard lock(mutex_);
+    sample_.x = target.x;
+    sample_.y = target.y;
+    sample_.yaw = std::remainder(target.yaw, 2 * std::acos(-1.));
   }
   void observe_clock(int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
@@ -143,8 +160,11 @@ class Plant {
     } else
       sample_.contact = sample_.live && contact_ && contact_sample_.matches(physics_clock_, now);
     sample_.charging = charger_ && sample_.contact;
-    sample_.battery = std::clamp(sample_.battery + (sample_.charging ? 0.0008 : -0.0001) * dt, 20., 29.26);
-    return target;
+    if (sample_.charging && sample_.battery < 29.26)
+      sample_.battery = std::min(29.26, sample_.battery + 0.0008 * dt);
+    if (!sample_.charging)
+      sample_.battery = std::max(0., sample_.battery - 0.0001 * dt);
+    return stuck_ && external_ ? Target{} : target;
   }
 
  private:

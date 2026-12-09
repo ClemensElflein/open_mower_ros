@@ -12,20 +12,15 @@
 #include <MowerServiceBase.hpp>
 #include <PowerServiceBase.hpp>
 #include <cmath>
-#include <geometry_msgs/msg/twist.hpp>
 #include <memory>
-#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <ros_gz_interfaces/msg/contacts.hpp>
-#include <rosgraph_msgs/msg/clock.hpp>
-#include <std_srvs/srv/set_bool.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <xbot-service/Io.hpp>
 #include <xbot-service/portable/system.hpp>
 
-#include "plant.hpp"
+#include "plant_io.hpp"
 
 namespace {
 using namespace xbot::service;
@@ -219,75 +214,10 @@ int main(int argc, char** argv) {
   gps.start();
   panel.start();
 
-  using geometry_msgs::msg::Twist;
-  using nav_msgs::msg::Odometry;
-  auto output = node->create_publisher<Twist>("simulation/drive", 1);
-  auto truth = node->create_publisher<Odometry>("simulation/observed_odom", 1);
-  auto stamp = [](const builtin_interfaces::msg::Time& value) {
-    return static_cast<int64_t>(value.sec) * 1'000'000'000 + value.nanosec;
-  };
-  rclcpp::Subscription<rosgraph_msgs::msg::Clock>::SharedPtr clock;
-  if (external) {
-    clock = node->create_subscription<rosgraph_msgs::msg::Clock>(
-        "/clock", rclcpp::ClockQoS(), [&](const rosgraph_msgs::msg::Clock& m) { plant.observe_clock(stamp(m.clock)); });
-  }
-  auto observe = node->create_subscription<Odometry>("simulation/pose_sensor", 10, [&](const Odometry& m) {
-    const auto& p = m.pose.pose;
-    const auto& q = p.orientation;
-    plant.observe_pose(p.position.x, p.position.y,
-                       std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
-                       stamp(m.header.stamp));
-  });
-  auto wheels = node->create_subscription<Odometry>("simulation/odom", 10, [&](const Odometry& m) {
-    plant.observe_wheels(m.twist.twist.linear.x, m.twist.twist.angular.z, stamp(m.header.stamp));
-  });
-  using Contacts = ros_gz_interfaces::msg::Contacts;
-  auto contact = node->create_subscription<Contacts>("simulation/contacts", 10, [&](const Contacts& msg) {
-    bool touching = std::any_of(msg.contacts.begin(), msg.contacts.end(), [](const auto& hit) {
-      return hit.collision1.name.find("charge_plate") != std::string::npos ||
-             hit.collision2.name.find("charge_plate") != std::string::npos;
-    });
-    plant.contact(touching, stamp(msg.header.stamp));
-  });
-  using Toggle = std_srvs::srv::SetBool;
-  using Setter = void (Plant::*)(bool);
-  std::vector<rclcpp::Service<Toggle>::SharedPtr> faults;
-  auto add_fault = [&](std::string topic, Setter setter) {
-    faults.push_back(node->create_service<Toggle>(
-        "simulation/" + topic, [&plant, setter](const Toggle::Request::SharedPtr req, Toggle::Response::SharedPtr res) {
-          (plant.*setter)(req->data);
-          res->success = true;
-        }));
-  };
-  add_fault("stop", &Plant::stop);
-  add_fault("gps_good", &Plant::gps);
-  add_fault("rain", &Plant::rain);
-  add_fault("blade_stall", &Plant::stall);
-  add_fault("stuck", &Plant::wheels_stuck);
-  add_fault("low_battery", &Plant::low_battery);
-  int64_t published_physics_stamp = 0;
+  openmower::sim::PlantIO io(*node, plant);
   auto timer = node->create_wall_timer(std::chrono::milliseconds(20), [&] {
     const auto target = plant.step(0.02, Clock::now());
-    if (external) {
-      Twist t;
-      t.linear.x = target.vx;
-      t.angular.z = target.wz;
-      output->publish(t);
-    }
-    const auto s = plant.snapshot();
-    if (external && (!s.live || s.physics_stamp == published_physics_stamp)) return;
-    published_physics_stamp = s.physics_stamp;
-    Odometry m;
-    m.header.frame_id = "simulation_world";
-    m.child_frame_id = "simulation_chassis";
-    m.header.stamp = external ? rclcpp::Time(s.physics_stamp) : node->now();
-    m.pose.pose.position.x = s.x;
-    m.pose.pose.position.y = s.y;
-    m.pose.pose.orientation.z = std::sin(s.yaw / 2);
-    m.pose.pose.orientation.w = std::cos(s.yaw / 2);
-    m.twist.twist.linear.x = s.vx;
-    m.twist.twist.angular.z = s.wz;
-    truth->publish(m);
+    io.publish(target, plant.snapshot());
   });
   rclcpp::spin(node);
   // xbot back-end services own process-lifetime worker threads. End the emulator

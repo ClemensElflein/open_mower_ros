@@ -1,5 +1,5 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, GroupAction, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, EmitEvent, GroupAction, LogInfo, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.events import Shutdown, matches_action
 from launch.events.process import ShutdownProcess
@@ -17,8 +17,11 @@ SIM_FOOTPRINT = '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
 
 def start_navigation(context):
     standalone = IfCondition(LaunchConfiguration('standalone')).evaluate(context)
+    activated = False
 
     def startup_exited(event, launch_context):
+        nonlocal activated
+        activated = event.returncode == 0
         if event.returncode == 0 or launch_context.is_shutdown:
             return
         if standalone:
@@ -29,6 +32,12 @@ def start_navigation(context):
         if launch_context.is_shutdown:
             return
         if not standalone:
+            if activated and event.returncode != 0:
+                # Restart the entire lifecycle group after a running host dies.
+                # A configuration failure never enters this branch. Mission
+                # retains its checkpoint and requires separate motion authority.
+                return [LogInfo(msg='Navigation host stopped unexpectedly. Restarting its lifecycle group.'),
+                        TimerAction(period=2.0, actions=[OpaqueFunction(function=start_navigation)])]
             return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(startup)))]
         if event.returncode != 0:
             raise RuntimeError(f'Navigation host exited with status {event.returncode}. Inspect the Nav2 logs.')

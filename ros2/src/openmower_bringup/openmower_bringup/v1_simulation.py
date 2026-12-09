@@ -26,7 +26,7 @@ def apply_v1_profile(params):
     params['localization'].setdefault('heading_baseline', 0.25)
 
 
-def v1_simulation_actions(params, data, bridge_binary):
+def v1_simulation_actions(params, data, bridge_binary, backend="fast"):
     from launch.actions import ExecuteProcess, RegisterEventHandler
     from launch.event_handlers import OnProcessIO
     from launch_ros.actions import Node
@@ -35,7 +35,7 @@ def v1_simulation_actions(params, data, bridge_binary):
     directory.mkdir(mode=0o700, exist_ok=True)
     with NamedTemporaryFile(dir=directory, prefix='v1-simulation-', suffix='.conf', delete=False) as file:
         path = file.name
-    bridge = ExecuteProcess(cmd=[bridge_binary, '--config', path], output='screen')
+    bridge = ExecuteProcess(cmd=[bridge_binary, '--config', path], output='screen', respawn=True, respawn_delay=2.0)
     log = BridgeLog(directory / 'v1-health.jsonl')
     comms = params['mower_comms']
     serial = Node(package='openmower_simulation', executable='serial_emulator', output='screen',
@@ -43,6 +43,7 @@ def v1_simulation_actions(params, data, bridge_binary):
                       'commissioned', 'enable_blade', 'wheel_distance_m', 'wheel_ticks_per_m',
                       'linear_mps_per_duty', 'angular_rps_per_duty', 'gps_baudrate',
                   )}, {'blade_target': comms.get('blade_target', 0.65), 'bridge_config': path,
+                       'plant_backend': backend,
                        'datum_lat': DATUM_LAT, 'datum_long': DATUM_LONG}])
     partial = b''
     started = False

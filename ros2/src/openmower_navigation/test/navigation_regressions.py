@@ -141,7 +141,7 @@ def invalid_planner(case, work):
     from mission_roundtrip import Scenario, prepare
 
     scenario = Scenario(work, 'v2', '', 'fast')
-    source, _, _ = prepare(work, 'v2', 'fast')
+    source, _ = prepare(work, 'v2')
     stock = Path(get_package_share_directory('openmower_navigation')) / 'config' / 'nav2.yaml'
     nav = yaml.safe_load(stock.read_text())
     nav['planner_server']['ros__parameters']['GridBased']['plugin'] = 'mower_test::InvalidPlanner'

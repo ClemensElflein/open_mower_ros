@@ -13,15 +13,13 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <nav_msgs/msg/odometry.hpp>
 #include <numbers>
 #include <rclcpp/rclcpp.hpp>
-#include <std_srvs/srv/set_bool.hpp>
 #include <stdexcept>
 #include <system_error>
 
 #include "ll_datatypes.h"
-#include "plant.hpp"
+#include "plant_io.hpp"
 #include "serial.hpp"
 #include "vesc_driver/vesc_packet.h"
 #include "xesc_2040_driver/xesc_2040_datatypes.h"
@@ -368,8 +366,9 @@ class SerialFirmware {
  public:
   explicit SerialFirmware(rclcpp::Node& node)
       : node_(node),
-        plant_(false, node.declare_parameter("dock_x", 0.0), node.declare_parameter("dock_y", 0.0),
+        plant_(node.declare_parameter("plant_backend", std::string{"fast"}) == "gazebo", node.declare_parameter("dock_x", 0.0), node.declare_parameter("dock_y", 0.0),
                node.declare_parameter("dock_yaw", 0.0)),
+        io_(node, plant_),
         receiver_(node.declare_parameter("datum_lat", 50.0), node.declare_parameter("datum_long", 9.0)),
         separation_(node.declare_parameter("wheel_distance_m", 0.376)),
         ticks_per_m_(node.declare_parameter("wheel_ticks_per_m", 1600.0)),
@@ -380,13 +379,6 @@ class SerialFirmware {
         !std::isfinite(angular_scale_) || angular_scale_ <= 0.0) {
       throw std::invalid_argument("Invalid simulated wheel calibration");
     }
-    truth_ = node_.create_publisher<nav_msgs::msg::Odometry>("simulation/observed_odom", 1);
-    add_fault("stop", &Plant::stop);
-    add_fault("gps_good", &Plant::gps);
-    add_fault("rain", &Plant::rain);
-    add_fault("blade_stall", &Plant::stall);
-    add_fault("stuck", &Plant::wheels_stuck);
-    add_fault("low_battery", &Plant::low_battery);
     timer_ = node_.create_wall_timer(step_period, [this] { step(); });
   }
 
@@ -411,8 +403,6 @@ class SerialFirmware {
   }
 
  private:
-  using Toggle = std_srvs::srv::SetBool;
-
   static void wheel_config(std::ostream& out, const char* name, const std::string& path) {
     out << name << ".port=" << path << '\n'
         << name << ".type=xesc_2040\n"
@@ -424,15 +414,6 @@ class SerialFirmware {
         << name << ".min_motor_temp=0\n"
         << name << ".max_motor_temp=80\n";
     for (unsigned index = 0; index < 8; ++index) out << name << ".hall_table_" << index << '=' << index << '\n';
-  }
-
-  void add_fault(const std::string& name, void (Plant::*setter)(bool)) {
-    faults_.push_back(node_.create_service<Toggle>(
-        "simulation/" + name,
-        [this, setter](const Toggle::Request::SharedPtr request, Toggle::Response::SharedPtr response) {
-          (plant_.*setter)(request->data);
-          response->success = true;
-        }));
   }
 
   void step() {
@@ -448,38 +429,27 @@ class SerialFirmware {
     const auto r = -right_.duty(now);
     plant_.drive((l + r) * linear_scale_ / 2.0, (r - l) * angular_scale_ / separation_);
     plant_.blade(std::abs(blade_.duty(now)) > 0.001);
-    plant_.step(dt, now);
-
+    const auto target = plant_.step(dt, now);
     const auto sample = plant_.snapshot();
+    io_.publish(target, sample);
+    if (!sample.live) return;
     board_.report(sample);
     left_.report_wheel(sample, now, sample.vx - sample.wz * separation_ / 2.0, ticks_per_m_, dt);
     right_.report_wheel(sample, now, -(sample.vx + sample.wz * separation_ / 2.0), ticks_per_m_, dt);
     blade_.report(sample, now, dt);
     receiver_.step(sample, now);
 
-    nav_msgs::msg::Odometry report;
-    report.header.stamp = node_.now();
-    report.header.frame_id = "simulation_world";
-    report.child_frame_id = "simulation_chassis";
-    report.pose.pose.position.x = sample.x;
-    report.pose.pose.position.y = sample.y;
-    report.pose.pose.orientation.z = std::sin(sample.yaw / 2.0);
-    report.pose.pose.orientation.w = std::cos(sample.yaw / 2.0);
-    report.twist.twist.linear.x = sample.vx;
-    report.twist.twist.angular.z = sample.wz;
-    truth_->publish(report);
   }
 
   rclcpp::Node& node_;
   Plant plant_;
+  openmower::sim::PlantIO io_;
   Board board_;
   WheelEsc left_, right_;
   BladeEsc blade_;
   Receiver receiver_;
   double separation_, ticks_per_m_, linear_scale_, angular_scale_;
   Clock::time_point last_step_{Clock::now()};
-  std::vector<rclcpp::Service<Toggle>::SharedPtr> faults_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr truth_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 }  // namespace

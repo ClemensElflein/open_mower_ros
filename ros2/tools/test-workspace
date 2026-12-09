@@ -24,6 +24,14 @@ if [[ "$mode" != test ]]; then
     cmake --build native-build
     colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
     cmake --install native-build --prefix "$work_dir/install/openmower_bringup"
+    revision="${OPENMOWER_SOURCE_REVISION:-}"
+    if [[ -z "$revision" ]]; then
+        revision="$(git -C "$repo_dir" rev-parse --verify HEAD 2>/dev/null || echo unversioned)"
+        if [[ "$revision" != unversioned && -n "$(git -C "$repo_dir" status --porcelain -- ros2 native services src)" ]]; then
+            revision="$revision-dirty"
+        fi
+    fi
+    printf '%s\n' "$revision" > "$work_dir/install/.openmower-revision"
 fi
 if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
@@ -58,15 +66,25 @@ for firmware in v2 v1; do
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
       --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
 done
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
+  --outlines --artifacts "$work_dir/artifacts/mission-outlines"
 export GZ_PARTITION="openmower-clock-$$"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/physics_startup.py" --artifacts "$work_dir/artifacts/physics-startup"
-export GZ_PARTITION="openmower-mission-$$"
-export ROS_DOMAIN_ID=$((++scenario_domain))
-python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
-  --backend gazebo --artifacts "$work_dir/artifacts/mission"
+for firmware in v2 v1; do
+    export GZ_PARTITION="openmower-mission-$firmware-$$"
+    export ROS_DOMAIN_ID=$((++scenario_domain))
+    python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
+      --backend gazebo --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
+done
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_localization/test/comparison_replay.py" --artifacts "$work_dir/artifacts/localization"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_heading.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/mower_comms/test/wire_telemetry.py" \
+  --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/wire-telemetry"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_bringup/test/recording_roundtrip.py" --artifacts "$work_dir/artifacts/operator-recording"

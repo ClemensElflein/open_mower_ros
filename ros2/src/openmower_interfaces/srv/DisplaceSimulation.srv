@@ -1,0 +1,7 @@
+# Relative displacement in the simulated world's frame, metres and radians.
+float64 dx
+float64 dy
+float64 dheading
+---
+bool success
+string message

@@ -139,6 +139,9 @@ def validate(config, *, strict_telemetry=True):
     if not isinstance(hardware.get("commissioned", False), bool):
         raise ConfigError("hardware.commissioned must be a YAML boolean")
     gamepad_settings(config)
+    from .recording import recording_settings
+
+    recording_settings(config)
     if strict_telemetry:
         level = mapping(config.get("telemetry", {}), "telemetry").get("level", "NONE")
         if level not in ("NONE", "LOW", "FULL"):

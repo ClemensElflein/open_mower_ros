@@ -2,6 +2,10 @@ name: ROS 2 simulation
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    tags: ['ros2-v*']
+permissions:
+  contents: read
 jobs:
   standalone-v1:
     strategy:
@@ -23,6 +27,9 @@ jobs:
           cmake --build "$RUNNER_TEMP/bridge" --parallel 3
           ctest --test-dir "$RUNNER_TEMP/bridge" --output-on-failure --timeout 120
   simulation:
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -59,10 +66,29 @@ jobs:
               source /work/install/setup.bash
               export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=143 PYTHONDONTWRITEBYTECODE=1
               export OPENMOWER_CLASSIC_BSON_FIXTURE=/work/artifacts/classic-flutter/mqtt-bson.json
+              export OPENMOWER_MODERN_JSON_FIXTURE=/work/artifacts/classic-flutter/mqtt-json.json
               python3 -m pytest -q -p no:cacheprovider \
                 /repo/ros2/src/openmower_gateway/test/test_mosquitto.py::test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands
               test -s "$OPENMOWER_CLASSIC_BSON_FIXTURE"
+              test -s "$OPENMOWER_MODERN_JSON_FIXTURE"
             '
+      - name: Check out the modern app source
+        if: matrix.runner == 'ubuntu-24.04'
+        uses: actions/checkout@v4
+        with:
+          repository: xtech/openmower-app
+          ref: 8b4ac09da47f91e5d99322027e734b391f84f8b8
+          path: .ci/modern-app
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: matrix.runner == 'ubuntu-24.04'
+        with:
+          node-version: '24'
+      - name: Verify the modern app schemas and generated RPCs
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          npm ci --prefix .ci/modern-app --ignore-scripts --no-audit --no-fund
+          node ros2/tools/test-modern-app.mjs .ci/modern-app "$RUNNER_TEMP/mower-build/artifacts/classic-flutter/mqtt-json.json"
       - name: Check out the classic Flutter client source
         if: matrix.runner == 'ubuntu-24.04'
         uses: actions/checkout@v4
@@ -89,6 +115,31 @@ jobs:
       - name: Check retained Home Assistant identities and a saved automation after restart
         if: matrix.runner == 'ubuntu-24.04'
         run: ros2/tools/test-home-assistant "$RUNNER_TEMP/mower-build" .ci/ha-integration openmower-ros2-ci:local
+      - name: Package the tested install and boot it without a checkout
+        run: |
+          ros2/tools/package-image "$RUNNER_TEMP/mower-build/install" openmower-mower:tested openmower-ros2-ci:local
+          ros2/tools/test-image openmower-mower:tested
+      - name: Stage the tested architecture image for a ROS 2 release tag
+        if: startsWith(github.ref, 'refs/tags/ros2-v')
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$(cat "$RUNNER_TEMP/mower-build/install/.openmower-revision")" = "$GITHUB_SHA"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-ros2"
+          arch="$(docker image inspect -f '{{.Architecture}}' openmower-mower:tested)"
+          tag="$image:${GITHUB_REF_NAME#ros2-}-$arch"
+          docker tag openmower-mower:tested "$tag"
+          docker push "$tag"
+          mkdir -p "$RUNNER_TEMP/release-digest"
+          docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
+            awk -v prefix="$image@" 'index($0, prefix) == 1 {print; found=1; exit} END {exit !found}' \
+            > "$RUNNER_TEMP/release-digest/$arch"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/ros2-v')
+        with:
+          name: ros2-release-${{ matrix.runner }}
+          path: ${{ runner.temp }}/release-digest
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -97,3 +148,23 @@ jobs:
             ${{ runner.temp }}/mower-build/artifacts
             ${{ runner.temp }}/mower-build/log
             ${{ runner.temp }}/mower-build/build/**/test_results
+  release:
+    needs: [standalone-v1, simulation]
+    if: startsWith(github.ref, 'refs/tags/ros2-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ros2-release-*
+          merge-multiple: true
+          path: digests
+      - name: Publish the tested native images as one ROS 2 version
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-ros2"
+          for arch in amd64 arm64; do grep -Exq "$image@sha256:[a-f0-9]{64}" "digests/$arch"; done
+          docker buildx imagetools create -t "$image:${GITHUB_REF_NAME#ros2-}" "$(cat digests/amd64)" "$(cat digests/arm64)"

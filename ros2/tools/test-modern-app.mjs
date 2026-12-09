@@ -1,0 +1,41 @@
+// Exercise the editable client's schemas and generated RPC methods with real MQTT payloads.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {resolve} from 'node:path';
+
+const [checkout, fixture] = process.argv.slice(2);
+if (!checkout || !fixture) throw new Error('Usage: node test-modern-app.mjs APP_CHECKOUT MQTT_JSON_FIXTURE');
+const source = resolve(checkout);
+const expected = '8b4ac09da47f91e5d99322027e734b391f84f8b8';
+assert.equal(execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), expected);
+const {build} = createRequire(resolve(source, 'package.json'))('esbuild');
+async function loadSource(file) {
+  const {outputFiles} = await build({absWorkingDir: source, entryPoints: [file], bundle: true,
+    platform: 'node', format: 'esm', write: false});
+  return import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+}
+const {OpenMowerRpc} = await loadSource('src/lib/rpc.ts');
+const {stateSchema, simStateSchema, mapSchema} = await loadSource('src/stores/schemas.ts');
+const samples = JSON.parse(readFileSync(fixture, 'utf8'));
+assert.equal(stateSchema.parse(samples.robot_state).battery_percentage, 75);
+assert.equal(mapSchema.parse(samples.map).docking_stations[0].id, 'dock');
+assert.equal(simStateSchema.parse(samples.sim_state).battery_volts, 24.5);
+assert.equal(samples.sensors.find(sensor => sensor.sensor_id === 'om_v_charge').unit, 'V');
+const requests = [];
+const rpc = new OpenMowerRpc({publish(topic, payload) {
+  assert.equal(topic, 'garden/rpc/request');
+  const req = JSON.parse(payload);
+  requests.push([req.method, req.params]);
+  queueMicrotask(() => rpc._handleResponse(JSON.stringify({jsonrpc: '2.0', id: req.id, result: samples.sim_state})));
+}}, 'garden/');
+for (const result of await Promise.all([
+  rpc.sim.battery.set({volts: 24.5}), rpc.sim.dock.move(), rpc.sim.displace({dx: 1.0, dheading: 0.3}),
+  rpc.sim.twist.set({enabled: false}),
+])) assert.equal(simStateSchema.parse(result).battery_volts, 24.5);
+assert.deepEqual(requests, [
+  ['sim.battery.set', {volts: 24.5}], ['sim.dock.move', undefined],
+  ['sim.displace', {dx: 1.0, dheading: 0.3}], ['sim.twist.set', {enabled: false}],
+]);
+console.log('Modern MQTT data and simulator RPCs passed against the pinned app source.');

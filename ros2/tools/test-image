@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Boot the packaged program without a checkout, network or mower devices.
+set -euo pipefail
+tag="${1:?Usage: test-image LOCAL_IMAGE}"
+container="$(docker run --detach --init --network none "$tag" simulate)"
+cleanup() {
+  result=$?
+  if (( result )); then docker logs --tail 120 "$container" >&2 || true; fi
+  docker rm -f "$container" >/dev/null || true
+}
+trap cleanup EXIT
+docker exec "$container" mower-entrypoint openmower --help >/dev/null
+docker exec -i "$container" mower-entrypoint python3 - <<'PY'
+import os
+import time
+from pathlib import Path
+from rosbags.highlevel import AnyReader
+from ament_index_python.packages import get_package_prefix
+import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, MissionState
+
+assert os.geteuid() != 0
+assert os.access(Path(get_package_prefix("openmower_bringup")) / "bin/openmower-v1-bridge", os.X_OK)
+rclpy.init()
+node = rclpy.create_node("installed_image_check")
+samples = {}
+def observe(key):
+    return lambda msg: samples.update({key: msg})
+node.create_subscription(HardwareStatus, "/hardware/status", observe("hardware"), qos_profile_sensor_data)
+node.create_subscription(ActuatorCommand, "/hardware/command", observe("permit"), 10)
+node.create_subscription(MissionState, "/mission/state", observe("mission"),
+                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+deadline = time.monotonic() + 90
+while time.monotonic() < deadline:
+    rclpy.spin_once(node, timeout_sec=0.25)
+    if "permit" in samples:
+        assert not samples["permit"].enable_drive and not samples["permit"].enable_blade
+    if len(samples) == 3 and samples["hardware"].online and samples["hardware"].charging:
+        assert samples["hardware"].blade_feedback_valid and abs(samples["hardware"].blade_rpm) < 1
+        print("Installed mower observed charging, stopped blade feedback and zero motion permits.")
+        break
+else:
+    raise RuntimeError(f"No live charging mower from packaged entry point. Seen {list(samples)}.")
+node.destroy_node()
+rclpy.shutdown()
+PY

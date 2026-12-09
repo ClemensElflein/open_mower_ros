@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -eo pipefail
+source /opt/openmower/install/setup.bash
+case "${1:-mower}" in
+  mower)
+    if [[ $# -gt 0 ]]; then shift; fi
+    config="${OPENMOWER_CONFIG:-/etc/openmower/mower_params.yaml}"
+    if [[ ! -r "$config" ]]; then
+      echo "Cannot read $config. Mount your mower settings there, or use 'simulate' to run a virtual mower." >&2
+      exit 78
+    fi
+    exec ros2 launch openmower_bringup mower.launch.py "config:=$config" \
+      "data_dir:=${OPENMOWER_DATA_DIR:-/var/lib/openmower/data}" "$@"
+    ;;
+  simulate)
+    shift
+    for argument in "$@"; do
+      if [[ $argument == config:=* ]]; then
+        echo "The simulate command uses the packaged simulation profile. Use 'mower' for an installation configuration." >&2
+        exit 64
+      fi
+    done
+    exec ros2 launch openmower_bringup mower.launch.py \
+      "data_dir:=${OPENMOWER_SIM_DATA_DIR:-$HOME/.local/share/openmower/simulation}" start_sim_broker:=true "$@"
+    ;;
+  *) exec "$@" ;;
+esac

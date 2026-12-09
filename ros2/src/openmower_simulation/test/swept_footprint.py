@@ -2,7 +2,7 @@
 
 import math
 
-from shapely.geometry import LineString, MultiPoint, Polygon
+from shapely.geometry import LineString, MultiPoint, Point, Polygon
 from shapely.ops import unary_union
 
 
@@ -48,3 +48,20 @@ def verify_travel(samples, field, footprint, blade_radius):
         "minimum_obstacle_clearance_m": min_clearance,
         "measured_blade_travel_m": active_distance,
     }
+
+
+def verify_outlines(samples, field):
+    """Check measured spinning-blade travel around both fixture rings."""
+    cutting = MultiPoint([(x, y) for x, y, _, spinning in samples if spinning])
+    assert not cutting.is_empty
+    clearances = {}
+    for area in field["areas"]:
+        if area["properties"]["type"] not in ("mow", "obstacle"):
+            continue
+        ring = [(p["x"], p["y"]) for p in area["outline"]]
+        # Side midpoints exercise every side of the lawn and the flower bed.
+        distances = [Point((x + xx) / 2, (y + yy) / 2).distance(cutting)
+                     for (x, y), (xx, yy) in zip(ring, ring[1:] + ring[:1])]
+        clearances[area["id"]] = max(distances)
+        assert max(distances) < 0.68, f"Blade missed the {area['id']} outline: {distances}"
+    return {"max_outline_midpoint_distance_m": clearances}

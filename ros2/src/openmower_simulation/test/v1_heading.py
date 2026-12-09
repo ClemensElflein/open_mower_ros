@@ -20,7 +20,7 @@ from openmower_interfaces.msg import ActuatorCommand, GnssCourse, LocalizationSt
 
 
 def prove_heading(scenario):
-    source, data, _ = prepare(scenario.work, scenario.firmware, scenario.backend)
+    source, data = prepare(scenario.work, scenario.firmware)
     config = yaml.safe_load(source.read_text())
     initial_yaw = 0.65
     config['nodes']['simulation'] = {'dock_yaw': initial_yaw}

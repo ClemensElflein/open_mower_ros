@@ -17,14 +17,14 @@ from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool, Trigger
 import yaml
 
-from openmower_bringup.runtime import runtime, SIM_FOOTPRINT
-from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, MissionState
-from openmower_interfaces.srv import MissionCommand
-from swept_footprint import verify_travel
+from openmower_bringup.runtime import SIM_FOOTPRINT
+from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, HardwareTelemetry, MissionState
+from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
+from swept_footprint import verify_outlines, verify_travel
 
 
 def area(name, kind, xmin, ymin, xmax, ymax):
@@ -36,13 +36,14 @@ def area(name, kind, xmin, ymin, xmax, ymax):
     }
 
 
-def prepare(work, firmware, backend):
+def prepare(work, firmware, *, outlines=False):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
     config = yaml.safe_load((stock / "simulation.yaml").read_text())
     config["hardware"]["simulation_firmware"] = firmware
-    config["nodes"]["mission"].update(outline_count=0, skip_area_outline=True, skip_obstacle_outlines=True)
+    config["nodes"]["mission"].update(outline_count=int(outlines), skip_area_outline=not outlines,
+                                      skip_obstacle_outlines=not outlines, skip_fill=outlines)
     source = work / "mower.yaml"
     source.write_text(yaml.safe_dump(config))
     field = json.loads((stock / "simulation-map.json").read_text())
@@ -51,22 +52,47 @@ def prepare(work, firmware, backend):
         area("access", "nav", -3.2, -1.3, 0.7, 1.3),
         area("raised-bed", "obstacle", -2.8, 0.9, -2.2, 1.5),
     ]
+    if outlines:
+        # The physical flower bed is inside this lawn. Leave room to complete both
+        # its interior outline and the exterior boundary at the measured footprint.
+        field["areas"][0] = area("cut", "mow", -4.25, -1.5, -0.5, 2.85)
+        field["areas"][0]["outline"][1:1] = [
+            {"x": -2.0, "y": -1.5}, {"x": -1.4, "y": -1.15},
+        ]
+        field["areas"][1] = area("access", "nav", -4.8, -2.0, 0.7, 3.4)
     (data / "map.json").write_text(json.dumps(field))
-    mission = work / "mission.yaml"
-    mission_params = dict(runtime(config, data)["mission"], use_sim_time=backend == "gazebo")
-    mission.write_text(yaml.safe_dump({"/**": {"ros__parameters": mission_params}}))
-    return source, data, mission
+    return source, data
+
+
+def child_pid(launch_pid, executable):
+    """Select a process owned by this test's launch, even with other DDS domains."""
+    children = [launch_pid]
+    matches = []
+    while children:
+        pid = children.pop()
+        try:
+            proc = Path("/proc") / str(pid)
+            if (proc / "exe").readlink().name == executable:
+                matches.append(pid)
+            children.extend(map(int, (proc / "task" / str(pid) / "children").read_text().split()))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one supervised {executable} process, found {matches}")
+    return matches[0]
 
 
 class Scenario:
-    def __init__(self, work, firmware, bridge, backend):
+    def __init__(self, work, firmware, bridge, backend, outlines=False):
         self.work = work
         self.firmware = firmware
         self.bridge = bridge
         self.backend = backend
+        self.outlines = outlines
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
+        self.telemetry = self.movement_allowed = self.active_plan = None
         self.observed_counts = {}
         self.transitions = []
         self.motion = None
@@ -77,15 +103,24 @@ class Scenario:
         for kind, topic, attr, qos in [
             (MissionState, "mission/state", "state", snapshots),
             (HardwareStatus, "hardware/status", "hardware", qos_profile_sensor_data),
+            (HardwareTelemetry, "hardware/telemetry", "telemetry", qos_profile_sensor_data),
             (PoseWithCovarianceStamped, "localization/pose", "pose", qos_profile_sensor_data),
         ]:
             self.node.create_subscription(kind, topic, lambda m, key=attr: self.observe(key, m), qos)
         self.node.create_subscription(ActuatorCommand, "hardware/command", self.actuator_command, 10)
         self.node.create_subscription(MissionState, "mission/transitions", self.transitions.append, 128)
         self.node.create_subscription(String, "gateway/status", self.gateway_status, snapshots)
+        self.node.create_subscription(String, "mission/active_plan", self.on_plan, snapshots)
+        self.node.create_subscription(Bool, "simulation/movement_allowed",
+                                      lambda m: setattr(self, "movement_allowed", m.data), snapshots)
         self.node.create_subscription(Odometry, "simulation/observed_odom", self.physical_pose, 30)
         self.command = self.node.create_client(MissionCommand, "mission/command")
         self.trip = self.node.create_client(SetBool, "simulation/stop")
+
+    def on_plan(self, message):
+        plan = json.loads(message.data)
+        if plan.get("segments"):
+            self.active_plan = plan
 
     def observe(self, key, message):
         setattr(self, key, message)
@@ -178,8 +213,37 @@ class Scenario:
         self.wait(future.done, "injection reply")
         assert future.result().success
 
+    def check_simulator_controls(self):
+        def inject(service, name, request):
+            client = self.node.create_client(service, f"simulation/{name}")
+            self.wait(client.service_is_ready, name)
+            future = client.call_async(request)
+            self.wait(future.done, name + " reply")
+            return future.result()
+
+        assert self.movement_allowed
+        for stuck in (True, False):
+            assert inject(SetBool, "stuck", SetBool.Request(data=stuck)).success
+            self.wait(lambda: self.movement_allowed is not stuck, "observed wheel availability")
+        for volts in (24.5, 28.4):
+            assert inject(SetSimulationVoltage, "set_battery_voltage",
+                          SetSimulationVoltage.Request(voltage=volts)).success
+            field = "battery_voltage_adc" if self.firmware == "v1" else "battery_voltage"
+            self.wait(lambda: self.telemetry and abs(getattr(self.telemetry.charger, field) - volts) < 0.1,
+                      "battery voltage measured through firmware")
+        assert not inject(SetSimulationVoltage, "set_battery_voltage",
+                          SetSimulationVoltage.Request(voltage=float("nan"))).success
+        x, y = self.physical_trace[-1][:2]
+        assert inject(DisplaceSimulation, "displace",
+                      DisplaceSimulation.Request(dx=-0.5, dy=0.16, dheading=0.12)).success
+        self.wait(lambda: math.dist(self.physical_trace[-1][:2], (x - 0.5, y + 0.16)) < 0.04
+                  and not self.hardware.dock_contact, "displaced chassis and open dock contact")
+        assert inject(Trigger, "move_to_dock", Trigger.Request()).success
+        self.wait(lambda: self.hardware.dock_contact and self.hardware.charging
+                  and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
+
     def run(self):
-        source, data, params = prepare(self.work, self.firmware, self.backend)
+        source, data = prepare(self.work, self.firmware, outlines=self.outlines)
         bag = self.work / "mission-trace"
         recorder = self.launch(
             "recorder",
@@ -196,9 +260,12 @@ class Scenario:
                 "16777216",
                 "--max-bag-files",
                 "3",
+                "--include-hidden-topics",
                 "--topics",
                 "/mission/state",
                 "/mission/transitions",
+                "/mission/active_plan",
+                "/follow_path/_action/feedback",
                 "/hardware/status",
                 "/hardware/command",
                 "/localization/pose",
@@ -211,7 +278,7 @@ class Scenario:
                 *(["/clock"] if self.backend == "gazebo" else []),
             ],
         )
-        self.launch(
+        bringup = self.launch(
             "bringup",
             [
                 "ros2",
@@ -220,23 +287,12 @@ class Scenario:
                 "mower.launch.py",
                 f"config:={source}",
                 f"data_dir:={data}",
-                "start_mission:=false",
                 "start_sim_broker:=true",
                 f"simulation_firmware:={self.firmware}",
                 f"plant_backend:={self.backend}",
                 f"v1_bridge_binary:={self.bridge}",
             ],
         )
-        run_mission = [
-            "ros2",
-            "run",
-            "openmower_mission",
-            "mission_node",
-            "--ros-args",
-            "--params-file",
-            str(params),
-        ]
-        mission = self.launch("mission", run_mission)
         self.wait(
             lambda: self.hardware and self.hardware.online and self.hardware.charging and self.pose,
             "contact and pose",
@@ -274,8 +330,7 @@ class Scenario:
         )
         saved = self.state
         permits_before_restart = self.motion_permits
-        self.stop(mission)
-        self.launch("mission-restarted", run_mission)
+        os.kill(child_pid(bringup.pid, "mission_node"), signal.SIGKILL)
         self.wait(
             lambda: self.state.session_id != saved.session_id
             and (self.state.state == "Emergency"
@@ -302,15 +357,23 @@ class Scenario:
             saved.confirmed_index,
         )
         assert self.motion_permits == permits_before_restart
+        if self.firmware == "v2" and self.backend == "fast" and not self.outlines:
+            os.kill(child_pid(bringup.pid, "navigation_host"), signal.SIGKILL)
+            self.wait(lambda: not self.state.navigation_ready, "navigation host loss")
+            self.wait(lambda: self.state.navigation_ready and "Resume" in self.state.allowed_commands,
+                      "supervised Nav2 lifecycle restart", 50)
+            assert self.actuators_stopped() and self.motion_permits == permits_before_restart
         self.send("Resume", "resume")
-        self.wait(
-            lambda: any(
-                t.reason_code == "JOB_VERIFIED_COMPLETE" and t.job_id == saved.job_id
-                for t in self.transitions
-            ),
-            "verified whole job",
-            100,
-        )
+        def completed():
+            if self.state.session_id != saved.session_id and self.state.revision > restored_revision:
+                if self.state.state in ("Paused", "Emergency"):
+                    raise RuntimeError(f"Job stopped at sample {self.state.confirmed_index}: "
+                                       f"{self.state.reason_code} {self.state.detail}")
+            return any(t.reason_code == "JOB_VERIFIED_COMPLETE" and t.job_id == saved.job_id
+                       for t in self.transitions)
+
+        restored_revision = self.state.revision
+        self.wait(completed, "verified whole job", 400 if self.outlines else 120)
         self.wait(
             lambda: self.state.state == "Docked"
             and self.hardware.dock_contact
@@ -325,7 +388,15 @@ class Scenario:
         metrics = verify_travel(
             self.physical_trace, field, SIM_FOOTPRINT, profile["parameters"]["mower_logic"]["tool_width"] / 2
         )
+        if self.outlines:
+            assert self.active_plan and self.active_plan["plan_id"] == saved.plan_id
+            planned = {i for i, segment in enumerate(self.active_plan["segments"]) if segment["kind"] == "cut"}
+            verified = {t.segment_index for t in self.transitions
+                        if t.reason_code == "SEGMENT_CUT" and t.job_id == saved.job_id}
+            assert planned == verified, (planned, verified)
+            metrics.update(verify_outlines(self.physical_trace, field))
         (self.work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        self.check_simulator_controls()
         self.stop(recorder)
         metadata = yaml.safe_load((bag / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
         counts = {
@@ -344,14 +415,13 @@ def main():
     parser.add_argument("--firmware", choices=("v1", "v2"), default="v2")
     parser.add_argument("--bridge", default="openmower-v1-bridge")
     parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
+    parser.add_argument("--outlines", action="store_true", help="Mow both sides of a lawn with an interior exclusion")
     args = parser.parse_args()
-    if args.firmware == "v1" and args.backend != "fast":
-        parser.error("Choose the fast plant to simulate V1 serial devices.")
     args.artifacts.mkdir(parents=True, exist_ok=True)
     rclpy.init()
     work = Path(tempfile.mkdtemp(prefix=f"{args.firmware}-{args.backend}-", dir=args.artifacts))
     print(f"Mission artifacts in {work}", flush=True)
-    scenario = Scenario(work, args.firmware, args.bridge, args.backend)
+    scenario = Scenario(work, args.firmware, args.bridge, args.backend, args.outlines)
     try:
         scenario.run()
     finally:

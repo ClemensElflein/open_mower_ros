@@ -25,6 +25,8 @@ from openmower_bringup.configuration import (
     read_yaml,
 )
 from openmower_bringup.bridge_log import BridgeLog
+from openmower_bringup.legacy_data import import_checkpoint
+from openmower_bringup.recording import recorder_commands
 from openmower_bringup.runtime import runtime
 from openmower_bringup.sound_sync import sound_parameters
 
@@ -54,10 +56,16 @@ def start(context):
         raise ConfigError("data_dir must be an absolute installation directory")
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     params = runtime(cfg, data)
+    if not Path(params["mission"]["checkpoint_path"]).exists() and (data / "checkpoint.bag").exists():
+        try:
+            import_checkpoint(data)
+        except (ConfigError, OSError) as exc:
+            # The mission retains the original bag and inhibits an unverifiable job.
+            get_logger("openmower_bringup.import").warning(str(exc))
     if not simulated:
         migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
     common = {"use_sim_time": simulated and option("plant_backend") == "gazebo"}
-    actions = []
+    actions = [ExecuteProcess(cmd=cmd, output="screen") for cmd in recorder_commands(cfg, data)]
     if option("start_sim_broker") == "true":
         if not simulated:
             raise ConfigError("The test broker is available only in the simulation hardware profile.")
@@ -68,8 +76,9 @@ def start(context):
             )
         )
 
-    def node(package, executable, values):
-        return Node(package=package, executable=executable, output="screen", parameters=[values, common])
+    def node(package, executable, values, *, respawn=True):
+        return Node(package=package, executable=executable, output="screen", parameters=[values, common],
+                    respawn=respawn, respawn_delay=2.0)
 
     def include(package, filename, args):
         src = PythonLaunchDescriptionSource(str(share(package) / "launch" / filename))
@@ -92,11 +101,10 @@ def start(context):
         if simulated_firmware == "v1":
             from openmower_bringup.v1_simulation import v1_simulation_actions
 
-            if option("plant_backend") != "fast":
-                raise ConfigError(
-                    "The V1 serial plant runs on the fast backend. Select V2 for Gazebo physics."
-                )
-            actions.extend(v1_simulation_actions(params, data, bridge_binary))
+            if option("plant_backend") == "gazebo":
+                actions.append(include("openmower_simulation", "plant.launch.py",
+                                       {"plant_backend": "gazebo", "serial_firmware": "true"}))
+            actions.extend(v1_simulation_actions(params, data, bridge_binary, option("plant_backend")))
         else:
             actions.append(
                 include(
@@ -108,7 +116,8 @@ def start(context):
     elif profile == "v1" and option("start_v1_bridge") == "true":
         bridge = data / "run/v1-bridge.conf"
         atomic_write(bridge, native_bridge_settings(cfg).encode())
-        process = ExecuteProcess(cmd=[bridge_binary, "--config", str(bridge)], output="screen")
+        process = ExecuteProcess(cmd=[bridge_binary, "--config", str(bridge)], output="screen",
+                                 respawn=True, respawn_delay=2.0)
         log = BridgeLog(data / "run/v1-health.jsonl")
         actions.extend(
             [
@@ -143,11 +152,11 @@ def start(context):
         get_logger("openmower_bringup.sound").warning(str(error))
     else:
         if sound is not None:
-            actions.append(node("openmower_bringup", "sound_sync", sound))
+            actions.append(node("openmower_bringup", "sound_sync", sound, respawn=False))
     if option("start_mission") == "true":
         actions.extend([
             node("openmower_teleop", "teleop_node", params["teleop"]),
-            Node(package="openmower_mission", executable="mission_node", output="screen",
+            Node(package="openmower_mission", executable="mission_node", output="screen", respawn=True, respawn_delay=2.0,
                  parameters=[params["mission"], common],
                  remappings=[("cmd_vel_manual", "teleop/selected_cmd_vel")]),
         ])
