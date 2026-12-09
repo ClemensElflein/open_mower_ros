@@ -3,12 +3,20 @@
 import argparse
 import json
 import math
+import os
+from pathlib import Path as FilePath
+import signal
+import subprocess
 import time
+
+import yaml
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point32, PoseStamped, TransformStamped, TwistStamped
-from lifecycle_msgs.srv import GetState
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState, GetState
 from nav2_msgs.action import (
     BackUp, ComputePathThroughPoses, ComputePathToPose, DockRobot, DriveOnHeading,
     FollowPath, NavigateToPose, UndockRobot,
@@ -19,11 +27,13 @@ from openmower_interfaces.msg import HardwareStatus
 from openmower_interfaces.srv import GetMap, SaveMap
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rcl_interfaces.srv import GetParameters
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 
 OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
 HOLE = [(7.0, 4.0), (9.0, 4.0), (9.0, 6.0), (7.0, 6.0)]
+STOCK_FOOTPRINT = [[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]
 NAVIGATION_ACTIONS = {
     'compute_path_to_pose': ComputePathToPose,
     'compute_path_through_poses': ComputePathThroughPoses,
@@ -159,6 +169,55 @@ def legacy_fixture(node):
     node.create_service(LegacyPlanPath, 'coverage/legacy/plan_path', plan)
 
 
+def assert_costmaps(node, namespace, footprint, padding, inflation):
+    wanted = ['footprint', 'footprint_padding', 'plugins', 'global_frame', 'robot_base_frame',
+              'rolling_window', 'inflation_layer.inflation_radius']
+    for index, (name, frame, rolling) in enumerate((('local_costmap', 'odom', True),
+                                                     ('global_costmap', 'map', False))):
+        path = f'{namespace}/{name}/{name}'
+        configured = node.call(GetParameters, f'{path}/get_parameters', GetParameters.Request(names=wanted))
+        shape, pad, plugins, global_frame, base_frame, rolling_window, radius = configured.values
+        assert json.loads(shape.string_value) == footprint, (path, shape)
+        assert math.isclose(pad.double_value, padding[index]), (path, pad)
+        assert list(plugins.string_array_value) == ['static_layer', 'inflation_layer'], (path, plugins)
+        assert global_frame.string_value == frame and base_frame.string_value == 'base_link', path
+        assert rolling_window.bool_value == rolling, path
+        assert math.isclose(radius.double_value, inflation[index]), (path, radius)
+    print(f'Verified {namespace or "/"} costmap footprints, padding, frames and plugins', flush=True)
+
+
+def verify_namespaced_costmaps(node):
+    namespace = '/alternate_nav'
+    footprint = [[0.34, 0.21], [0.34, -0.21], [-0.27, -0.21], [-0.27, 0.21]]
+    padding, inflation = (0.023, 0.031), (0.67, 0.71)
+    stock = FilePath(get_package_share_directory('openmower_navigation')) / 'config' / 'nav2.yaml'
+    config = yaml.safe_load(stock.read_text())
+    for name, pad, radius in zip(('local_costmap', 'global_costmap'), padding, inflation):
+        params = config[name][name]['ros__parameters']
+        params['footprint_padding'] = pad
+        params['inflation_layer']['inflation_radius'] = radius
+    params_file = FilePath('namespace-costmaps.yaml').resolve()
+    params_file.write_text(yaml.safe_dump(config))
+    with open('namespace-nav.log', 'wb') as log:
+        command = ['ros2', 'launch', 'openmower_navigation', 'navigation.launch.py',
+                   f'namespace:={namespace}', 'autostart:=false', f'params_file:={params_file}',
+                   f'footprint:={json.dumps(footprint)}']
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        configure = ChangeState.Request(transition=Transition(id=Transition.TRANSITION_CONFIGURE))
+        for name in ('planner_server', 'controller_server'):
+            assert node.call(ChangeState, f'{namespace}/{name}/change_state', configure).success, name
+        assert_costmaps(node, namespace, footprint, padding, inflation)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGINT)
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+
+
 def smoke(node, provider, coverage_only=False):
     original = node.call(GetMap, 'map/get', GetMap.Request())
     assert original.success, original.reason
@@ -229,6 +288,7 @@ def smoke(node, provider, coverage_only=False):
         for client in clients.values():
             client.destroy()
     print(f'Discovered all {len(NAVIGATION_ACTIONS)} Nav2 action servers', flush=True)
+    assert_costmaps(node, '', STOCK_FOOTPRINT, (0.01, 0.01), (0.55, 0.60))
 
     node.action(NavigateToPose, 'navigate_to_pose', NavigateToPose.Goal(pose=node.pose(3.0, 2.0)))
     indices = []
@@ -244,6 +304,7 @@ def smoke(node, provider, coverage_only=False):
     docked = node.action(DockRobot, 'dock_robot', dock)
     assert docked.success and node.x >= 4.52
     print(f'Nav2 transit, FollowPath indices and charging completed at ({node.x:.2f}, {node.y:.2f})', flush=True)
+    verify_namespaced_costmaps(node)
 
 
 if __name__ == '__main__':
