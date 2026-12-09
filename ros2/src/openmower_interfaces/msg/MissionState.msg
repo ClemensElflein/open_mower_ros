@@ -18,3 +18,7 @@ bool blade_off_test
 float64 angle_offset_radians
 # Current navigation lifecycle readiness, independent of other command guards.
 bool navigation_ready
+# Zero-based mission area ordinal for the display. -1 indicates no active area.
+int16 current_area -1
+bool recording_collecting
+bool recording_automatic

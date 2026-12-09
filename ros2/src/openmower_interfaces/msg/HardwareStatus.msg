@@ -17,3 +17,5 @@ bool battery_low
 bool battery_full
 bool motor_hot
 string fault_code
+# Reverse blade operation is supported and configured for this mower.
+bool blade_reversible

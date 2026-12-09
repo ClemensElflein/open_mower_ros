@@ -5,3 +5,5 @@ bool odometry_valid
 bool dock_pose_valid
 bool gnss_enabled
 string fault_code
+# Latest fresh RTK horizontal standard deviation in meters.
+float64 position_accuracy NaN

@@ -5,3 +5,5 @@ uint64 sequence
 bool enable_drive
 bool enable_blade
 geometry_msgs/Twist twist
+# Requests the opposite direction for an otherwise valid blade permit.
+bool reverse_blade
