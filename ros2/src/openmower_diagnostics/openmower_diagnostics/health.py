@@ -303,9 +303,11 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         add('MISSION_STATUS_STALE', 'mission', safe_observations.get('mission', {}).get('at'))
     else:
         code = mission.get('code')
-        if code == 'RECORDING_SAVE_FAILED':
+        if code in ('RECORDING_SAVE_FAILED', 'MAP_CLEAR_FAILED'):
             add(code, 'mission', mission['at'], saved_revision=revision)
-        else:
+        elif code != 'NAVIGATION_NOT_READY' or not mission.get('start_allowed'):
+            # The last pause reason can outlive a recovered lifecycle. A fresh
+            # start authorization proves the navigation guard has passed.
             add(code, 'mission', mission['at'])
         for rejection in mission.get('rejections', []):
             if rejection != 'STOP_MISSION_FIRST':

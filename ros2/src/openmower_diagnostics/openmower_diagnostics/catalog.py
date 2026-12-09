@@ -63,6 +63,10 @@ _register("HARDWARE_STATUS_STALE HARDWARE_STATUS_UNKNOWN HARDWARE_SESSION_CHANGE
 _register("HARDWARE_UNCOMMISSIONED", "operator", "The installation has not passed hardware commissioning.",
           "drive and blade", "Complete the hardware verification with the blade isolated.",
           "The commissioned board reports ready.")
+_register("HARDWARE_MOTOR_TEMPERATURE_UNKNOWN", "operator",
+          "Cutting is blocked because the blade motor temperature is unavailable.", "cutting",
+          "With the mower powered down and the blade isolated, check the configured motor sensor and controller wiring.",
+          "The blade controller reports a fresh temperature reading.")
 _register("SOUND_SYNC_FAILED SOUND_SYNC_BUSY SOUND_STATUS_STALE", "operator",
           "V2 sound synchronization could not be confirmed.", "announcements",
           "Check the local sound supervisor journal, soundctl installation and FileService availability.",
@@ -118,9 +122,34 @@ _register("MAP_UNAVAILABLE MAP_INVALID MAP_REVISION_CHANGED NO_MOWING_AREA RESTA
           "operator", "The mission cannot use the saved map or safely resume its original revision.", "mowing plan",
           "Review the saved boundary, active mowing areas and map revision in the editor.",
           "A valid saved map and compatible plan are available.")
+_register("JOB_AREA_UNAVAILABLE", "operator",
+          "The mission could not confirm the saved job area. The skip did not change job progress.", "job progress",
+          "Check that the map service is running and the saved area is still active. Restore the matching map if needed.",
+          "The saved job area is confirmed, or the operator explicitly restarts a valid area.")
+_register("LEGACY_PLAN_UNVERIFIED", "operator",
+          "The restored job is paused because its previous path cannot be verified.", "resuming a saved job",
+          "Review the restored map, then choose Restart area to generate and verify a new path.",
+          "The mission accepts the area restart and verifies the new path.")
+_register("MAP_EDIT_NOT_ALLOWED", "waiting", "The requested map change is unavailable while the mission is active.",
+          "map editing", "Pause the mission and wait for it to stop before trying the map change again.",
+          "The mower is ready, docked or in recording mode and allows the map change.")
+_register("STOP_BEFORE_EDITING_MAP", "waiting", "Map changes are blocked until the mower's current action stops.",
+          "map editing", "Stop manual mowing or pause the active movement and wait for the mower to confirm it has stopped.",
+          "Manual mowing is off and the previous action is finished.")
+_register("MAP_CLEAR_FAILED", "operator", "The requested map clear could not be confirmed.", "map editing",
+          "Refresh the map editor and check the saved revision before retrying. Check map storage if the error persists.",
+          "The map editor confirms that the saved map has been cleared.")
 _register("RECORDING_SAVE_FAILED", "operator", "The map recording did not save.", "map editing",
           "Keep the editor or recording open. Note the saved revision below, check storage, and retry the save.",
           "The server confirms the new revision was written.")
+_register("NAVIGATION_NOT_READY", "waiting", "Navigation is not ready to move the mower.", "autonomous travel",
+          "Give Nav2 time to start. If this persists, check the lifecycle manager and its managed nodes.",
+          "Nav2 reports active managed nodes and the mower can offer Start mowing or Resume.")
+_register("ACTION_OWNER_MISMATCH", "operator",
+          "Movement was paused because the navigation reply did not match the mower's active request.",
+          "autonomous travel",
+          "Keep clear and check the mission and navigation logs before retrying.",
+          "The previous goal has stopped and the mission can start a new navigation request.")
 _register("COVERAGE_PLAN_FAILED NAVIGATION_FAILED SEGMENT_START_UNVERIFIED SEGMENT_ENDPOINT_UNVERIFIED "
           "ACTION_RESULT_INVALID ACTION_SEND_FAILED ACTION_SERVER_UNAVAILABLE ACTION_TIMEOUT",
           "operator", "The mower could not plan or verify the requested route.", "autonomous travel",
@@ -143,11 +172,44 @@ _register("BROKER_UNAVAILABLE", "operator", "The app's MQTT broker is disconnect
 _register("GATEWAY_STATUS_STALE", "waiting", "The mower has stopped receiving status from the app gateway.",
           "app and automation", "Check that the MQTT gateway process is running and its ROS connection is healthy.",
           "The gateway reports fresh broker status.")
+_register("PASSIVE_STATE_ACTIVE", "waiting", "A configured passive behavior is in progress.", "new mission commands",
+          "Wait for the behavior to finish, or pause it from the mower controls.",
+          "The mower leaves that behavior and offers the requested command.")
+_register("PASSIVE_STATE_GUARD_REJECTED", "waiting",
+          "The mower could not verify the conditions needed to leave its passive behavior.",
+          "resuming a mission",
+          "Check the reported map, navigation and hardware readiness. Pause if you need to stop waiting.",
+          "The required conditions are confirmed and the mower can continue or pause.")
+_register("MISSION_CHART_FAILED", "emergency",
+          "The mission controller stopped after an error in the configured mission workflow.", "drive and blade",
+          "Keep clear. With the mower stopped, restore a working mission workflow and check the mission controller logs.",
+          "The workflow starts successfully and the emergency latch is safely acknowledged.")
 _register("MISSION_STATUS_STALE", "waiting", "The mission controller has supplied no recent status.", "mission commands",
           "Check the mission controller and ROS services.", "Fresh mission status is available.")
 _register("MISSION_RESTARTED OPERATOR_PAUSE", "waiting", "The current mission is paused.", "automatic mowing",
           "Check the current state and choose Resume when it is safe.",
           "The mission accepts Resume and reports its next state.")
+_register("MANUAL_INPUT_REQUIRED", "waiting", "Manual mowing requires a fresh input from the manual control.",
+          "manual cutting", "Check the manual control connection and its deadman input.",
+          "The mower accepts the live manual input and offers Start manual mowing.")
+_register("MANUAL_INPUT_EXPIRED", "operator", "Manual cutting stopped when fresh control input stopped arriving.",
+          "manual cutting", "Check the manual control connection and its deadman input before issuing a new start command.",
+          "Fresh control input arrives and the mower accepts a new manual mowing command.")
+_register("MANUAL_INPUT_INVALID", "operator", "Manual cutting stopped after an invalid movement input.",
+          "manual cutting", "Check that the configured manual controller sends current inputs within the mower's limits.",
+          "The mower accepts fresh, valid input and offers Start manual mowing.")
+_register("MANUAL_MOWING_INTERLOCK", "operator", "A mowing safety check stopped manual cutting.", "manual cutting",
+          "Check the hardware, blade feedback, position and other reported prerequisites before trying again.",
+          "The safety checks pass and the mower accepts a separate manual mowing command.")
+_register("MANUAL_MOWING_DOCKED", "waiting", "Manual cutting is blocked at the charging station.", "manual cutting",
+          "Leave the charging station with the blade off before starting manual mowing.",
+          "Dock contact has cleared and the other manual mowing checks pass.")
+_register("MANUAL_MOWING_ACTIVE", "waiting", "Manual mowing is already active.", "starting manual mowing",
+          "Use Stop manual mowing or release the manual control if you want to stop.",
+          "The mower confirms manual mowing has stopped.")
+_register("MANUAL_MOWING_INACTIVE", "waiting", "There is no active manual mowing operation to stop.",
+          "stopping manual mowing", "Check the current mower state before sending another command.",
+          "The mower continues to report its current operating state.")
 _register("STALE_STATE_REVISION REQUEST_ID_CONFLICT REQUEST_PENDING", "waiting",
           "The command does not match the current request or mower state.", "requested command",
           "Refresh mower status before submitting a fresh request.", "A command for the current state is accepted.")
@@ -167,4 +229,7 @@ WAITING_CODES = {"READY", "IDLE", "COMMAND_ACCEPTED", "ACCEPTED", "DOCK_REQUESTE
                  "JOB_DISCARDED", "JOB_FINISHED_WITH_SKIPS", "JOB_VERIFIED_COMPLETE", "EMERGENCY_ACKNOWLEDGED",
                  "RECORDING_DISCARDED", "RECORDING_SAVED", "RECORDING_STARTED", "BLADE_OFF_NEXT_SEGMENT",
                  "BLADE_OFF_PLAN_READY", "BLADE_OFF_TEST_STARTED", "BLADE_OFF_TEST_FINISHED",
-                 "BLADE_OFF_SEGMENT_VERIFIED"}
+                 "BLADE_OFF_SEGMENT_VERIFIED", "DOCK_RECORDING_SAVED", "IDLE_EXTENSION_STARTED",
+                 "MANUAL_INPUT_RELEASED", "MANUAL_MOWING_AUTHORIZED", "MANUAL_MOWING_STOPPED", "MAP_CLEARED",
+                 "PASSIVE_STATE_OUTCOME", "RECORDING_COLLECTION_STARTED", "RECORDING_COLLECTION_STOPPED",
+                 "REDOCK_AUTHORIZED", "SKIP_REQUESTED"}

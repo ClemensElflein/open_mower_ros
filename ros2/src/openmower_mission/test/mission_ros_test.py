@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import re
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ import time
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
+from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamped
 from nav2_msgs.action import FollowPath, NavigateToPose
 from openmower_interfaces.action import PlanCoverage
@@ -80,8 +82,9 @@ class Fixture(Node):
             self.create_subscription(Bool, "localization/use_gnss", self.set_gnss,
                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
         )
-        self.hardware_pub = self.create_publisher(HardwareStatus, "hardware/status", qos_profile_sensor_data)
-        self.localization_pub = self.create_publisher(LocalizationStatus, "localization/status", qos_profile_sensor_data)
+        hardware_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.hardware_pub = self.create_publisher(HardwareStatus, "hardware/status", hardware_qos)
+        self.localization_pub = self.create_publisher(LocalizationStatus, "localization/status", 5)
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, "localization/pose", qos_profile_sensor_data)
         self.velocity_pub = self.create_publisher(TwistStamped, "cmd_vel", qos_profile_sensor_data)
         self.command_client = self.create_client(MissionCommand, "mission/command")
@@ -333,6 +336,38 @@ def stop(process):
     process.wait(timeout=6)
 
 
+def check_dock_diagnostics(fixture, directory):
+    config = directory / "mower_params.yaml"
+    config.write_text("schema_version: 2\nhardware: {profile: simulation}\n")
+    (directory / "map.json").write_text(fixture.get_map(None, GetMap.Response()).map_json)
+    package = Path(get_package_prefix("openmower_diagnostics"))
+    executable = package / "lib/openmower_diagnostics/diagnostics_node"
+    doctor = [package / "bin/openmower", "--config", config, "--data-dir", directory, "doctor", "--json"]
+    observer = subprocess.Popen([executable, "--ros-args", "-p", f"config_path:={config}",
+                                 "-p", f"data_dir:={directory}"])
+
+    def read_dock_status(ready):
+        status = json.loads(subprocess.check_output(doctor, timeout=5))
+        if (status["state"] == "Docked" and status["mainboard_ready"] and status["ready_to_start"] == ready):
+            return status
+        return None
+
+    try:
+        blocked = until(lambda: read_dock_status(False), "doctor reporting the docked readiness problem", timeout=6)
+        assert blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
+        fault = blocked["faults"][0]
+        assert "lifecycle manager" in fault["check"] and "active" in fault["recovery"], fault
+        fixture.navigation_active = True
+        fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
+                            "acknowledged, inhibited, ready")
+        recovered = until(lambda: read_dock_status(True), "doctor confirming navigation recovery", timeout=6)
+        assert "NAVIGATION_NOT_READY" not in {fault["code"] for fault in recovered["faults"]}, recovered
+    finally:
+        if observer.poll() is None:
+            observer.send_signal(signal.SIGINT)
+            observer.wait(timeout=6)
+
+
 def scenario(fixture, executable, chart, directory):
     checkpoint = str(directory / "job.checkpoint")
     command = [executable, "--ros-args", "-p", f"checkpoint_path:={checkpoint}", "-p", f"chart_path:={chart}",
@@ -349,9 +384,7 @@ def scenario(fixture, executable, chart, directory):
         fixture.await_state(lambda value: value.state == "Docked", "acknowledged, inhibited")
         blocked = fixture.send("StartMowing", "nav2-inactive")
         assert not blocked.accepted and blocked.reason_code == "NAVIGATION_NOT_READY", blocked
-        fixture.navigation_active = True
-        fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
-                            "acknowledged, inhibited, ready")
+        check_dock_diagnostics(fixture, directory)
         for _ in range(10):
             fixture.velocity(0.4)
             time.sleep(0.02)

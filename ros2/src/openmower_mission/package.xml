@@ -25,6 +25,8 @@
   <depend>libtinyxml2-dev</depend>
   <depend version_gte="6.1.4" version_lte="6.1.4">yasmin</depend>
   <depend>yasmin_viewer</depend>
+  <test_depend>ament_index_python</test_depend>
+  <test_depend>openmower_diagnostics</test_depend>
   <test_depend>rclpy</test_depend>
   <test_depend>yasmin_editor</test_depend>
   <test_depend>yasmin_msgs</test_depend>

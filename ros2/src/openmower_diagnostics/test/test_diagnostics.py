@@ -13,9 +13,10 @@ import yaml
 
 from openmower_diagnostics.catalog import FAULTS
 from openmower_diagnostics.cli import main
-from openmower_diagnostics.full import decode_report, make_report
-from openmower_diagnostics.health import assess, support_view
+from openmower_diagnostics.full import LOG_CODES, decode_report, make_report
+from openmower_diagnostics.health import assess, safe_code, support_view
 from openmower_diagnostics.local import json_bytes
+from openmower_diagnostics.low_policy import FAULT_CODES
 from openmower_diagnostics.privacy import Privacy
 from openmower_diagnostics.receiver import RETENTION_SECONDS, Vault
 from openmower_diagnostics.run import RunCapture
@@ -126,6 +127,59 @@ def test_catalog_is_actionable():
         assert key.isupper()
         assert entry.severity in {'waiting', 'operator', 'emergency'}
         assert all((entry.capability, entry.message, entry.check, entry.recovery))
+
+
+@pytest.mark.parametrize('code', [
+    'HARDWARE_MOTOR_TEMPERATURE_UNKNOWN', 'NAVIGATION_NOT_READY', 'JOB_AREA_UNAVAILABLE', 'LEGACY_PLAN_UNVERIFIED',
+    'ACTION_OWNER_MISMATCH', 'MISSION_CHART_FAILED', 'PASSIVE_STATE_GUARD_REJECTED', 'PASSIVE_STATE_ACTIVE',
+    'MANUAL_INPUT_REQUIRED', 'MANUAL_INPUT_EXPIRED', 'MANUAL_INPUT_INVALID', 'MANUAL_MOWING_INTERLOCK',
+    'MANUAL_MOWING_DOCKED', 'MANUAL_MOWING_ACTIVE', 'MANUAL_MOWING_INACTIVE',
+    'MAP_EDIT_NOT_ALLOWED', 'STOP_BEFORE_EDITING_MAP', 'MAP_CLEAR_FAILED',
+])
+def test_reported_faults_have_local_help_without_widening_telemetry(code):
+    assert safe_code(code) == code
+    assert FAULTS[code] != FAULTS['COMPONENT_ERROR']
+    assert code not in LOG_CODES and code not in FAULT_CODES
+
+
+def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
+    config, data = installation
+    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    (data / 'map.json').write_bytes(json_bytes(mower_map))
+    observations = {
+        'hardware': {'at': 501, 'online': True},
+        'mission': {'at': 501, 'state': 'Recording'},
+    }
+    mission = observations['mission']
+    for code in ('DOCK_RECORDING_SAVED', 'IDLE_EXTENSION_STARTED', 'MANUAL_INPUT_RELEASED', 'MANUAL_MOWING_AUTHORIZED',
+                 'MANUAL_MOWING_STOPPED', 'MAP_CLEARED', 'PASSIVE_STATE_OUTCOME', 'RECORDING_COLLECTION_STARTED',
+                 'RECORDING_COLLECTION_STOPPED', 'REDOCK_AUTHORIZED', 'SKIP_REQUESTED'):
+        mission['code'] = code
+        status = assess(config, data, observations=observations, now=502)
+        assert status['observations']['mission']['code'] == code
+        assert status['faults'] == []
+    mission.update(code=SECRET, rejections=[SECRET])
+    status = assess(config, data, observations=observations, now=502)
+    assert [item['code'] for item in status['faults']] == ['COMPONENT_ERROR']
+    assert SECRET not in json.dumps(status)
+    assert SECRET not in json.dumps(support_view(status))
+
+
+def test_navigation_diagnosis_rechecks_retained_pause_reason(installation, mower_map):
+    config, data = installation
+    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    (data / 'map.json').write_bytes(json_bytes(mower_map))
+    mission = {'at': 501, 'state': 'Paused', 'code': 'NAVIGATION_NOT_READY'}
+    observations = {'hardware': {'at': 501, 'online': True}, 'mission': mission}
+    assert assess(config, data, observations=observations, now=502)['first_failure'] == 'NAVIGATION_NOT_READY'
+    # The mission retains the last pause reason even though the start guard can
+    # already authorize a fresh command.
+    mission.update(at=503, start_allowed=True)
+    ready = assess(config, data, observations=observations, now=504)
+    assert ready['ready_to_start']
+    assert ready['first_failure'] is None
+    stale = assess(config, data, observations=observations, now=510)
+    assert not stale['ready_to_start']
 
 
 def test_report_geo_free_geometry_and_receiver_rejection(report):
