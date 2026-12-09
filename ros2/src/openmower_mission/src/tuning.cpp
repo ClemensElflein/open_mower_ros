@@ -84,6 +84,7 @@ void MissionNode::initialize_live_tuning() {
   // node's default mutually exclusive callback group.
   tune_commit_ = add_post_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& updates) {
     bool safety_setting_changed = false;
+    bool hold_activated = false;
     for (const auto& value : updates) {
       const auto& name = value.get_name();
       if (name == "outline_count") {
@@ -97,6 +98,7 @@ void MissionNode::initialize_live_tuning() {
       } else if (name == "mow_angle_increment_degrees") {
         mow_angle_increment_ = value.as_double() * radians_per_degree;
       } else if (name == "manual_pause_mowing") {
+        hold_activated = !manual_pause_mowing_ && value.as_bool();
         manual_pause_mowing_ = value.as_bool();
         safety_setting_changed = true;
       } else if (name == "gps_timeout") {
@@ -115,8 +117,13 @@ void MissionNode::initialize_live_tuning() {
         max_first_point_attempts_ = static_cast<unsigned>(value.as_int());
       }
     }
-    if (safety_setting_changed) publish_outputs();
-    publish_state();
+    if (hold_activated && is_job_state(state_) && !test_ && !redocking_) {
+      auto_return_ = conditions().has_dock;
+      pause("MANUAL_MOWING_HOLD", "Mowing was held by the operator.");
+    } else {
+      if (safety_setting_changed) publish_outputs();
+      publish_state();
+    }
   });
 }
 

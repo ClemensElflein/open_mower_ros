@@ -71,7 +71,8 @@ class Wiring(Node):
             self.selector_hardware.publish(hardware)
         if not self.publish_position:
             return
-        localization = LocalizationStatus(position_valid=True, heading_valid=True, odometry_valid=True, gnss_enabled=True)
+        localization = LocalizationStatus(position_valid=True, heading_valid=True, odometry_valid=True,
+                                          gnss_enabled=True, position_accuracy=0.02)
         localization.header.stamp = stamp
         self.position_status.publish(localization)
         pose = PoseWithCovarianceStamped()

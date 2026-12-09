@@ -204,6 +204,16 @@ and a guarded `recover_approach` edge. They can also insert passive hooks after
 a validated plan or segment approach. The host revalidates the map revision,
 hardware, and job prerequisites before entering the selected active state.
 
+To compose an existing active behavior in a custom chart, copy its state and
+give the copy a new `name` and a `behavior` attribute naming the original.
+For example, copy the `Transit` state with
+`name="ApproachFirstSample" behavior="Transit"`, keep its full set of outcomes,
+and point the `plan_validated` transition at `ApproachFirstSample`. XML can
+compose `Planning`, `Transit`, `SpinUp`, `Transfer`, `NavigationTest` and
+`DockTransit` in this way. An edge still has to authorize the selected behavior.
+The mission uses the existing runtime handlers and keeps the original state
+names in the mission status API. The YASMIN viewer shows the custom chart names.
+
 `StartRecording` with argument `legacy` enters recording with collection
 stopped. `BeginPolygon` and `FinishPolygon` control one boundary or exclusion at
 a time. Automatic point collection can be enabled or disabled, and

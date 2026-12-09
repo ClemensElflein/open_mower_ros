@@ -1,6 +1,7 @@
 """Exercise the mission's bounded field recovery and typed legacy controls."""
 
 from contextlib import contextmanager
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -9,9 +10,10 @@ import sys
 import tempfile
 import threading
 import time
+from xml.etree import ElementTree
 
 from geometry_msgs.msg import TwistStamped
-from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose
+from nav2_msgs.action import BackUp, DriveOnHeading, FollowPath, NavigateToPose
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.action import ActionServer
@@ -27,6 +29,10 @@ class ParityFixture(Fixture):
     def __init__(self):
         super().__init__()
         self.x = 0.55
+        self.blade_reversible = True
+        self.blade_directions = []
+        self.contact_x = None
+        self.final_ingress_x = None
         self.emergency_active = False
         self.emergency_latched = False
         self.navigation_active = True
@@ -40,6 +46,34 @@ class ParityFixture(Fixture):
                                     (DriveOnHeading, "drive_on_heading", self.forward)):
             self.servers.append(ActionServer(self, kind, name, execute, callback_group=group,
                                              cancel_callback=self.cancel_goal))
+
+    def receive(self, message):
+        super().receive(message)
+        if message.enable_blade:
+            self.blade_directions.append(message.reverse_blade)
+
+    def plant(self):
+        if self.state.state == "DockApproach" and self.dock_contact_override is None and self.x >= self.dock - 0.025:
+            self.contact_x = self.x
+            self.dock_contact_override = True
+        super().plant()
+
+    def follow(self, goal):
+        if goal.request.controller_id != "DockPath":
+            return super().follow(goal)
+        deadline = time.monotonic() + 8
+        target = goal.request.path.poses[-1].pose.position.x
+        while self.x < target and time.monotonic() < deadline and not goal.is_cancel_requested:
+            self.velocity(0.10)
+            time.sleep(0.025)
+        self.final_ingress_x = self.x
+        if goal.is_cancel_requested:
+            goal.canceled()
+        elif self.x >= target:
+            goal.succeed()
+        else:
+            goal.abort()
+        return FollowPath.Result()
 
     def navigate(self, goal):
         self.navigate_goals.append(goal.request.pose.pose.position.x)
@@ -85,7 +119,8 @@ class ParityFixture(Fixture):
 def mission(executable, chart, path, *settings):
     args = [executable, "--ros-args", "-p", f"chart_path:={chart}", "-p", f"checkpoint_path:={path}",
             "-p", "publish_yasmin_viewer:=false", "-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20",
-            "-p", "gps_timeout:=3.0"]
+            "-p", "gps_timeout:=3.0", "-p", "docking_extra_time:=0.5",
+            "-p", "randomize_mow_motor_direction:=true"]
     for setting in settings:
         args.extend(("-p", setting))
     process = subprocess.Popen(args)
@@ -122,6 +157,7 @@ def recovery(fixture):
     fixture.await_state(lambda value: value.state == "Cutting" and len(fixture.cut_starts) == 2,
                         "cut resumed after qualified pose")
     assert fixture.cut_starts[1] == fixture.samples[held.confirmed_index]
+    assert len(set(fixture.blade_directions)) == 1, "an interrupted job keeps its authorized blade direction"
 
     fixture.pause_setting(True)
     stopped = fixture.await_state(lambda value: value.reason_code == "MANUAL_MOWING_HOLD", "live manual hold")
@@ -130,6 +166,7 @@ def recovery(fixture):
     fixture.await_state(lambda value: value.state == "Docked"
                         and "StartMowing=MANUAL_MOWING_HOLD" in value.command_rejections,
                         "job preserved and hold blocks a new start after docking")
+    assert fixture.contact_x is not None and 0.02 <= fixture.final_ingress_x - fixture.contact_x <= 0.075
     fixture.pause_setting(False)
     fixture.await_state(lambda value: "Resume" in value.allowed_commands, "hold cleared and job can resume")
 
@@ -159,6 +196,18 @@ def recording(fixture):
     assert saved.state == "Recording" and not saved.recording_collecting
     assert json.loads(fixture.saved_map[1])["areas"][-1]["properties"]["type"] == "nav"
 
+    before = len(fixture.blade_directions)
+    fixture.dock_contact_override = False
+    fixture.manual_request = 0.0
+    time.sleep(0.12)
+    fixture.manual_request = 0.12
+    fixture.start_manual_mowing("legacy-manual-blade")
+    until(lambda: fixture.state.substate == "ManualMowing" and len(fixture.blade_directions) > before,
+          "confirmed manual blade with separately authorized reverse direction")
+    assert fixture.blade_directions[-1] != fixture.blade_directions[0]
+    assert fixture.send("StopManualMowing", "legacy-stop-blade").accepted
+    fixture.manual_request = 0.0
+
     assert fixture.send("BeginPolygon", "second-draft").accepted
     assert fixture.send("EnableAutomaticCollection", "automatic-points").accepted
     assert fixture.send("DiscardRecordingDraft", "discard-draft").accepted
@@ -169,6 +218,7 @@ def recording(fixture):
 
 def legacy_marker(fixture, executable, chart, directory):
     fixture.x, fixture.y = 0.55, 0.0
+    fixture.dock_contact_override = None
     for name, digest, expected in (("reset", "", "Ready"), ("uncertain", "legacy-digest", "Paused")):
         path = directory / name
         marker = path.with_suffix(".legacy.json")
@@ -180,6 +230,31 @@ def legacy_marker(fixture, executable, chart, directory):
                                         f"legacy {name} checkpoint is {expected.lower()}")
             assert bool(state.job_id) == bool(digest)
             assert math.isclose(state.angle_offset_radians, math.radians(37.0))
+
+
+def composed_chart(source, path):
+    document = ElementTree.parse(source)
+    root = document.getroot()
+    transit = root.find("./State[@name='Transit']")
+    first_approach = deepcopy(transit)
+    first_approach.set("name", "ApproachFirstSample")
+    first_approach.set("behavior", "Transit")
+    root.append(first_approach)
+    root.find("./State[@name='Planning']/Transition[@from='plan_validated']").set("to", "ApproachFirstSample")
+    document.write(path, encoding="utf-8")
+    return document
+
+
+def rejects_unauthorized_composition(executable, chart, directory):
+    path = directory / "unsafe-graph.xml"
+    document = composed_chart(chart, path)
+    alias = document.getroot().find("./State[@name='ApproachFirstSample']")
+    alias.set("behavior", "SpinUp")
+    document.write(path, encoding="utf-8")
+    result = subprocess.run([executable, "--ros-args", "-p", f"chart_path:={path}", "-p",
+                             f"checkpoint_path:={directory / 'unsafe-checkpoint'}"],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode != 0 and "Unsafe or duplicate transition" in result.stderr, result.stderr
 
 
 def main():
@@ -195,7 +270,10 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            with mission(executable, chart, directory / "parity"):
+            rejects_unauthorized_composition(executable, chart, directory)
+            composed = directory / "composed.xml"
+            composed_chart(chart, composed)
+            with mission(executable, composed, directory / "parity"):
                 recovery(fixture)
                 recording(fixture)
             legacy_marker(fixture, executable, chart, directory)

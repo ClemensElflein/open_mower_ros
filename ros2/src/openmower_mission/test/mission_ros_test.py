@@ -56,6 +56,7 @@ class Fixture(Node):
         self.state = MissionState()
         self.events = []
         self.feedback_available = True
+        self.blade_reversible = False
         self.gnss_enabled = True
         self.navigation_active = False
         self.emergency_active = True
@@ -196,7 +197,9 @@ class Fixture(Node):
         hardware = HardwareStatus(session_id=session_id, profile="test", online=online, emergency_known=True,
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
                                   drive_ready=True, blade_feedback_valid=self.feedback_available,
-                                  blade_rpm=950.0 if active and self.output.enable_blade else 0.0,
+                                  blade_reversible=self.blade_reversible,
+                                  blade_rpm=(-950.0 if self.output.reverse_blade else 950.0)
+                                  if active and self.output.enable_blade else 0.0,
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
         if self.publish_hardware:

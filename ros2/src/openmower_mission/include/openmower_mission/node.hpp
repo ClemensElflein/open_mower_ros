@@ -146,6 +146,7 @@ class MissionNode final : public rclcpp::Node {
   void publish_plan(const std::vector<Segment>& segments);
   std::string canonical_digest(const Coverage::Result& result) const;
   void start_navigation(const geometry_msgs::msg::Pose& goal);
+  bool segment_start_aligned() const;
   void start_recovery_motion();
   void retry_approach(const std::string& detail);
   bool wait_for_global_fix();
@@ -172,7 +173,7 @@ class MissionNode final : public rclcpp::Node {
 
   State state_{State::Ready};
   std::unique_ptr<Graph> graph_;
-  std::string extension_state_;
+  std::string graph_state_id_;
   std::string passive_origin_;
   std::string passive_map_revision_;
   bool idle_entry_pending_{false};

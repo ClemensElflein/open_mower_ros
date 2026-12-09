@@ -596,7 +596,7 @@ bool MissionNode::wait_for_global_fix() {
       pause("RECOVERY_LOCALIZATION_LOST", "The recovery manoeuvre was interrupted.");
     } else {
       const auto outcome_name = outcome(state_, Event::FixRecovered, c);
-      const auto& edges = graph_->machine()->get_transitions().at(std::string(name(state_)));
+      const auto& edges = graph_->machine()->get_transitions().at(graph_state_id_);
       if (!outcome_name.empty() && !edges.contains(std::string(outcome_name))) {
         pause("LOCALIZATION_RESUME_REQUIRED", "Localization qualified again. Resume the last confirmed sample.");
       } else {
@@ -645,10 +645,9 @@ bool MissionNode::hold_for_contact() {
 void MissionNode::retry_approach(const std::string& detail) {
   const auto c = conditions();
   if (++approach_attempts_ >= max_first_point_attempts_ ||
-      !graph_->machine()->get_transitions().at(std::string(name(State::Transit))).contains("recover_approach") ||
-      !c.position_ready || !c.heading_ready || !c.odometry_ready || !c.navigation_ready || !c.hardware_fresh ||
-      !c.emergency_clear || !c.drive_ready || c.dock_contact || c.rain_hold || c.power_hold ||
-      (!test_ && c.manual_pause)) {
+      !graph_->machine()->get_transitions().at(graph_state_id_).contains("recover_approach") || !c.position_ready ||
+      !c.heading_ready || !c.odometry_ready || !c.navigation_ready || !c.hardware_fresh || !c.emergency_clear ||
+      !c.drive_ready || c.dock_contact || c.rain_hold || c.power_hold || (!test_ && c.manual_pause)) {
     pause("SEGMENT_APPROACH_FAILED", detail.empty() ? "The confirmed segment start could not be reached." : detail);
     return;
   }
@@ -715,6 +714,13 @@ void MissionNode::publish_outline_approach() {
   outline_approach_pub_->publish(approach);
   last_outline_approach_ = current;
   outline_approach_active_ = active;
+}
+
+bool MissionNode::segment_start_aligned() const {
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+  return pose_fresh() && index < segments_.size() && suffix < segments_[index].path.poses.size() &&
+         aligned(pose_->pose.pose, segments_[index].path.poses[suffix].pose, endpoint_tolerance_);
 }
 
 void MissionNode::start_navigation(const geometry_msgs::msg::Pose& pose) {
@@ -878,15 +884,13 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
         advance(Event::DockAligned, "DOCK_ALIGNED", {});
       }
       break;
-    case State::Transit: {
-      const auto suffix = test_ ? 0 : checkpoint_.confirmed;
-      if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.at(suffix).pose, endpoint_tolerance_)) {
+    case State::Transit:
+      if (!segment_start_aligned()) {
         retry_approach("The mower did not reach the planned segment start pose.");
       } else {
         advance(Event::AtSegment, "AT_SEGMENT_START", {});
       }
       break;
-    }
     case State::Cutting:
     case State::Transfer:
     case State::NavigationTest:

@@ -401,6 +401,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   const auto passive_plugins =
       declare_parameter<std::vector<std::string>>("passive_plugins", {"openmower_mission/IdleInspection"});
   graph_ = std::make_unique<Graph>(chart_path, state_, passive_plugins);
+  graph_state_id_ = name(state_);
   idle_entry_pending_ = state_ == State::Ready;
   has_idle_extension_ = graph_->machine()->get_transitions().at("Ready").contains("idle_entered");
 
@@ -698,7 +699,7 @@ MissionNode::Snapshot MissionNode::snapshot() const {
   result.header.stamp = now();
   result.header.frame_id = "map";
   result.revision = revision_;
-  result.state = state_ == State::Extension ? extension_state_ : std::string(name(state_));
+  result.state = state_ == State::Extension ? graph_state_id_ : std::string(name(state_));
   result.reason_code = reason_;
   result.detail = detail_;
   result.session_id = instance_id_;
@@ -828,8 +829,8 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
 
 void MissionNode::enter_graph_state(std::string id, std::string code, std::string detail,
                                     std::string_view completed_job) {
-  const auto next = builtin_state(id);
-  if (!next) extension_state_ = std::move(id);
+  const auto next = graph_->behavior(id);
+  graph_state_id_ = std::move(id);
   transition_to(next.value_or(State::Extension), std::move(code), std::move(detail), completed_job);
 }
 
@@ -856,7 +857,7 @@ void MissionNode::dispatch_outcome(std::string_view signal, std::string code, st
   if (signal != "blade_confirmed") publish_outputs(true);
   try {
     auto target = graph_->dispatch(signal);
-    if (!builtin_state(target)) {
+    if (!graph_->behavior(target)) {
       passive_origin_ = signal;
       passive_map_revision_ = map_.revision();
       if (signal == "idle_entered" || signal == "dock_lost" || signal == "recording_finished" ||
@@ -878,11 +879,12 @@ void MissionNode::observe_graph() {
       if (graph_trip_pending_) {
         if (*id == name(State::Emergency)) {
           graph_trip_pending_ = false;
+          graph_state_id_ = *id;
           publish_state(false);
         }
         continue;
       }
-      const auto target = builtin_state(*id);
+      const auto target = graph_->behavior(*id);
       if (state_ == State::Extension && target) {
         if (!allowed_destination(passive_origin_, *target)) {
           throw std::logic_error("Passive state exited outside its authorization");
@@ -897,13 +899,14 @@ void MissionNode::observe_graph() {
         const bool valid_job =
             test_ ? c.has_area && !segments_.empty() : c.has_job && c.resumable && c.mower_enabled && c.blade_feedback;
         const bool qualified_job = may_move && valid_job && !c.rain_hold && !c.power_hold && (test_ || !c.manual_pause);
+        const bool ready_at_segment = qualified_job && segment_start_aligned();
         const bool qualified =
             *target == State::Ready || *target == State::Paused || (*target == State::Docked && dock_verified) ||
             (*target == State::DockTransit && may_move && c.has_dock) ||
             ((*target == State::Transit || *target == State::Planning) && qualified_job) ||
-            (*target == State::SpinUp && qualified_job && c.has_segment && c.cut_segment && !test_) ||
-            (*target == State::Transfer && qualified_job && c.has_segment && !c.cut_segment && !test_) ||
-            (*target == State::NavigationTest && qualified_job && test_);
+            (*target == State::SpinUp && ready_at_segment && c.has_segment && c.cut_segment && !test_) ||
+            (*target == State::Transfer && ready_at_segment && c.has_segment && !c.cut_segment && !test_) ||
+            (*target == State::NavigationTest && ready_at_segment && test_);
         if (!qualified) {
           graph_->interrupt("fault");
           transition_to(state_, "PASSIVE_STATE_GUARD_REJECTED", "Fresh prerequisites are required to resume.");

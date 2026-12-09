@@ -133,20 +133,35 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
   }
   machine_ = std::make_shared<yasmin::StateMachine>(required(*root, "name"), yasmin::Outcomes{"Shutdown"});
   std::set<std::string> registered;
+  constexpr std::array composable{State::Planning, State::Transit,        State::SpinUp,
+                                  State::Transfer, State::NavigationTest, State::DockTransit};
   for (auto* element = root->FirstChildElement("State"); element; element = element->NextSiblingElement("State")) {
     const auto id = required(*element, "name");
     const auto type = required(*element, "class");
-    const auto state = builtin_state(id);
+    auto state = builtin_state(id);
+    if (const auto* role = element->Attribute("behavior")) {
+      const auto builtin = builtin_state(role);
+      if (state || !builtin || std::ranges::find(composable, *builtin) == composable.end()) {
+        throw std::runtime_error("Invalid composition of a hosted mission behavior in " + id);
+      }
+      state = builtin;
+    }
     if (required(*element, "type") != "cpp" || !registered.insert(id).second ||
         (state.has_value() != (type == kMissionClass))) {
       throw std::runtime_error("Invalid mission state implementation for " + id);
     }
+    if (state) behaviors_.emplace(id, *state);
+  }
+  for (auto* element = root->FirstChildElement("State"); element; element = element->NextSiblingElement("State")) {
+    const auto id = required(*element, "name");
+    const auto type = required(*element, "class");
+    const auto state = behavior(id);
     yasmin::Outcomes connected;
     yasmin::Transitions edges;
     for (auto* edge = element->FirstChildElement("Transition"); edge; edge = edge->NextSiblingElement("Transition")) {
       const auto outcome = required(*edge, "from");
       const auto destination = required(*edge, "to");
-      const auto target = builtin_state(destination).value_or(State::Extension);
+      const auto target = behavior(destination).value_or(State::Extension);
       bool allowed = false;
       if (outcome == "Shutdown") {
         allowed = destination == "Shutdown";
@@ -209,9 +224,9 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
   // An idle hook therefore cannot exit into a motion state. A hook on an
   // already-verified cut can compose the existing authorized transit.
   for (const auto& [source, edges] : transitions) {
-    if (!builtin_state(source)) continue;
+    if (!behavior(source)) continue;
     for (const auto& [entry_outcome, initial_target] : edges) {
-      if (initial_target == "Shutdown" || builtin_state(initial_target)) continue;
+      if (initial_target == "Shutdown" || behavior(initial_target)) continue;
       std::set<std::string> visited;
       std::deque<std::string> pending{initial_target};
       while (!pending.empty()) {
@@ -220,7 +235,7 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
         if (!visited.insert(extension).second) continue;
         for (const auto& [signal, target] : transitions.at(extension)) {
           if (interrupt_outcome(signal)) continue;
-          if (const auto builtin = builtin_state(target)) {
+          if (const auto builtin = behavior(target)) {
             if (!allowed_destination(entry_outcome, *builtin)) {
               throw std::runtime_error("Unsafe passive exit " + extension + " -> " + target + " after " + source +
                                        " / " + entry_outcome);
@@ -242,7 +257,25 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
       }
     }
   }
-  if (registered != reachable) throw std::runtime_error("Unreachable mission chart state");
+  for (const auto& id : registered) {
+    if (reachable.contains(id)) continue;
+    const auto builtin = builtin_state(id);
+    if (!builtin ||
+        !std::ranges::any_of(reachable, [&](const auto& reachable_id) { return behavior(reachable_id) == builtin; })) {
+      throw std::runtime_error("Unreachable mission chart state: " + id);
+    }
+  }
+
+  for (const auto& [id, state] : behaviors_) {
+    const auto base = std::string(name(state));
+    if (id == base) continue;
+    const auto& alias_edges = transitions.at(id);
+    const auto& base_edges = transitions.at(base);
+    if (alias_edges.size() != base_edges.size() ||
+        !std::ranges::all_of(base_edges, [&](const auto& edge) { return alias_edges.contains(edge.first); })) {
+      throw std::runtime_error("A hosted mission behavior must retain the outcomes of " + base + ": " + id);
+    }
+  }
 
   machine_->set_start_state(std::string(name(initial)));
   machine_->validate(true);
@@ -286,10 +319,15 @@ Graph::~Graph() {
     worker_.detach();  // A faulty native plug-in cannot hold process shutdown.
 }
 
+std::optional<State> Graph::behavior(std::string_view id) const {
+  const auto found = behaviors_.find(id);
+  return found == behaviors_.end() ? std::nullopt : std::optional<State>{found->second};
+}
+
 std::string Graph::dispatch(std::string_view outcome) {
   std::unique_lock lock(mailbox_->mutex);
   mailbox_->check();
-  if (!builtin_state(mailbox_->active) || !mailbox_->requested.empty() || !mailbox_->entered.empty() ||
+  if (!behavior(mailbox_->active) || !mailbox_->requested.empty() || !mailbox_->entered.empty() ||
       !machine_->get_transitions().at(mailbox_->active).contains(std::string(outcome))) {
     throw std::logic_error("Cannot dispatch " + std::string(outcome) + " from " + mailbox_->active);
   }
