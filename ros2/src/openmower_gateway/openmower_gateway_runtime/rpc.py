@@ -126,7 +126,8 @@ class Rpc:
                     raise RpcError(-32003, 'Retained or replayed commands are rejected')
                 # Twist frames are ephemeral input with their own freshness and
                 # deadman checks. A held stick must not consume durable replay storage.
-                if method != TWIST and not self.gateway.history.reserve(request_id):
+                ephemeral_twist = method == TWIST and provider is None and self.gateway.simulation is not None
+                if not ephemeral_twist and not self.gateway.history.reserve(request_id):
                     raise RpcError(-32003, 'Request ID was already used or replay storage is full')
             if provider is not None:
                 self.forward(provider, method, params, packet, request_id)
