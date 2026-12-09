@@ -21,7 +21,7 @@ set(OPENMOWER_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../native" CACHE PAT
 include("${OPENMOWER_NATIVE_DIR}/cmake/OpenMowerXbot.cmake")
 add_executable(wire_emulator src/firmware.cpp)
 target_include_directories(wire_emulator PRIVATE "${OPENMOWER_SERVICES_DIR}")
-target_link_libraries(wire_emulator PUBLIC plant_io)
+target_link_libraries(wire_emulator PUBLIC plant_io PRIVATE ${std_srvs_TARGETS})
 foreach(service IN ITEMS meta emergency diff_drive mower power imu gps high_level)
   string(REPLACE "_" ";" words "${service}")
   set(class "")
