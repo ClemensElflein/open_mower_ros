@@ -679,8 +679,12 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
       : Channel(service_ids::BMS, "bms", ns, ctx, state),
         identity_(node->create_publisher<std_msgs::msg::String>("hardware/bms_identity", rclcpp::QoS(1).transient_local())),
         battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/bms", rclcpp::SensorDataQoS())),
-        diagnostics_(node->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)) {
-    publish_identity({});
+        diagnostics_(node->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)),
+        expiry_(node->create_wall_timer(250ms, [this] {
+          const std::scoped_lock lock(mutex_);
+          expire(Clock::now());
+        })) {
+    publish_identity();
   }
 
   void poll() {
@@ -688,7 +692,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     {
       const std::scoped_lock lock(mutex_);
       const auto now = Clock::now();
-      if (pack_.expire(now)) invalidate_pack();
+      expire(now);
       request = pack_.request(now);
     }
     if (!request) return;
@@ -701,32 +705,40 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     }
     const std::scoped_lock lock(mutex_);
     const auto now = Clock::now();
-    if (pack_.expire(now)) invalidate_pack();
+    expire(now);
     if (!pack_.accepts(*request, now)) return;
-    if (!response.empty() && response == last_identity_) return;
-    if (response.empty() || !last_identity_.empty()) {
-      // A replacement may be visible through identity before the telemetry gap
-      // expires. Discard readings from the old pack until the new one reports.
-      pack_.replacement();
-      invalidate_pack();
+    switch (pack_identity_.confirm(std::move(response), now)) {
+      case PackIdentity::Result::Unchanged: break;
+      case PackIdentity::Result::Publish: publish_identity(); break;
+      case PackIdentity::Result::RequireSample:
+        pack_.replacement(now);
+        invalidate_pack(true);
+        break;
+      case PackIdentity::Result::Absent:
+        pack_.replacement(now);
+        invalidate_pack();
+        break;
     }
-    if (!response.empty()) publish_identity(std::move(response));
   }
 
  private:
-  void publish_identity(std::string text) {
-    last_identity_ = std::move(text);
+  void publish_identity() {
     std_msgs::msg::String msg;
-    msg.data = last_identity_;
+    msg.data = pack_identity_.value();
     identity_->publish(msg);
   }
-  void invalidate_pack() {
+  void expire(Clock::time_point now) {
+    if (pack_.expire(now)) invalidate_pack();
+    else if (pack_identity_.expire(now)) publish_identity();
+  }
+  void invalidate_pack(bool require_confirmation = false) {
     {
       const std::scoped_lock lock(state_.mutex);
       state_.samples.pack = {};
       ++state_.samples.pack_generation;
     }
-    if (!last_identity_.empty()) publish_identity({});
+    if (!require_confirmation) pack_identity_.clear();
+    publish_identity();
     auto unavailable = empty_battery();
     unavailable.header.stamp = node->now();
     battery_->publish(unavailable);
@@ -761,8 +773,10 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     const std::scoped_lock lock(mutex_);
     sample_.present = valid_voltage(sample_.voltage);
     if (pack_.observe(sample_.voltage, wire::observation_time)) invalidate_pack();
+    else if (pack_identity_.expire(Clock::now())) publish_identity();
     {
       const std::scoped_lock state_lock(state_.mutex);
+      if (sample_.present && !pack_.request(wire::observation_time)) return;
       if (state_.samples.claimed[service_ids::BMS] && wire::observation_time >= state_.samples.pack.time) {
         state_.samples.pack = sample_.present ? PackReading{wire::observation_time, sample_.voltage} : PackReading{};
       }
@@ -837,12 +851,13 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   }
   std::mutex mutex_;
   PackEpoch pack_;
-  std::string last_identity_;
+  PackIdentity pack_identity_;
   std::optional<uint16_t> cycle_count_, status_bits_, raw_status_;
   sensor_msgs::msg::BatteryState sample_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr identity_;
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
+  rclcpp::TimerBase::SharedPtr expiry_;
 };
 }  // namespace
 

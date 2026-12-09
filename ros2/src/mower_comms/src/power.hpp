@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <string>
 
 #include "authority.hpp"
 
@@ -62,11 +63,26 @@ class PackEpoch {
   bool expire(Clock::time_point now);
   std::optional<uint64_t> request(Clock::time_point now) const;
   bool accepts(uint64_t generation, Clock::time_point now) const;
-  void replacement();
+  void replacement(Clock::time_point observed_after = {});
 
  private:
-  Clock::time_point live_{};
+  Clock::time_point live_{}, observed_after_{};
   uint64_t generation_{};
   bool claimed_{};
+};
+// Identity can go stale while voltage telemetry remains healthy. A change
+// reported by the RPC requires a fresh voltage sample and confirmation in the
+// new PackEpoch before the new identity can be published.
+class PackIdentity {
+ public:
+  enum class Result { Unchanged, Publish, RequireSample, Absent };
+  Result confirm(std::string response, Clock::time_point now);
+  bool expire(Clock::time_point now);
+  void clear();
+  const std::string& value() const { return value_; }
+
+ private:
+  std::string value_, candidate_;
+  Clock::time_point confirmed_{};
 };
 }  // namespace mower_comms

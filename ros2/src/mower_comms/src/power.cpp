@@ -1,11 +1,13 @@
 #include "power.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace mower_comms {
 namespace {
 constexpr auto power_age = 3s;
 constexpr auto pack_age = 5s;
+constexpr auto identity_age = 5s;
 constexpr auto battery_window = 20s;
 
 bool fresh(Clock::time_point time, Clock::time_point now, Clock::duration age) {
@@ -77,7 +79,7 @@ void PackEpoch::claim(bool connected) {
 }
 
 bool PackEpoch::observe(double voltage, Clock::time_point sample) {
-  if (!claimed_) return false;
+  if (!claimed_ || sample <= observed_after_) return false;
   bool changed = expire(sample);
   if (!valid_voltage(voltage)) {
     if (live_ != Clock::time_point{}) {
@@ -103,8 +105,40 @@ std::optional<uint64_t> PackEpoch::request(Clock::time_point now) const {
 
 bool PackEpoch::accepts(uint64_t generation, Clock::time_point now) const { return request(now) == generation; }
 
-void PackEpoch::replacement() {
+void PackEpoch::replacement(Clock::time_point observed_after) {
   live_ = {};
+  observed_after_ = observed_after;
   ++generation_;
+}
+PackIdentity::Result PackIdentity::confirm(std::string response, Clock::time_point now) {
+  if (response.empty()) {
+    clear();
+    return Result::Absent;
+  }
+  const auto& expected = candidate_.empty() ? value_ : candidate_;
+  if (!expected.empty() && response != expected) {
+    value_.clear();
+    confirmed_ = {};
+    candidate_ = std::move(response);
+    return Result::RequireSample;
+  }
+  candidate_.clear();
+  confirmed_ = now;
+  if (response == value_) return Result::Unchanged;
+  value_ = std::move(response);
+  return Result::Publish;
+}
+
+bool PackIdentity::expire(Clock::time_point now) {
+  if (value_.empty() || fresh(confirmed_, now, identity_age)) return false;
+  candidate_ = std::exchange(value_, {});
+  confirmed_ = {};
+  return true;
+}
+
+void PackIdentity::clear() {
+  value_.clear();
+  candidate_.clear();
+  confirmed_ = {};
 }
 }  // namespace mower_comms

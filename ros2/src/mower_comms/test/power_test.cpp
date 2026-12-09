@@ -94,6 +94,38 @@ void pack_generations(Clock::time_point now) {
   require(pack_c && !pack.accepts(*pack_b, now + 6s), "RPC result from before a telemetry gap was accepted");
   require(pack.observe(0, now + 7s) && !pack.accepts(*pack_c, now + 7s), "zero voltage kept old identity current");
 }
+void pack_identity_lifetime(Clock::time_point now) {
+  PackEpoch pack;
+  PackIdentity identity;
+  pack.claim(true);
+  pack.observe(24, now);
+  const auto original = pack.request(now);
+  require(original && identity.confirm("pack A", now) == PackIdentity::Result::Publish && identity.value() == "pack A",
+      "initial live pack identity unavailable");
+  pack.observe(24, now + 1s);
+  require(pack.accepts(*original, now + 1s) && identity.confirm("pack B", now + 1s) == PackIdentity::Result::RequireSample,
+      "replacement identity was accepted without a new observation");
+  pack.replacement(now + 1s);
+  pack.observe(24, now + 999ms);
+  require(identity.value().empty() && !pack.request(now + 2s), "late subscriber could see B before a new voltage frame");
+  require(identity.value().empty() && !pack.request(now + 7s), "silent replacement remained identified despite no new telemetry");
+  pack.observe(28, now + 8s);
+  const auto replacement = pack.request(now + 8s);
+  require(replacement && *replacement != *original && !pack.accepts(*original, now + 8s) &&
+      identity.confirm("pack B", now + 8s) == PackIdentity::Result::Publish && identity.value() == "pack B",
+      "same replacement was not confirmed after a fresh sample");
+  for (int seconds = 9; seconds < 13; ++seconds) {
+    pack.observe(28, now + std::chrono::seconds(seconds));
+    // The device identity RPC failed. Only successful replies renew this TTL.
+    require(!identity.expire(now + std::chrono::seconds(seconds)), "identity expired early");
+  }
+  pack.observe(28, now + 13s);
+  require(pack.request(now + 13s) && identity.expire(now + 13s) && identity.value().empty(),
+      "continued voltage telemetry kept an identity alive across repeated RPC failures");
+  require(identity.confirm("pack C", now + 14s) == PackIdentity::Result::RequireSample && identity.value().empty(),
+      "expired identity lost the replacement confirmation boundary");
+}
+
 }  // namespace
 
 int main() {
@@ -101,4 +133,5 @@ int main() {
   voltage_precedence(now);
   voltage_window(now);
   pack_generations(now);
+  pack_identity_lifetime(now);
 }
