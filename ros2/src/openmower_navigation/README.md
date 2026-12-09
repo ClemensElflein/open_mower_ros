@@ -61,4 +61,6 @@ Nav2's servers and lifecycle manager share one process and use separate executor
 
 `FollowPath` is the regular controller ID. `DockPath` allows slow reverse motion for the mission's direct docking and undocking paths. The `cut_goal_checker` goal checker uses a 2.5 cm XY tolerance. Transit uses `general_goal_checker`. The docking plugin uses fresh contact and charging observations as separate signals. The default profile waits for feedback that charging has stopped before native Nav2 undocking. The direct mission path handles model-specific undocking geometry. Hardware calibration and stopping tolerances still need commissioning for each model.
 
+The transit behavior tree selects Nav2's `PoseProgressChecker`. A measured turn in place can advance a transit goal, including the approach to a paused job's last confirmed sample. The cutting controller keeps its translation-based progress checker. The mission grants mowing credit only for confirmed path samples with usable blade feedback.
+
 The source checkout includes a kinematic smoke test. Run `test/run_smoke.sh` from this package directory after sourcing the built workspace. Run `test/run_smoke.sh example` to exercise the provider swap.

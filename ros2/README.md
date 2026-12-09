@@ -65,6 +65,10 @@ The physical emergency store defaults to `/var/lib/openmower/safety` and is shar
 
 Imported hardware starts uncommissioned. Measure the chassis polygon in meters around `base_link`, wheel separation, encoder ticks per meter, and linear and angular speed at full duty. Set `hardware.footprint`, the `nodes.mower_comms` calibration values and the actual V2 firmware address in `hardware.peer_ip`. Preserve the board's `ll.board` variant. Use an independent stop and blade-off commissioning to verify direction, stopping distance and clearance before enabling mowing on a physical profile. A saved map that cannot accommodate the measured mower remains available for blade-off preview.
 
+On V1, a fixed RTK position can arrive before the mower knows which way it faces. Heading can come from an aligned, confirmed dock or from motion measured by the receiver and wheel encoders. When using the receiver's course, localization also checks the gyro and the receiver's heading accuracy. If these observations expire, `openmower doctor` reports `HEADING_UNCONFIRMED`. Check the dock alignment, GNSS reception and encoder direction before resuming.
+
+The xbot reference estimator is the default. CI also runs `robot_localization` on the same synthetic sensor stream. Its comparison with the reference is saved in `artifacts/localization/errors.json`.
+
 | Package | Operator or developer entry point |
 |---|---|
 | `mower_comms` | One xbot client process with an internal ROS node per service. V2 uses native firmware and supports [sound synchronization](src/openmower_bringup/SOUNDS.md). V1 uses the separately built [C++ bridge](../native/README.md). |
