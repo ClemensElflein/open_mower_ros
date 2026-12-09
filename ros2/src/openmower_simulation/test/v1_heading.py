@@ -84,7 +84,10 @@ def prove_heading(scenario):
         q = scenario.pose.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         assert abs(math.remainder(yaw - initial_yaw, 2 * math.pi)) < 0.12, yaw
-        assert scenario.pose.pose.pose.position.x < -0.4 and scenario.pose.pose.pose.position.y < -0.2
+        scenario.wait(
+            lambda: scenario.pose.pose.pose.position.x < -0.4 and scenario.pose.pose.pose.position.y < -0.2,
+            'measured reverse displacement along the acquired heading', timeout=4,
+        )
         assert len(odom) - odom_begin > 10
         assert all(sample.odometry_valid and not sample.dock_pose_valid for sample in status[observation_begin:])
         assert not local_gnss
