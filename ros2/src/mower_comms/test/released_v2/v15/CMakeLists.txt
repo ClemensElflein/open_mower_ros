@@ -1,0 +1,1 @@
+released_wire_fixture(released_v15_firmware)

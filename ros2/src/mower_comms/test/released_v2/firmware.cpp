@@ -1,0 +1,225 @@
+#include <BmsServiceBase.hpp>
+#include <DiffDriveServiceBase.hpp>
+#include <EmergencyServiceBase.hpp>
+#include <HighLevelServiceBase.hpp>
+#include <ImuServiceBase.hpp>
+#include <MetaServiceBase.hpp>
+#include <MowerServiceBase.hpp>
+#include <PowerServiceBase.hpp>
+#include <service_ids.h>
+#include <xbot-service/Io.hpp>
+#include <xbot-service/portable/system.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <string_view>
+#include <thread>
+
+namespace {
+using namespace xbot::service;
+using xbot::datatypes::RpcStatus;
+namespace ids = xbot::service_ids;
+
+// Released firmware MotorDriver::ESCState::ESCStatus bytes (before xbot enums).
+constexpr uint8_t esc_ok = 200;
+constexpr uint8_t esc_running = 201;
+constexpr uint8_t esc_malformed = 204;
+
+class Meta final : public MetaServiceBase {
+ public:
+  Meta(std::string_view firmware, bool major_supported)
+      : MetaServiceBase(ids::META), firmware_(firmware), major_supported_(major_supported) {}
+
+  bool has_configured_variant(std::string_view expected) const {
+    if (!__atomic_load_n(&RobotFirmware.valid, __ATOMIC_ACQUIRE)) return false;
+    return std::string_view(RobotFirmware.value, RobotFirmware.length) == expected;
+  }
+
+ private:
+  void RPCGetFirmwareVersion(uint16_t id, char*, uint16_t*) override {
+    SendRpcResponse(id, RpcStatus::SUCCESS, firmware_.data(), firmware_.size());
+  }
+  void RPCGetMajorVersion(uint16_t id) override {
+    if (!major_supported_) return;
+    constexpr uint16_t major = 1;
+    SendRpcResponse(id, RpcStatus::SUCCESS, &major, sizeof(major));
+  }
+  std::string_view firmware_;
+  bool major_supported_;
+};
+
+class Emergency final : public EmergencyServiceBase {
+ public:
+  Emergency() : EmergencyServiceBase(ids::EMERGENCY) {}
+
+ private:
+  void OnHighLevelEmergencyChanged(const uint16_t* values, uint32_t length) override {
+    if (length == 2) reasons_.store(static_cast<uint16_t>((reasons_.load() | values[0]) & ~values[1]));
+  }
+  void tick() { SendEmergencyReason(reasons_.load()); }
+  std::atomic<uint16_t> reasons_{};
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Emergency, &Emergency::tick, this)};
+};
+
+class Drive final : public DiffDriveServiceBase {
+ public:
+  explicit Drive(const std::filesystem::path& malformed) : DiffDriveServiceBase(ids::DIFF_DRIVE), malformed_(malformed) {}
+
+ private:
+  void OnControlTwistChanged(const double* values, uint32_t length) override {
+    if (length == 6) linear_.store(values[0]);
+  }
+  void tick() {
+    const bool malformed = std::filesystem::exists(malformed_);
+    const double velocity[]{linear_.load(), 0, 0, 0, 0, 0};
+    const uint32_t ticks[]{10123, 10456};
+    StartTransaction();
+    SendActualTwist(velocity, 6);
+    SendLeftESCStatus(malformed ? esc_malformed : esc_ok);
+    SendRightESCStatus(esc_running);
+    SendLeftESCTemperature(33.25F);
+    SendRightESCTemperature(34.5F);
+    SendLeftESCCurrent(1.75F);
+    SendRightESCCurrent(2.25F);
+    SendWheelTicks(ticks, 2);
+    CommitTransaction();
+  }
+  const std::filesystem::path& malformed_;
+  std::atomic<double> linear_{};
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Drive, &Drive::tick, this)};
+};
+
+class Mower final : public MowerServiceBase {
+ public:
+  explicit Mower(const std::filesystem::path& malformed) : MowerServiceBase(ids::MOWER), malformed_(malformed) {}
+
+ private:
+  void OnMowerSpeedChanged(const float& value) override {
+    const auto previous = duty_.exchange(value);
+    if (value != previous) std::cout << "Mower duty " << value << std::endl;
+  }
+  void tick() {
+    const bool malformed = std::filesystem::exists(malformed_);
+    const auto duty = duty_.load();
+    StartTransaction();
+    SendMowerStatus(malformed ? esc_malformed : duty == 0 ? esc_ok : esc_running);
+    SendMowerRunning(duty != 0);
+    SendMowerMotorRPM(std::abs(duty * 6000.0F));
+    SendMowerMotorCurrent(1.5F);
+    SendMowerMotorTemperature(0.F);  // Released YFR4 sends a default zero without a motor-temperature sensor.
+    SendMowerESCTemperature(39.F);
+    CommitTransaction();
+  }
+  const std::filesystem::path& malformed_;
+  std::atomic<float> duty_{};
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Mower, &Mower::tick, this)};
+};
+
+class Power final : public PowerServiceBase {
+ public:
+  explicit Power(const std::filesystem::path& voltage_missing)
+      : PowerServiceBase(ids::POWER), voltage_missing_(voltage_missing) {}
+
+ private:
+  void tick() {
+    const bool unavailable = std::filesystem::exists(voltage_missing_);
+    const std::string_view state = unavailable ? "Comms Error" : "Idle";
+    StartTransaction();
+    SendBatteryVoltage(27.5F);  // Retained by the charger after communications stop.
+    if (!unavailable) SendBatteryVoltageADC(27.375F);
+    SendChargeVoltageADC(0.F);
+    SendChargingStatus(state.data(), state.size());
+    SendChargerEnabled(0);
+    CommitTransaction();
+  }
+  const std::filesystem::path& voltage_missing_;
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Power, &Power::tick, this)};
+};
+
+class Imu final : public ImuServiceBase {
+ public:
+  Imu() : ImuServiceBase(ids::IMU) {}
+
+ private:
+  void tick() {
+    const double values[]{0, 0, 9.81, 0, 0, 0, 0, 0, 0};
+    SendAxes(values, 9);
+  }
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Imu, &Imu::tick, this)};
+};
+
+class Bms final : public BmsServiceBase {
+ public:
+  Bms() : BmsServiceBase(ids::BMS) {}
+
+ private:
+  void tick() {
+    const float cells[]{3.5F, 3.75F};
+    StartTransaction();
+    SendVoltage(27.25F);
+    SendCurrent(-1.25F);
+    SendRelativeStateOfCharge(0.625F);
+    SendRemainingCapacity(2.25F);
+    SendFullChargeCapacity(3.75F);
+    SendCycleCount(74);
+    SendTemperature(21.5F);
+    SendBatteryStatus(BatteryStatusBit::STATUS_DISCHARGING);
+#ifdef RELEASED_BMS_V1
+    // Legal Extra Data bytes that would look like cells if decoded using the v2 field ID.
+    SendExtraData(reinterpret_cast<const char*>(cells), sizeof(cells));
+#else
+    SendCellVoltages(cells, 2);
+    SendBatteryStatusRaw(0x2504);
+#endif
+    CommitTransaction();
+  }
+#ifndef RELEASED_BMS_V1
+  void RPCGetDeviceInfo(uint16_t id, char*, uint16_t*) override {
+    constexpr std::string_view identity = R"({"name":"wire fixture"})";
+    SendRpcResponse(id, RpcStatus::SUCCESS, identity.data(), identity.size());
+  }
+#endif
+  ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
+                            XBOT_FUNCTION_FOR_METHOD(Bms, &Bms::tick, this)};
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 6) return 2;
+  const std::string_view firmware = argv[1];
+  const std::filesystem::path malformed = argv[2];
+  const std::filesystem::path voltage_missing = argv[3];
+  const std::string_view robot = argv[4];
+  xbot::service::system::initSystem(13802);
+  if (!Io::start("127.0.0.1")) return 1;
+
+  Meta meta(firmware, std::string_view(argv[5]) == "major-1");
+  meta.start();
+  // Match a board that needs the commissioned robot variant before its other services start.
+  while (!meta.has_configured_variant(robot)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  std::cout << "Configured robot " << robot << std::endl;
+
+  Emergency emergency;
+  Drive drive(malformed);
+  Mower mower(malformed);
+  Power power(voltage_missing);
+  Imu imu;
+  HighLevelServiceBase panel(ids::HIGH_LEVEL);
+  Bms bms;
+  emergency.start();
+  drive.start();
+  mower.start();
+  power.start();
+  imu.start();
+  panel.start();
+  bms.start();
+  while (true) std::this_thread::sleep_for(std::chrono::seconds(1));
+}

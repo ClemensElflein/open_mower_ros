@@ -1,0 +1,2 @@
+released_wire_fixture(released_v14_firmware)
+target_compile_definitions(released_v14_firmware PRIVATE RELEASED_BMS_V1)

@@ -53,6 +53,7 @@
 #include "service_ids.h"
 #include "v1_esc_service.hpp"
 #include "panel_actions.hpp"
+#include "released_v2.hpp"
 #include "wire_peer.hpp"
 
 namespace mower_comms {
@@ -94,8 +95,8 @@ rclcpp::NodeOptions child_options() { return rclcpp::NodeOptions().use_global_ar
 // discovery before they register an interest in any non-designated endpoint.
 class PeerDiscovery final : public serviceif::ServiceDiscovery {
  public:
-  PeerDiscovery(serviceif::ServiceDiscovery& source, const std::string& bind, uint32_t peer)
-      : source_(source), peer_(peer), observer_(config::sd_multicast_address, config::multicast_port) {
+  PeerDiscovery(serviceif::ServiceDiscovery& source, const std::string& bind, uint32_t peer, bool v2)
+      : source_(source), peer_(peer), v2_(v2), observer_(config::sd_multicast_address, config::multicast_port) {
     if (!observer_.SetMulticastIfAddress(bind) || !observer_.Start() ||
         !observer_.JoinMulticast(config::sd_multicast_address) || !observer_.SetReceiveTimeoutMicros(100000)) {
       throw std::runtime_error("cannot observe xbot peers on the configured link");
@@ -106,12 +107,29 @@ class PeerDiscovery final : public serviceif::ServiceDiscovery {
   void RegisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.RegisterCallbacks(callback); }
   void UnregisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.UnregisterCallbacks(callback); }
   std::unique_ptr<serviceif::ServiceInfo> GetServiceInfo(uint16_t id) override {
-    auto info = source_.GetServiceInfo(id);
-    if (!info || info->ip != peer_ || info->port == 0) return {};
+    auto info = advertised(id);
+    if (info) {
+      // Pass the compatible parser version to our generated bindings. The
+      // underlying xbot discovery and peer gate retain the actual advertisement.
+      if (const auto version = parser_version(*info)) info->description.version = version;
+    }
     return info;
+  }
+  std::unique_ptr<serviceif::ServiceInfo> advertised(uint16_t id) const {
+    auto info = source_.GetServiceInfo(id);
+    if (!info || info->service_id_ != id || info->ip != peer_ || info->port == 0) return {};
+    return info;
+  }
+  bool uses_released_contract(uint16_t id) const {
+    const auto info = advertised(id);
+    return info && parser_version(*info) != 0;
   }
 
  private:
+  uint32_t parser_version(const serviceif::ServiceInfo& info) const {
+    if (!v2_) return 0;
+    return released_v2::current_version(info.service_id_, info.description.type, info.description.version);
+  }
   void observe(std::stop_token stop) {
     std::vector<uint8_t> bytes;
     uint16_t last_port{};
@@ -143,6 +161,7 @@ class PeerDiscovery final : public serviceif::ServiceDiscovery {
 
   serviceif::ServiceDiscovery& source_;
   uint32_t peer_;
+  bool v2_;
   serviceif::Socket observer_;
   std::atomic<Clock::time_point> conflict_until_{};
   std::jthread watch_;
@@ -168,8 +187,9 @@ class Channel : public Base {
 
 class Meta final : public Channel<MetaServiceInterfaceBase> {
  public:
-  Meta(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
-      : Channel(service_ids::META, "meta", ns, ctx, state), config_(settings) {}
+  Meta(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings,
+       const PeerDiscovery& discovery)
+      : Channel(service_ids::META, "meta", ns, ctx, state), config_(settings), discovery_(discovery) {}
 
   void poll() {
     const auto old = state_.get();
@@ -177,16 +197,22 @@ class Meta final : public Channel<MetaServiceInterfaceBase> {
     uint16_t major = 0;
     char version[50]{}, variant[50]{};
     uint16_t version_len = sizeof(version), variant_len = sizeof(variant);
+    const bool released = discovery_.uses_released_contract(service_ids::META);
     const bool version_ok = CallGetMajorVersion(major, 200) && CallGetFirmwareVersion(version, version_len, 200);
-    const bool variant_ok = version_ok && CallGetRobotVariant(variant, variant_len, 200);
+    const bool variant_ok = version_ok && !released && CallGetRobotVariant(variant, variant_len, 200);
     const std::string firmware(version, std::min<size_t>(version_len, strnlen(version, sizeof(version))));
     const bool is_bridge = firmware.starts_with("openmower-v1-bridge/");
+    const bool known_release = released && released_v2::supported_firmware(firmware);
+    const bool robot_configured = released_v2::configured_robot(config_.firmware_variant);
+    const bool released_compatible = known_release && (robot_configured || !config_.commissioned);
+    const auto selected_variant = variant_ok ? std::string(variant, strnlen(variant, sizeof(variant))) :
+        known_release && robot_configured ? config_.firmware_variant : std::string{};
     const std::scoped_lock lock(state_.mutex);
     if (!state_.samples.claimed[service_ids::META] || state_.samples.generation != old.generation) return;
     state_.samples.compatible = version_ok && major == 1 && ((config_.profile == "v1") == is_bridge) &&
-        (config_.profile == "v1" || variant_ok);
+        (config_.profile == "v1" || variant_ok || released_compatible);
     state_.samples.firmware = version_ok ? firmware : std::string{};
-    state_.samples.robot_variant = variant_ok ? std::string(variant, strnlen(variant, sizeof(variant))) : std::string{};
+    state_.samples.robot_variant = selected_variant;
   }
 
  private:
@@ -196,6 +222,7 @@ class Meta final : public Channel<MetaServiceInterfaceBase> {
     return CommitTransaction();
   }
   const Settings& config_;
+  const PeerDiscovery& discovery_;
 };
 
 class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
@@ -251,10 +278,17 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
   void OnTransactionStart(uint64_t) override {
     left_ = empty_esc();
     right_ = empty_esc();
+    left_status_seen_ = right_status_seen_ = false;
     ticks_.reset();
   }
-  void OnLeftESCStatusChanged(const DriveEscStatus& value) override { esc_status(left_, value); }
-  void OnRightESCStatusChanged(const DriveEscStatus& value) override { esc_status(right_, value); }
+  void OnLeftESCStatusChanged(const DriveEscStatus& value) override {
+    left_status_seen_ = true;
+    esc_status(left_, value);
+  }
+  void OnRightESCStatusChanged(const DriveEscStatus& value) override {
+    right_status_seen_ = true;
+    esc_status(right_, value);
+  }
   void OnLeftESCTemperatureChanged(const float& value) override { left_.temperature_pcb = value; }
   void OnRightESCTemperatureChanged(const float& value) override { right_.temperature_pcb = value; }
   void OnLeftESCCurrentChanged(const float& value) override { left_.current = value; }
@@ -265,15 +299,15 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
   void OnTransactionEnd() override {
     const std::scoped_lock lock(state_.mutex);
     auto& sample = state_.samples;
-    if (left_.status_valid) {
+    if (left_status_seen_) {
       sample.left_time = wire::observation_time;
-      sample.left_ok = healthy(left_);
-      sample.esc[0] = left_;
+      sample.left_ok = left_.status_valid && healthy(left_);
+      sample.esc[0] = left_.status_valid ? left_ : empty_esc();
     }
-    if (right_.status_valid) {
+    if (right_status_seen_) {
       sample.right_time = wire::observation_time;
-      sample.right_ok = healthy(right_);
-      sample.esc[1] = right_;
+      sample.right_ok = right_.status_valid && healthy(right_);
+      sample.esc[1] = right_.status_valid ? right_ : empty_esc();
     }
     if (ticks_) {
       sample.wheel_ticks = *ticks_;
@@ -285,27 +319,30 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
         observation.status == static_cast<uint8_t>(DriveEscStatus::RUNNING);
   }
   static void esc_status(EscTelemetry& reading, DriveEscStatus value) {
-    reading.status_valid = true;
     reading.status = static_cast<uint8_t>(value);
+    reading.status_valid = released_v2::valid_esc_state(reading.status);
   }
   const Settings& config_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_;
   EscTelemetry left_, right_;
+  bool left_status_seen_{}, right_status_seen_{};
   std::optional<std::array<uint32_t, 2>> ticks_;
 };
 
 class Mower final : public Channel<MowerServiceInterfaceBase> {
  public:
-  Mower(const std::string& ns, Context ctx, ChannelState& state)
-      : Channel(service_ids::MOWER, "blade", ns, ctx, state) {}
+  Mower(const std::string& ns, Context ctx, ChannelState& state, const PeerDiscovery& discovery)
+      : Channel(service_ids::MOWER, "blade", ns, ctx, state), discovery_(discovery) {}
 
  private:
   void OnTransactionStart(uint64_t) override {
     reading_ = empty_esc();
+    status_seen_ = false;
   }
   void OnMowerStatusChanged(const MowerEscStatus& value) override {
-    reading_.status_valid = true;
+    status_seen_ = true;
     reading_.status = static_cast<uint8_t>(value);
+    reading_.status_valid = released_v2::valid_esc_state(reading_.status);
   }
   void OnMowerMotorRPMChanged(const float& value) override { reading_.rpm = value; }
   void OnMowerMotorTemperatureChanged(const float& value) override { reading_.temperature_motor = value; }
@@ -322,20 +359,29 @@ class Mower final : public Channel<MowerServiceInterfaceBase> {
     state_.samples.rain_time = wire::observation_time;
   }
   void OnTransactionEnd() override {
-    if (!reading_.status_valid) return;
+    if (!status_seen_) return;
+    const bool released = discovery_.uses_released_contract(service_ids::MOWER);
     const std::scoped_lock lock(state_.mutex);
     auto& sample = state_.samples;
+    if (!reading_.status_valid) reading_ = empty_esc();
+    // The YFR4 reports PCB temperature only. A released mower without a
+    // configured identity cannot establish which ESC sent the wire value.
+    if (released && (sample.robot_variant.empty() || sample.robot_variant == "YardForce-V4")) {
+      reading_.temperature_motor = NAN;
+    }
     sample.blade_time = wire::observation_time;
     sample.esc[2] = reading_;
     const auto status = static_cast<MowerEscStatus>(reading_.status);
-    sample.blade_ok = status == MowerEscStatus::OK || status == MowerEscStatus::RUNNING;
+    sample.blade_ok = reading_.status_valid && (status == MowerEscStatus::OK || status == MowerEscStatus::RUNNING);
     sample.blade_rpm = reading_.rpm;
     sample.motor_temperature = reading_.temperature_motor;
     sample.rpm_time = sample.blade_ok && std::isfinite(reading_.rpm) ? wire::observation_time : Clock::time_point{};
     sample.motor_temperature_time = sample.blade_ok && std::isfinite(reading_.temperature_motor)
         ? wire::observation_time : Clock::time_point{};
   }
+  const PeerDiscovery& discovery_;
   EscTelemetry reading_;
+  bool status_seen_{};
 };
 
 class V1Esc final : public Channel<V1EscServiceInterfaceBase> {
@@ -884,8 +930,8 @@ class Input final : public Channel<InputServiceInterfaceBase> {
 
 class Bms final : public Channel<BmsServiceInterfaceBase> {
  public:
-  Bms(const std::string& ns, Context ctx, ChannelState& state)
-      : Channel(service_ids::BMS, "bms", ns, ctx, state),
+  Bms(const std::string& ns, Context ctx, ChannelState& state, const PeerDiscovery& discovery)
+      : Channel(service_ids::BMS, "bms", ns, ctx, state), discovery_(discovery),
         identity_(node->create_publisher<std_msgs::msg::String>("hardware/bms_identity", rclcpp::QoS(1).transient_local())),
         battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/bms", rclcpp::SensorDataQoS())),
         diagnostics_(node->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)),
@@ -897,6 +943,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   }
 
   void poll() {
+    if (discovery_.uses_released_contract(service_ids::BMS)) return;
     std::optional<uint64_t> request;
     {
       const std::scoped_lock lock(mutex_);
@@ -978,12 +1025,16 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   }
   void OnTransactionStart(uint64_t) override {
     sample_ = empty_battery();
+    released_ = discovery_.uses_released_contract(service_ids::BMS);
     sample_.header.stamp = sample_stamp(*node);
     cycle_count_.reset();
     status_bits_.reset();
     raw_status_.reset();
   }
   void OnTransactionEnd() override {
+    // BMS v1 sends retained values after failed reads with no acquisition time.
+    // A fresh xbot transaction cannot promote those values to live pack data.
+    if (released_) return;
     const std::scoped_lock lock(mutex_);
     sample_.present = valid_voltage(sample_.voltage);
     if (pack_.observe(sample_.voltage, wire::observation_time)) invalidate_pack();
@@ -1071,14 +1122,20 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   void OnFullChargeCapacityChanged(const float& value) override { sample_.capacity = value; }
   void OnCycleCountChanged(const uint16_t& value) override { cycle_count_ = value; }
   void OnBatteryStatusChanged(const uint16_t& value) override { status_bits_ = value; }
-  void OnBatteryStatusRawChanged(const uint16_t& value) override { raw_status_ = value; }
+  void OnBatteryStatusRawChanged(const uint16_t& value) override {
+    if (!released_) raw_status_ = value;
+  }
   void OnTemperatureChanged(const float& value) override { sample_.temperature = value; }
   void OnCellVoltagesChanged(const float* value, uint32_t length) override {
     sample_.cell_voltage.clear();
-    if (length > 8) return;
+    // Field 8 is opaque Extra Data in v1. It can have a length matching
+    // float[8], but carries no defined cell voltage observations.
+    if (released_ || length > 8) return;
     sample_.cell_voltage.reserve(length);
     for (uint32_t i = 0; i < length; ++i) sample_.cell_voltage.push_back(valid_voltage(value[i]) ? value[i] : NAN);
   }
+  const PeerDiscovery& discovery_;
+  bool released_{};
   std::mutex mutex_;
   PackEpoch pack_;
   PackIdentity pack_identity_;
@@ -1189,14 +1246,14 @@ Samples ChannelState::get() {
 
 struct Channels::Impl {
   Impl(rclcpp::Node& supervisor, const Settings& settings, ChannelState& state, Context context)
-      : config(settings), shared(state), discovery(*context.serviceDiscovery, config.bind_ip, ip_address(config.peer_ip)),
+      : config(settings), shared(state), discovery(*context.serviceDiscovery, config.bind_ip, ip_address(config.peer_ip), config.profile == "v2"),
         ctx{.io = context.io, .serviceDiscovery = &discovery, .ctx = context.ctx},
-        ns(supervisor.get_namespace()), meta(ns, ctx, state, config), emergency(ns, ctx, state),
-        drive(ns, ctx, state, config), mower(ns, ctx, state), power(ns, ctx, state, config),
+        ns(supervisor.get_namespace()), meta(ns, ctx, state, config, discovery), emergency(ns, ctx, state),
+        drive(ns, ctx, state, config), mower(ns, ctx, state, discovery), power(ns, ctx, state, config),
         imu(ns, ctx, state, config), panel(ns, ctx, state, config) {
     if (config.profile == "v1") v1_esc = std::make_unique<V1Esc>(ns, ctx, state);
     if (config.enable_gps) gps = std::make_unique<Gps>(ns, ctx, state, config);
-    if (config.enable_bms) bms = std::make_unique<Bms>(ns, ctx, state);
+    if (config.enable_bms) bms = std::make_unique<Bms>(ns, ctx, state, discovery);
     if (config.enable_input) input = std::make_unique<Input>(ns, ctx, state, config, panel.commands());
     const auto sim_time = supervisor.get_parameter("use_sim_time").as_bool();
     for (auto& node : nodes()) node->set_parameter(rclcpp::Parameter("use_sim_time", sim_time));
@@ -1217,20 +1274,26 @@ struct Channels::Impl {
   }
 
   bool verify_endpoints() {
-    const auto anchor = discovery.GetServiceInfo(service_ids::META);
+    const auto anchor = discovery.advertised(service_ids::META);
+    const bool released = discovery.uses_released_contract(service_ids::META);
     bool matches = anchor != nullptr && !discovery.ambiguous();
     if (matches) {
       for (const auto id : {service_ids::EMERGENCY, service_ids::DIFF_DRIVE, service_ids::MOWER,
                             service_ids::POWER, service_ids::IMU, service_ids::HIGH_LEVEL}) {
-        const auto service = discovery.GetServiceInfo(id);
-        if (!service || service->port != anchor->port) { matches = false; break; }
+        const auto service = discovery.advertised(id);
+        if (!service || service->port != anchor->port ||
+            ((id == service_ids::DIFF_DRIVE || id == service_ids::MOWER) &&
+             discovery.uses_released_contract(id) != released)) {
+          matches = false;
+          break;
+        }
       }
       for (const auto id : {service_ids::GPS, service_ids::BMS, service_ids::INPUT}) {
-        const auto service = discovery.GetServiceInfo(id);
+        const auto service = discovery.advertised(id);
         if (service && service->port != anchor->port) { matches = false; break; }
       }
     }
-    const auto extension = v1_esc ? discovery.GetServiceInfo(esc_service_id) : nullptr;
+    const auto extension = v1_esc ? discovery.advertised(esc_service_id) : nullptr;
     const std::scoped_lock lock(shared.mutex);
     shared.samples.v1_esc_matches = matches && extension && extension->port == anchor->port;
     if (!shared.samples.v1_esc_matches) shared.samples.v1_esc = {};

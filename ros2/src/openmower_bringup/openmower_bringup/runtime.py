@@ -130,6 +130,9 @@ def runtime(config, data_dir):
     if profile == "v2":
         if ll.get("board"):
             comms["firmware_variant"] = ll["board"]
+        elif hardware["model"] in ("Sabo", "xBot"):
+            # These unified boards self-identify even without a Robot Firmware register.
+            comms["firmware_variant"] = hardware["model"]
         if hardware.get("peer_ip") or ll.get("peer_ip"):
             comms["peer_ip"] = hardware.get("peer_ip") or ll["peer_ip"]
     if profile == "v1":
