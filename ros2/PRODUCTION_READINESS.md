@@ -23,6 +23,15 @@ Use the local binary and source checks in [the operator guide](README.md). Keep 
 - YASMIN drives the mission chart. The hardware panel, MQTT clients and mower logic use one guarded command API. A process restart restores confirmed progress and requires a separate valid motion command. The first stored dock remains the compatibility default until an operator changes it. External perimeter drivers retain their documented interface. [Mission statechart and extension guide](src/openmower_mission/README.md)
 - MQTT remains the deployed app and Home Assistant transport. State, observations and commands use typed ROS 2 interfaces internally. CI exercises the pinned editable clients and an actual Home Assistant installation with an existing entity registry and automation. Local recording and the owner broker operate independently of optional project telemetry. [Gateway contracts](src/openmower_gateway/README.md)
 
+## Reading the local qualification result
+
+The normal test entry point is `ros2/tools/test-workspace BUILD_DIRECTORY all`. It builds the standalone bridge and ROS packages, runs package tests, then launches each scenario using the installed executables. The release workflow also boots the packaged image and tests editable client sources against a captured broker exchange. Release and manually requested CI runs retain qualification artifacts for 30 days.
+
+- `artifacts/results` records the source revision, standalone bridge JUnit results and colcon summary.
+- Each `artifacts/mission` run contains a bounded MCAP, process logs, map, checkpoint, and `measured-clearance.json`. The latter reports blade travel, chassis clearance, and the measured stop after mission process loss. The energized cases kill the mission during a confirmed cut on V1 with Gazebo and V2 with the fast plant, before any pause. Both require stop before supervisor respawn, recovery of the saved job, plan, segment and sample, and a separate resume command.
+- `artifacts/mission-outlines` exercises both the outside of a notched lawn and the inside obstacle. The oracle checks the swept footprint against the original geometry and requires a verified cut event for every planned cutting segment.
+- `artifacts/wire-telemetry` includes standalone GNSS, real NTRIP exchange on loopback, RTK acquisition, no-fix, silence and stationary reacquisition. `artifacts/operator-recording` covers snapshots, clock-correct playback and observation isolation.
+
 ## Field gates
 
 | Gate | Evidence to record |

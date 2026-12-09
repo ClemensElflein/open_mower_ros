@@ -54,10 +54,14 @@ if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export GZ_IP=127.0.0.1
-ctest --test-dir native-build --output-on-failure --timeout 120
+results="$work_dir/artifacts/results"
+mkdir -p "$results"
+cp "$work_dir/install/.openmower-revision" "$results/source-revision.txt"
+ctest --test-dir native-build --output-on-failure --timeout 120 --output-junit "$results/standalone-v1.xml"
 result=0
 colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
-colcon test-result --verbose || result=$?
+colcon test-result --verbose > "$results/colcon.txt" || result=$?
+cat "$results/colcon.txt"
 if [[ "$result" != 0 ]]; then exit "$result"; fi
 # Each graph gets an independent DDS domain, including discovery after teardown.
 scenario_domain=30
