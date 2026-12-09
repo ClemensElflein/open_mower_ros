@@ -42,6 +42,12 @@ for provider in "${providers[@]}"; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
     bash "$repo_dir/ros2/src/openmower_navigation/test/run_smoke.sh" "$provider" "$work_dir/artifacts/navigation"
 done
+for failure in frozen-clock manual-frozen-clock invalid-planner; do
+    export ROS_DOMAIN_ID=$((++scenario_domain))
+    PYTHONPATH="$repo_dir/ros2/src/openmower_simulation/test${PYTHONPATH:+:$PYTHONPATH}" \
+      timeout --kill-after=5s 90s python3 "$repo_dir/ros2/src/openmower_navigation/test/navigation_regressions.py" \
+        "$failure" --artifacts "$work_dir/artifacts/navigation-regressions"
+done
 for plant in fast gazebo; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
     export GZ_PARTITION="openmower-${plant}-$$"

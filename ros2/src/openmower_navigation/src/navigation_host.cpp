@@ -28,17 +28,6 @@ using Manage = nav2_msgs::srv::ManageLifecycleNodes;
 void stop_navigation()
 {
   const auto node = std::make_shared<rclcpp::Node>("navigation_shutdown");
-  const auto is_active = node->create_client<std_srvs::srv::Trigger>(
-    "lifecycle_manager_navigation/is_active");
-  if (!is_active->wait_for_service(250ms)) {
-    return;
-  }
-  auto active = is_active->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
-  if (rclcpp::spin_until_future_complete(node, active, 500ms) != rclcpp::FutureReturnCode::SUCCESS ||
-    !active.get()->success)
-  {
-    return;
-  }
   if (node->get_parameter("use_sim_time").as_bool()) {
     // The simulator may stop publishing /clock before Nav2 joins the costmap threads.
     for (const auto name : {"local_costmap/local_costmap", "global_costmap/global_costmap"}) {
@@ -53,6 +42,17 @@ void stop_navigation()
         RCLCPP_WARN(node->get_logger(), "Could not release the simulation clock on %s.", name);
       }
     }
+  }
+  const auto is_active = node->create_client<std_srvs::srv::Trigger>(
+    "lifecycle_manager_navigation/is_active");
+  if (!is_active->wait_for_service(250ms)) {
+    return;
+  }
+  auto active = is_active->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+  if (rclcpp::spin_until_future_complete(node, active, 500ms) != rclcpp::FutureReturnCode::SUCCESS ||
+    !active.get()->success)
+  {
+    return;
   }
   const auto manage = node->create_client<Manage>("lifecycle_manager_navigation/manage_nodes");
   if (!manage->wait_for_service(250ms)) {
