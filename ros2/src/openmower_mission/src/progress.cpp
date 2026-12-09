@@ -96,7 +96,7 @@ bool Progress::observe(const Observation& observation) {
       continue;
     }
     const double step = distance(start, next);
-    const double near_tolerance = verified + 2 == samples_.size() ? 0.025 : step * 0.3;
+    const double near_tolerance = verified + 2 == samples_.size() ? std::min(0.025, step * 0.7) : step * 0.3;
     if (distance(observation.position, next) <= std::min(tolerance_, near_tolerance)) ++verified;
     break;
   }

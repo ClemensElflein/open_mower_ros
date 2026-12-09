@@ -37,7 +37,7 @@ controller_server:
       stateful: false
     cut_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
-      xy_goal_tolerance: 0.025
+      xy_goal_tolerance: 0.005
       yaw_goal_tolerance: 0.20
       path_length_tolerance: 0.25
       stateful: false
