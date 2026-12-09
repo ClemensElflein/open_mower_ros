@@ -121,6 +121,18 @@ int main() {
   } cleanup{path};
 
   const auto checkpoint_path = path / "mission.checkpoint";
+  {
+    const CheckpointLock lock(checkpoint_path);
+    bool refused = false;
+    try {
+      const CheckpointLock second(checkpoint_path);
+    } catch (const std::system_error&) {
+      refused = true;
+    }
+    require(refused, "A second checkpoint owner bypassed the exclusive lock");
+  }
+  const CheckpointLock lock_after_close(checkpoint_path);
+
   require(read_checkpoint(checkpoint_path).job_id.empty(), "Missing checkpoint did not yield an empty job");
   Checkpoint cp;
   cp.job_id = "job id";

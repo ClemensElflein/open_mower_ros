@@ -75,10 +75,34 @@ Keep `checkpoint_path`, its `.receipts.sqlite3` database, and its
 `.events.jsonl` history on the persistent data volume. A resumed cut starts
 at the last conservatively confirmed original sample. If a replacement plan
 cannot be identified exactly, the mission pauses for `RestartArea`. If a
-process dies while an action is active, the next instance retains the
-inhibit and requests cancellation of its saved UUID. An interrupted send
-without a saved UUID retains the inhibit until the action server provides
-fresh idle evidence.
+process dies with a journaled action, the next instance retains the
+inhibit and requests cancellation of its saved UUID. Recovery requires a
+terminal status for that UUID or a targeted cancel response confirming that
+it is already terminal. An unknown UUID can still be awaiting acceptance.
+An incomplete journal requires the stopped-server recovery procedure.
+
+## Stopped-server recovery
+
+Use this procedure when an action never arrived or the original server can
+no longer provide terminal evidence.
+
+1. Engage an independent drive and blade inhibit. Stop the mission and the
+   action server named by the journal. Keep their supervisors from restarting
+   them. Verify the old endpoint process has exited so its pending requests
+   and goals cannot survive.
+2. Run the reset tool with the persistent checkpoint path and the exact
+   pending action value from the checkpoint. The tool takes the mission's
+   exclusive checkpoint lock and clears only the action journal. The tool
+   relies on your verification that the action server has stopped.
+
+   ```sh
+   ros2 run openmower_mission reset_action --confirm-server-stopped \
+     /data/mission.checkpoint follow_path:0123456789abcdef0123456789abcdef
+   ```
+
+3. Start the server and mission under the normal startup interlocks. Verify
+   the stopped state before releasing the independent inhibit. A new motion
+   command is required. Any recorded emergency still requires acknowledgement.
 
 ## Statechart and tests
 

@@ -16,6 +16,11 @@ namespace openmower_mission {
 namespace {
 
 using namespace std::chrono_literals;
+constexpr auto kRecoveryCancelInterval = 500ms;
+constexpr auto kRecoverySlowInterval = 4s;
+constexpr auto kRecoveryReplyTimeout = 1s;
+constexpr unsigned kFastRecoveryAttempts = 5;
+constexpr unsigned kRecoveryAttempts = 12;
 
 Point point(const geometry_msgs::msg::Pose& pose) {
   return {pose.position.x, pose.position.y};
@@ -387,6 +392,7 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
     // UNKNOWN lacks a confirmed terminal state. Keep the owner and the
     // persistent lock even when the action transport ceased responding.
     if (result.code == rclcpp_action::ResultCode::UNKNOWN) {
+      begin_recovery();
       pause("ACTION_TERMINAL_UNKNOWN", "The server could not confirm the action's terminal state.");
       return;
     }
@@ -422,11 +428,7 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
   } catch (const std::exception& error) {
     // The transport can fail after submitting a request. Recover by its
     // recorded UUID, following the same path as a restarted process.
-    recovery_action_ = checkpoint_.pending_action;
-    recovery_client_.reset();
-    recovery_sub_.reset();
-    recovery_cancel_sent_ = false;
-    goal_.reset();
+    if (!begin_recovery()) goal_.reset();
     pause("ACTION_SEND_FAILED", error.what());
     return false;
   }
@@ -442,6 +444,21 @@ void MissionNode::cancel_goal(bool reached_contact) {
   if (goal_->cancel) goal_->cancel();
 }
 
+bool MissionNode::begin_recovery() {
+  if (checkpoint_.pending_action.empty()) return false;
+  publish_outputs(true);
+  recovery_action_ = checkpoint_.pending_action;
+  recovery_client_.reset();
+  recovery_sub_.reset();
+  recovery_last_cancel_ = {};
+  recovery_cancel_request_.reset();
+  recovery_attempts_ = 0;
+  recovery_status_ = action_msgs::msg::GoalStatus::STATUS_UNKNOWN;
+  goal_.reset();
+  nav_velocity_.reset();
+  return true;
+}
+
 void MissionNode::recover_goal() {
   const auto separator = recovery_action_.rfind(':');
   if (separator == std::string::npos) return;
@@ -449,59 +466,85 @@ void MissionNode::recover_goal() {
   if (action != coverage_action_ && action != follow_action_ && action != navigate_action_ &&
       action != perimeter_action_)
     return;
+  const auto uuid = std::string_view(recovery_action_).substr(separator + 1);
+  // A zero UUID would address every goal. An incomplete legacy journal or a
+  // malformed UUID requires the stopped-server reset procedure.
+  const auto hex_offset = [](char digit) { return std::string_view("0123456789abcdef").find(digit); };
+  if (uuid.size() != 32 || uuid.find_first_not_of('0') == std::string_view::npos ||
+      !std::ranges::all_of(uuid, [&](char digit) { return hex_offset(digit) != std::string_view::npos; }))
+    return;
+
   if (!recovery_sub_) {
     recovery_sub_ =
         create_subscription<GoalStatus>(action + "/_action/status", rclcpp::QoS(1).reliable().transient_local(),
                                         [this](GoalStatus::ConstSharedPtr status) { check_recovery_status(*status); });
     recovery_client_ = create_client<Cancel>(action + "/_action/cancel_goal");
   }
-  const auto uuid = recovery_action_.substr(separator + 1);
-  if (uuid.size() != 32 || recovery_cancel_sent_ || !recovery_client_->service_is_ready()) return;
+  const auto current = Clock::now();
+  if (recovery_cancel_request_ && current - recovery_last_cancel_ >= kRecoveryReplyTimeout) {
+    recovery_client_->remove_pending_request(*recovery_cancel_request_);
+    recovery_cancel_request_.reset();
+  }
+  const auto interval = recovery_attempts_ < kFastRecoveryAttempts ? kRecoveryCancelInterval : kRecoverySlowInterval;
+  if (recovery_cancel_request_ || recovery_attempts_ >= kRecoveryAttempts ||
+      current - recovery_last_cancel_ < interval || !recovery_client_->service_is_ready())
+    return;
+
   auto request = std::make_shared<Cancel::Request>();
   for (std::size_t i = 0; i < request->goal_info.goal_id.uuid.size(); ++i) {
-    request->goal_info.goal_id.uuid[i] = static_cast<std::uint8_t>(std::stoul(uuid.substr(2 * i, 2), nullptr, 16));
+    request->goal_info.goal_id.uuid[i] =
+        static_cast<std::uint8_t>(hex_offset(uuid[2 * i]) * 16 + hex_offset(uuid[2 * i + 1]));
   }
-  recovery_cancel_sent_ = true;
-  recovery_client_->async_send_request(request, [this](rclcpp::Client<Cancel>::SharedFuture future) {
-    const auto response = future.get();
-    if (response->return_code == Cancel::Response::ERROR_GOAL_TERMINATED ||
-        response->return_code == Cancel::Response::ERROR_UNKNOWN_GOAL_ID) {
-      checkpoint_.pending_action.clear();
-      if (persist()) {
-        recovery_action_.clear();
-        if (state_ != State::Emergency)
-          transition_to(state_, "PREVIOUS_ACTION_IDLE", "The server confirmed that the previous goal is inactive.");
-        else
-          publish_state(false);
-      }
-    }
-  });
+  recovery_last_cancel_ = current;
+  ++recovery_attempts_;
+  auto sent = recovery_client_->async_send_request(
+      request, [this, pending = recovery_action_](rclcpp::Client<Cancel>::SharedFuture future) {
+        if (recovery_action_ != pending) return;
+        recovery_cancel_request_.reset();
+        // An unknown UUID could still be waiting for acceptance. Accepted
+        // cancellation only proves CANCELING, so neither result releases the lock.
+        if (future.get()->return_code == Cancel::Response::ERROR_GOAL_TERMINATED) finish_recovery();
+      });
+  recovery_cancel_request_ = sent.request_id;
 }
 
 void MissionNode::check_recovery_status(const GoalStatus& status) {
   if (recovery_action_.empty()) return;
-  const auto expected = recovery_action_.substr(recovery_action_.rfind(':') + 1);
-  bool found_terminal = false;
-  bool any_active = false;
-  bool updated_since_boot = false;
+  const auto expected = std::string_view(recovery_action_).substr(recovery_action_.rfind(':') + 1);
   for (const auto& entry : status.status_list) {
-    const bool terminal = entry.status >= action_msgs::msg::GoalStatus::STATUS_SUCCEEDED &&
-                          entry.status <= action_msgs::msg::GoalStatus::STATUS_ABORTED;
-    any_active = any_active || !terminal;
-    found_terminal =
-        found_terminal || (!expected.empty() && uuid_text(entry.goal_info.goal_id.uuid) == expected && terminal);
-    updated_since_boot = updated_since_boot || rclcpp::Time(entry.goal_info.stamp) >= recovery_started_at_;
-  }
-  if (found_terminal || (expected.empty() && updated_since_boot && !any_active)) {
-    checkpoint_.pending_action.clear();
-    if (persist()) {
-      recovery_action_.clear();
-      if (state_ != State::Emergency)
-        transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal is terminal.");
-      else
-        publish_state(false);
+    if (uuid_text(entry.goal_info.goal_id.uuid) != expected) continue;
+    using Status = action_msgs::msg::GoalStatus;
+    if (entry.status >= Status::STATUS_SUCCEEDED && entry.status <= Status::STATUS_ABORTED) {
+      finish_recovery();
+      return;
+    }
+    if ((entry.status == Status::STATUS_ACCEPTED || entry.status == Status::STATUS_EXECUTING) &&
+        entry.status > recovery_status_) {
+      // A late acceptance may appear after the initial retry window. A new
+      // phase for this exact UUID earns another bounded window.
+      recovery_status_ = entry.status;
+      recovery_attempts_ = 0;
     }
   }
+}
+
+void MissionNode::finish_recovery() {
+  if (recovery_cancel_request_) {
+    recovery_client_->remove_pending_request(*recovery_cancel_request_);
+    recovery_cancel_request_.reset();
+  }
+  checkpoint_.pending_action.clear();
+  if (!persist()) {
+    checkpoint_.pending_action = recovery_action_;
+    return;
+  }
+  recovery_action_.clear();
+  recovery_client_.reset();
+  recovery_sub_.reset();
+  if (state_ != State::Emergency)
+    transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal reached a terminal state.");
+  else
+    publish_state(false);
 }
 
 void MissionNode::start_navigation(const geometry_msgs::msg::Pose& pose) {

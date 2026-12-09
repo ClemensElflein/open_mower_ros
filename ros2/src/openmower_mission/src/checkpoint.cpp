@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <cmath>
@@ -24,6 +25,23 @@ void check(bool success, const char* message) {
 }
 
 }  // namespace
+
+CheckpointLock::CheckpointLock(const std::filesystem::path& checkpoint) {
+  if (checkpoint.empty()) throw std::invalid_argument("Mission checkpoint path is empty");
+  if (!checkpoint.parent_path().empty()) std::filesystem::create_directories(checkpoint.parent_path());
+  const auto path = checkpoint.string() + ".lock";
+  fd_ = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_NOFOLLOW, 0600);
+  check(fd_ >= 0, "Open mission checkpoint lock");
+  if (flock(fd_, LOCK_EX | LOCK_NB) < 0) {
+    const auto error = errno;
+    close(fd_);
+    throw std::system_error(error, std::generic_category(), "Acquire exclusive mission checkpoint lock");
+  }
+}
+
+CheckpointLock::~CheckpointLock() {
+  close(fd_);
+}
 
 std::string digest(std::string_view data) {
   unsigned char bytes[EVP_MAX_MD_SIZE];

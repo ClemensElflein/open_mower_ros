@@ -128,7 +128,9 @@ class MissionNode final : public rclcpp::Node {
   void dock_failed(const std::string& detail);
   void verify_progress(const Follow::Feedback& feedback);
   void cancel_goal(bool reached_contact = false);
+  bool begin_recovery();
   void recover_goal();
+  void finish_recovery();
   void check_recovery_status(const GoalStatus& status);
   void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail);
 
@@ -157,6 +159,7 @@ class MissionNode final : public rclcpp::Node {
   Clock::time_point readiness_since_{};
   Clock::time_point last_tracking_feedback_{};
   std::filesystem::path checkpoint_path_;
+  std::unique_ptr<CheckpointLock> checkpoint_lock_;
   Checkpoint checkpoint_;
   bool storage_ok_{true};
   bool require_nav2_lifecycle_{true};
@@ -231,7 +234,10 @@ class MissionNode final : public rclcpp::Node {
   std::optional<std::int64_t> ack_request_id_;
   std::optional<rclcpp::Time> first_charge_stamp_;
   std::size_t last_controller_index_{};
-  bool recovery_cancel_sent_{false};
+  Clock::time_point recovery_last_cancel_{};
+  std::optional<std::int64_t> recovery_cancel_request_;
+  unsigned recovery_attempts_{};
+  std::int8_t recovery_status_{};
   std::optional<Goal> goal_;
   std::optional<Progress> progress_;
   std::optional<geometry_msgs::msg::Pose> undock_start_;
@@ -249,7 +255,6 @@ class MissionNode final : public rclcpp::Node {
   Clock::time_point manual_received_{};
   rclcpp::Time nav_armed_after_{0, 0, RCL_ROS_TIME};
   rclcpp::Time manual_armed_after_{0, 0, RCL_ROS_TIME};
-  rclcpp::Time recovery_started_at_{0, 0, RCL_ROS_TIME};
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

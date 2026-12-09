@@ -212,6 +212,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   revision_ = static_cast<std::uint64_t>(started_.time_since_epoch().count());
   sequence_ = revision_;
   checkpoint_path_ = declare_parameter<std::string>("checkpoint_path", "mission.checkpoint");
+  checkpoint_lock_ = std::make_unique<CheckpointLock>(checkpoint_path_);
   auto chart_path = declare_parameter<std::string>("chart_path", "");
   if (chart_path.empty()) {
     chart_path = (ament_index_cpp::get_package_share_path("openmower_mission") / "graph" / "mission_v1.xml").string();
@@ -440,7 +441,6 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   }
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
   tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, this, false);
-  recovery_started_at_ = now();
   timer_ = create_wall_timer(40ms, [this] {
     try {
       tick();

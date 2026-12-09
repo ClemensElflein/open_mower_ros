@@ -43,8 +43,11 @@ target_link_libraries(mission_node PRIVATE
   rclcpp::rclcpp rclcpp_action::rclcpp_action std_msgs::std_msgs std_srvs::std_srvs
   tf2_geometry_msgs::tf2_geometry_msgs tf2_ros::tf2_ros yasmin::yasmin yasmin_viewer::yasmin_viewer)
 
+add_executable(reset_action src/reset_action.cpp)
+target_link_libraries(reset_action PRIVATE openmower_mission_core)
+
 install(TARGETS openmower_mission_graph LIBRARY DESTINATION lib)
-install(TARGETS mission_node DESTINATION lib/${PROJECT_NAME})
+install(TARGETS mission_node reset_action DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY graph DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
@@ -60,7 +63,7 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_ros_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
-    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=66")
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=67")
 endif()
 
 ament_package()

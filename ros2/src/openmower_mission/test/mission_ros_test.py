@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamped
 from nav2_msgs.action import FollowPath, NavigateToPose
 from openmower_interfaces.action import PlanCoverage
@@ -21,6 +23,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.service_introspection import ServiceIntrospectionState
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 
@@ -61,6 +64,10 @@ class Fixture(Node):
         self.block_follow = False
         self.release_unrelated = threading.Event()
         self.cancelled_uuids = []
+        self.cancel_requests = {}
+        self.cancel_responses = []
+        self.goal_states = {}
+        self.publish_hardware = True
         self.saved_map = None
         group = ReentrantCallbackGroup()
         self.io = (
@@ -93,6 +100,14 @@ class Fixture(Node):
                 (PlanCoverage, "coverage/plan", self.coverage),
             )
         ]
+        self.servers[1].configure_introspection(self.get_clock(), QoSProfile(depth=30),
+                                                ServiceIntrospectionState.CONTENTS)
+        self.action_observers = (
+            self.create_subscription(CancelGoal.Event, "follow_path/_action/cancel_goal/_service_event",
+                                     self.receive_cancel_event, 30),
+            self.create_subscription(GoalStatusArray, "follow_path/_action/status", self.receive_goal_status,
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
+        )
         # A blocked test action response must not stall the independent firmware
         # or its watchdog while the mission process is killed and restarted.
         self.finish_plant = threading.Event()
@@ -101,6 +116,18 @@ class Fixture(Node):
         while not self.finish_plant.wait(.025):
             self.plant()
 
+    def receive_cancel_event(self, message):
+        key = (bytes(message.info.client_gid), message.info.sequence_number)
+        if message.request:
+            self.cancel_requests[key] = bytes(message.request[0].goal_info.goal_id.uuid).hex()
+        if message.response and key in self.cancel_requests:
+            uuid = self.cancel_requests.pop(key)
+            self.cancel_responses.append((uuid, message.response[0].return_code))
+
+    def receive_goal_status(self, message):
+        for status in message.status_list:
+            self.goal_states[bytes(status.goal_info.goal_id.uuid).hex()] = status.status
+
     def cancel_goal(self, goal):
         self.cancelled_uuids.append(bytes(goal.goal_id.uuid).hex())
         return CancelResponse.ACCEPT
@@ -108,7 +135,7 @@ class Fixture(Node):
     def follow_goal(self, goal):
         if self.block_follow and goal.controller_id == "FollowPath":
             self.follow_request_arrived.set()
-            if not self.allow_follow.wait(timeout=10):
+            if not self.allow_follow.wait(timeout=22):
                 return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
@@ -158,7 +185,8 @@ class Fixture(Node):
                                   blade_rpm=950.0 if active and self.output.enable_blade else 0.0,
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact)
         hardware.header.stamp = pose.header.stamp
-        self.hardware_pub.publish(hardware)
+        if self.publish_hardware:
+            self.hardware_pub.publish(hardware)
         if self.manual_request is not None:
             self.velocity(self.manual_request, manual=True)
 
@@ -207,7 +235,7 @@ class Fixture(Node):
 
     def follow(self, goal):
         if goal.request.controller_id == "fixture_unrelated":
-            self.release_unrelated.wait(timeout=15)
+            self.release_unrelated.wait(timeout=30)
             if goal.is_cancel_requested:
                 goal.canceled()
             else:
@@ -318,8 +346,15 @@ def scenario(fixture, executable, chart, directory):
         stop(process)
         process = subprocess.Popen(command)
         restored = fixture.await_state(
-            lambda value: value.session_id != original.session_id and value.state == "Paused"
-            and "Resume" in value.allowed_commands, "restored paused job")
+            lambda value: value.session_id != original.session_id and
+            (value.state == "Emergency" or (value.state == "Paused" and "Resume" in value.allowed_commands)),
+            "restored paused job or explicit stop")
+        if restored.state == "Emergency":
+            assert restored.reason_code == "HARDWARE_STATUS_UNKNOWN"
+            fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "fresh restart status")
+            assert fixture.send("AcknowledgeEmergency", "acknowledge-first-restart").accepted
+            restored = fixture.await_state(lambda value: value.state == "Paused" and "Resume" in value.allowed_commands,
+                                           "acknowledged, still paused")
         assert restored.job_id == original.job_id and restored.confirmed_index == original.confirmed_index
 
         replay = fixture.send("StartMowing", "initial-start")
@@ -368,16 +403,56 @@ def scenario(fixture, executable, chart, directory):
         assert pending, "follow goal reached the server before its UUID was committed"
         lost_uuid = pending.group(1)
         previous_session = fixture.state.session_id
+        until(lambda: not fixture.output.enable_drive, "inhibited during pending goal acceptance")
+        drive_count = fixture.enabled_drive_count
+        journal_before_recovery = Path(checkpoint).read_bytes()
         process.kill()
         process.wait(timeout=6)
-        fixture.allow_follow.set()
+        fixture.publish_hardware = False
         process = subprocess.Popen(command)
-        fixture.await_state(lambda value: value.session_id != previous_session and value.state == "Paused"
-                            and value.reason_code == "PREVIOUS_ACTION_IDLE", "restored action cancellation")
+        fixture.await_state(lambda value: value.session_id != previous_session, "restarted mission")
+        until(lambda: (lost_uuid, CancelGoal.Response.ERROR_UNKNOWN_GOAL_ID) in fixture.cancel_responses,
+              "unknown UUID after targeted cancellation while acceptance was deferred")
+        fixture.await_state(lambda value: value.state == "Emergency"
+                            and value.reason_code == "HARDWARE_STATUS_UNKNOWN", "hardware loss stays latched")
+        journal = f"follow_path:{lost_uuid}"
+        assert fixture.state.substate == "PreviousActionPending" and journal in Path(checkpoint).read_text(), (
+            "the unknown result released ownership before the older request was accepted")
+        reset_action = executable.with_name("reset_action")
+        locked = subprocess.run([reset_action, "--confirm-server-stopped", checkpoint, journal],
+                                capture_output=True, text=True, timeout=3)
+        assert locked.returncode != 0 and "exclusive mission checkpoint lock" in locked.stderr
+        assert not fixture.send("StartNavigationTest", "start-with-pending-action").accepted
+        assert fixture.enabled_drive_count == drive_count and fixture.enabled_blade_count == blades
+        fixture.allow_follow.set()
+        until(lambda: fixture.goal_states.get(lost_uuid) == GoalStatus.STATUS_CANCELED,
+              "the formerly unknown UUID reached terminal cancellation")
+        fixture.await_state(lambda value: value.state == "Emergency"
+                            and value.reason_code == "HARDWARE_STATUS_UNKNOWN"
+                            and value.substate != "PreviousActionPending", "action recovery preserved the stop reason")
+        assert journal not in Path(checkpoint).read_text()
         assert lost_uuid in fixture.cancelled_uuids
         assert unrelated_uuid not in fixture.cancelled_uuids and not unrelated_result.done()
         fixture.release_unrelated.set()
-        assert fixture.enabled_blade_count == blades
+        assert fixture.enabled_drive_count == drive_count and fixture.enabled_blade_count == blades
+
+        fixture.publish_hardware = True
+        fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "fresh restart hardware")
+        assert fixture.send("AcknowledgeEmergency", "acknowledge-restart").accepted
+        fixture.await_state(lambda value: value.state == "Ready", "restart acknowledged without motion")
+        for _ in range(10):
+            fixture.velocity(0.4)
+            time.sleep(0.02)
+        assert fixture.enabled_drive_count == drive_count and fixture.enabled_blade_count == blades
+
+        # A separate stopped test checkpoint exercises the exact-match reset.
+        offline = directory / "offline-checkpoint"
+        offline.write_bytes(journal_before_recovery)
+        rejected = subprocess.run([reset_action, "--confirm-server-stopped", offline, "follow_path:wrong"],
+                                  capture_output=True, text=True, timeout=3)
+        assert rejected.returncode != 0 and offline.read_bytes() == journal_before_recovery
+        subprocess.run([reset_action, "--confirm-server-stopped", offline, journal], check=True, timeout=3)
+        assert offline.read_bytes() == journal_before_recovery.replace(journal.encode(), b"", 1)
 
         fixture.feedback_available = True
         assert fixture.send("StartRecording", "record").accepted
@@ -414,6 +489,7 @@ def scenario(fixture, executable, chart, directory):
     finally:
         fixture.allow_follow.set()
         fixture.release_unrelated.set()
+        fixture.publish_hardware = True
         if process.poll() is None:
             stop(process)
 

@@ -6,6 +6,17 @@
 
 namespace openmower_mission {
 
+class CheckpointLock {
+ public:
+  explicit CheckpointLock(const std::filesystem::path& checkpoint);
+  ~CheckpointLock();
+  CheckpointLock(const CheckpointLock&) = delete;
+  CheckpointLock& operator=(const CheckpointLock&) = delete;
+
+ private:
+  int fd_{-1};
+};
+
 struct Checkpoint {
   std::string job_id;
   std::string area_id;
