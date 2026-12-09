@@ -32,6 +32,8 @@ struct VoltageReading {
   Clock::time_point time{};
 };
 
+bool charger_failure_reported(const PowerReading& board);
+void discard_failed_charger(PowerReading& board);
 bool valid_voltage(double voltage);
 bool fresh_power(const PowerReading& board, Clock::time_point now);
 bool fresh_pack(const PackReading& pack, Clock::time_point now);

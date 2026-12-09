@@ -74,6 +74,27 @@ void voltage_window(Clock::time_point now) {
   require(status(22, 100s).low, "fresh sustained low voltage did not establish a new window");
 }
 
+void charger_fault(Clock::time_point now) {
+  for (const auto* failure : {"Charger Not Found", "Comms Error"}) {
+    PowerReading failed{.time = now, .battery_adc = 26.4, .battery_charger = 29.0,
+        .contact_charger = 31.0, .charging_current = 2.0, .percentage = 0.9,
+        .charger_enabled = true, .charger_enabled_valid = true, .dcdc_input_current = 0.4,
+        .charger_input_current = 0.7, .charging_status = failure};
+    discard_failed_charger(failed);
+    require(std::isnan(failed.battery_charger) && std::isnan(failed.contact_charger) &&
+        std::isnan(failed.charging_current) && std::isnan(failed.percentage) &&
+        std::isnan(failed.charger_input_current) && !failed.charger_enabled_valid,
+        "an explicit charger fault retained a charger IC sample");
+    require(failed.dcdc_input_current == 0.4 && battery_voltage(failed, PackReading{now, 26}, now, false).value == 26.4,
+        "charger fault did not preserve the independent board ADC or DC/DC observation");
+    require(!valid_voltage(contact_voltage(failed, now, false).value) && !charging(failed, now),
+        "cached charger IC values produced contact or charging");
+    failed.battery_adc = NAN;
+    require(battery_voltage(failed, PackReading{now, 26}, now, false).source == PowerSource::SmartPack,
+        "smart pack voltage disappeared with the charger fault");
+  }
+}
+
 void pack_generations(Clock::time_point now) {
   PackEpoch pack;
   require(!pack.request(now), "unclaimed pack yielded an identity request");
@@ -132,6 +153,7 @@ int main() {
   const auto now = Clock::now();
   voltage_precedence(now);
   voltage_window(now);
+  charger_fault(now);
   pack_generations(now);
   pack_identity_lifetime(now);
 }

@@ -210,3 +210,13 @@ def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
     services["power"]["charge_re_charge_voltage"] = 4
     with pytest.raises(ConfigError, match="charge_re_charge_voltage"):
         runtime(cfg, tmp_path)
+
+
+@pytest.mark.parametrize("model", ["YardForce500", "YardForceSA650"])
+def test_stock_mini_blade_thermistor_is_passed_to_native_bridge(tmp_path, model):
+    (tmp_path / "mower_params.yaml").write_text("{}\n")
+    config = import_legacy(tmp_path, model, "v1", "xesc_mini", stock(tmp_path))
+    bridge = native_bridge_settings(config)
+    assert "blade.has_motor_temp=true" in bridge
+    assert "blade.motor_pole_pairs=4" in bridge
+    assert "left.has_motor_temp=false" in bridge and "right.has_motor_temp=false" in bridge

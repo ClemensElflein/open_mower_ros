@@ -74,20 +74,47 @@ int main() {
   check(panel_action("mower_logic/reset_emergency", "emergency") == "AcknowledgeEmergency");
   check(panel_action("v1/s1", "idle") == "StartRecording" && panel_action("v1/s1", "mowing") == "Pause");
   check(panel_action("v1/home", "area_recording") == "DiscardRecording");
+  for (const auto* recovery : {"RecoveryBackup", "RecoveryForward"}) {
+    const auto context = panel_context(recovery);
+    check(context == "mowing");
+    check(panel_action("v1/s1", context) == "Pause" && panel_action("v1/home", context) == "Dock");
+  }
   check(panel_action("v1/start", "emergency").empty());
   const auto unknown = observe_emergency(0x8000, 0x4, 0x100, 1, true);
   check(unknown.known && unknown.active);
   const auto no_evidence = observe_emergency(0x8000, 0x4, 0x100, 1, false);
   check(!no_evidence.known && !no_evidence.active);
   BladeDirectionGuard direction;
+  const auto neutral = [&](Clock::time_point from, Clock::time_point until) {
+    for (auto ts = from; ts <= until; ts += 50ms) direction.observe_output({}, true, ts, ts);
+  };
   check(!direction.allow(false, 0, arrival, arrival));
-  check(!direction.allow(false, 0, arrival + 100ms, arrival + 400ms));
-  check(direction.allow(false, 0, arrival + 400ms, arrival + 401ms));
-  check(direction.allow(false, 2000, arrival + 450ms, arrival + 451ms));
-  check(!direction.allow(true, 2000, arrival + 500ms, arrival + 501ms));
-  check(!direction.allow(true, 800, arrival + 850ms, arrival + 851ms));
-  check(!direction.allow(true, NAN, arrival + 880ms, arrival + 881ms));
-  check(direction.allow(true, 0, arrival + 900ms, arrival + 901ms));
+  neutral(arrival, arrival + 1500ms);
+  check(direction.allow(false, 0, arrival + 1550ms, arrival + 1550ms));
+  direction.observe_output({.blade = true}, true, arrival + 1550ms, arrival + 1550ms);
+  const auto reversal = arrival + 1600ms;
+  check(!direction.allow(true, 0, arrival + 1550ms, reversal));
+  for (auto elapsed = 0ms; elapsed <= 1500ms; elapsed += 50ms) {
+    // The blade ran forward, but each transport packet carries the same
+    // old zero measured before forward duty was sent.
+    direction.observe_output({}, true, reversal + elapsed, reversal + elapsed);
+    check(!direction.allow(true, 0, reversal + elapsed, reversal + elapsed));
+  }
+  check(!direction.allow(true, 0, reversal + 1500ms, reversal + 1550ms));
+  check(!direction.allow(true, 800, reversal + 1550ms, reversal + 1550ms));
+  check(!direction.allow(true, NAN, reversal + 1550ms, reversal + 1550ms));
+  check(direction.allow(true, 0, reversal + 1550ms, reversal + 1550ms));
+  direction.observe_output({.blade = true, .reverse_blade = true}, false, reversal + 1550ms, reversal + 1550ms);
+  check(!direction.allow(true, 0, reversal + 1580ms, reversal + 1580ms));
+  neutral(reversal + 1600ms, reversal + 3100ms);
+  check(direction.allow(true, 0, reversal + 3150ms, reversal + 3150ms));
+  direction.observe_output({.blade = true, .reverse_blade = true}, true, reversal + 3150ms, reversal + 3150ms);
+  check(direction.allow(true, 800, reversal + 3200ms, reversal + 3200ms));
+  direction.reset();
+  check(!direction.allow(true, 0, reversal + 3250ms, reversal + 3250ms));
+  neutral(reversal + 3250ms, reversal + 4650ms);
+  direction.observe_output({}, false, reversal + 4650ms, reversal + 4700ms);
+  check(!direction.allow(true, 0, reversal + 4800ms, reversal + 4800ms));
   TemperatureGuard motor;
   check(motor.update(72, arrival, arrival, 70, 40, 1s) == true);
   check(motor.update(62, arrival + 100ms, arrival + 100ms, 70, 40, 1s) == true);

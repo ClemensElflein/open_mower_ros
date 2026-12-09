@@ -11,7 +11,8 @@ inline std::string_view panel_context(std::string_view state) {
   if (state == "Undocking") return "undocking";
   if (state.starts_with("Dock")) return "docking";
   if (state == "Acquire" || state == "Planning" || state == "Transit" || state == "SpinUp" ||
-      state == "Cutting" || state == "Transfer" || state == "NavigationTest") return "mowing";
+      state == "Cutting" || state == "Transfer" || state == "NavigationTest" ||
+      state == "RecoveryBackup" || state == "RecoveryForward") return "mowing";
   return {};
 }
 

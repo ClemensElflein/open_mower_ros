@@ -15,6 +15,19 @@ bool fresh(Clock::time_point time, Clock::time_point now, Clock::duration age) {
 }
 }  // namespace
 
+bool charger_failure_reported(const PowerReading& board) {
+  return board.charging_status == "Charger Not Found" || board.charging_status == "Comms Error";
+}
+
+void discard_failed_charger(PowerReading& board) {
+  if (!charger_failure_reported(board)) return;
+  // V2 continues to serialize the charger IC's cached readings during these
+  // faults. Board ADC and DC/DC input current are independent measurements.
+  board.battery_charger = board.contact_charger = board.charging_current = board.percentage =
+      board.charger_input_current = unknown_voltage;
+  board.charger_enabled = board.charger_enabled_valid = false;
+}
+
 bool valid_voltage(double voltage) { return std::isfinite(voltage) && voltage > 0; }
 
 bool fresh_power(const PowerReading& board, Clock::time_point now) { return fresh(board.time, now, power_age); }

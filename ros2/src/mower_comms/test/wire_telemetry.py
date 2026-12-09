@@ -15,10 +15,12 @@ import threading
 import time
 
 import rclpy
-from openmower_interfaces.msg import GnssHeading, HardwareTelemetry
+from diagnostic_msgs.msg import DiagnosticArray
+from openmower_interfaces.msg import GnssHeading, HardwareStatus, HardwareTelemetry, LocalizationStatus
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from sensor_msgs.msg import NavSatFix
+from sensor_msgs.msg import BatteryState, NavSatFix, NavSatStatus
 from std_msgs.msg import String
+from std_srvs.srv import SetBool
 
 
 def child(stack, command, path):
@@ -82,12 +84,18 @@ def wait(predicate, node, proc, path, seconds=17):
     assert predicate(), f"Did not receive expected wire data. Logs in {path}"
 
 
-def test_v2(profile, wire, comms, ntrip, path):
-    absolute = profile == "absolute"
+def test_v2(profile, wire, comms, ntrip, reference, path):
+    absolute = profile != "local"
+    nmea = profile == "nmea"
     with contextlib.ExitStack() as stack:
         node = rclpy.create_node(f"v2_{profile}_observer")
         stack.callback(node.destroy_node)
         fixes, headings, gga, telemetry, uplink = [], [], [], [], []
+        status, battery, diagnostics, localization = [], [], [], []
+        node.create_subscription(LocalizationStatus, "localization/status", localization.append, 5)
+        node.create_subscription(HardwareStatus, "hardware/status", status.append, 5)
+        node.create_subscription(BatteryState, "hardware/battery", battery.append, qos_profile_sensor_data)
+        node.create_subscription(DiagnosticArray, "diagnostics", diagnostics.append, 5)
         node.create_subscription(NavSatFix, "hardware/fix", fixes.append, qos_profile_sensor_data)
         node.create_subscription(GnssHeading, "hardware/gnss_heading", headings.append, qos_profile_sensor_data)
         node.create_subscription(String, "hardware/gga", lambda msg: gga.append(msg.data), 5)
@@ -95,20 +103,29 @@ def test_v2(profile, wire, comms, ntrip, path):
             HardwareTelemetry, "hardware/telemetry", telemetry.append,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
-        if not absolute:
+        if not absolute or nmea:
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             listener.settimeout(20)
             threading.Thread(target=caster_line, args=(listener, uplink), daemon=True).start()
-            child(stack, ntrip + args({
+            ntrip_parameters = {
                 "host": "127.0.0.1", "port": listener.getsockname()[1], "mountpoint": "fixture",
                 "gga_send_interval_sec": 1.0, "send_initial_gga": "true",
-            }), path / "ntrip.log")
-        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4}),
+            }
+            if nmea:
+                ntrip_parameters.update(use_fixed_gga_position="true", fixed_latitude_deg=49.5,
+                                        fixed_longitude_deg=8.5, fixed_altitude_m=145.0)
+            child(stack, ntrip + args(ntrip_parameters), path / f"{profile}-ntrip.log")
+        if nmea:
+            child(stack, reference + args({"datum_set": "true", "datum_lat": 50.0, "datum_long": 9.0}),
+                  path / "nmea-localization.log")
+        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4,
+                                             "emulate_nmea_ancillary": str(nmea).lower()}),
                          path / f"{profile}-firmware.log")
         supervisor = child(stack, comms + args({
             "profile": "v2", "gps_absolute": str(absolute).lower(), "gps_datum_set": "true",
+            "gps_nmea": str(nmea).lower(), "dock_contact_voltage": 5.0,
             "gps_datum_lat": 50.0, "gps_datum_lon": 9.0, "gps_datum_height": 130.0,
             "battery_low_voltage": 23.0, "battery_empty_voltage": 22.4, "battery_full_voltage": 28.0,
             "battery_critical_low_voltage": 21.5, "battery_critical_high_voltage": 30.0,
@@ -118,12 +135,50 @@ def test_v2(profile, wire, comms, ntrip, path):
         await_wire = functools.partial(wait, node=node, proc=supervisor, path=path)
         await_wire(lambda: telemetry and telemetry[-1].left_esc.status_valid and
                    telemetry[-1].right_esc.status_valid and telemetry[-1].charger.available)
+
+        def toggle(name, enabled):
+            client = node.create_client(SetBool, "simulation/" + name)
+            assert client.wait_for_service(timeout_sec=5)
+            response = client.call_async(SetBool.Request(data=enabled))
+            await_wire(response.done, seconds=5)
+            assert response.result().success
+            node.destroy_client(client)
+
         msg = telemetry[-1]
         assert math.isnan(msg.left_esc.rpm) and not msg.left_esc.ticks_valid
         assert msg.mower_esc.running_valid and not msg.mower_esc.running and msg.mower_esc.rpm == 0.0
         assert msg.charger.battery_voltage > 0 and math.isnan(msg.charger.charger_input_current)
         assert not msg.bms.available and math.isnan(msg.bms.voltage)
-        if absolute:
+        if nmea:
+            await_wire(lambda: any(
+                "V2_NMEA_FIX_EPOCH_UNAVAILABLE" in entry.message
+                for item in diagnostics for entry in item.status
+            ), seconds=5)
+            await_wire(lambda: "[ID=6] Successfully claimed service" in (path / "nmea-comms.log").read_text())
+            await_wire(lambda: bool(uplink and localization))
+            assert position(uplink[0]) == (49.5, 8.5, 145.0)
+            toggle("gps_good", False)
+            start = time.monotonic()
+            await_wire(lambda: time.monotonic() - start > 1.5, seconds=3)
+            assert not fixes and not headings and not any(gga), "Ancillary NMEA packets qualified stale position"
+            assert any(row.odometry_valid for row in localization)
+            assert all(not row.position_valid and not row.heading_valid for row in localization)
+            # An independently measured fix still enters through the ordinary
+            # ROS interface while the unqualified firmware stream continues.
+            fix_source = node.create_publisher(NavSatFix, "hardware/fix", qos_profile_sensor_data)
+            fix = NavSatFix(latitude=50.0, longitude=9.0)
+            fix.status.status = NavSatStatus.STATUS_GBAS_FIX
+            fix.header.frame_id = "gps"
+            fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
+            fix.position_covariance[0] = fix.position_covariance[4] = 0.0004
+
+            def position_available():
+                fix.header.stamp = node.get_clock().now().to_msg()
+                fix_source.publish(fix)
+                return localization[-1].position_valid
+
+            await_wire(position_available, seconds=5)
+        elif absolute:
             await_wire(lambda: bool(fixes and headings and any(gga)))
             heading = headings[-1]
             assert heading.header.frame_id == "map"
@@ -133,6 +188,18 @@ def test_v2(profile, wire, comms, ntrip, path):
             assert math.isclose(heading.yaw_rad, 0.4 + gamma, abs_tol=0.0001)
             assert math.isclose(heading.variance_rad2, 0.03 ** 2)
             assert position(next(row for row in gga if row)) == (50.0, 12.0, 0.0)
+
+            await_wire(lambda: status and status[-1].dock_contact and status[-1].charging)
+            toggle("charger_comms_error", True)
+            await_wire(lambda: telemetry[-1].charger.status == "Comms Error" and not status[-1].dock_contact and
+                       not status[-1].charging and battery and math.isnan(battery[-1].current))
+            failed = telemetry[-1].charger
+            assert not failed.charger_enabled_valid
+            assert all(math.isnan(value) for value in (failed.charge_voltage, failed.battery_voltage,
+                                                        failed.charge_current, failed.charger_input_current))
+            assert failed.battery_voltage_adc > 0 and failed.dcdc_input_current > 0 and battery[-1].voltage > 0
+            toggle("charger_comms_error", False)
+            await_wire(lambda: telemetry[-1].charger.charge_current > 0 and status[-1].dock_contact and status[-1].charging)
         else:
             await_wire(lambda: bool(uplink))
             lat, lon, alt = position(uplink[0])
@@ -168,6 +235,7 @@ def test_v1(serial, bridge, comms, path):
         assert msg.left_esc.ticks_valid and msg.right_esc.ticks_valid
         assert msg.left_esc.temperature_motor > 0 and math.isnan(msg.left_esc.rpm)
         assert msg.mower_esc.rpm == 0.0 and not msg.mower_esc.running
+        assert msg.mower_esc.temperature_motor > 0, "Mini thermistor reading lost"
         assert msg.charger.battery_voltage_adc > 0 and math.isnan(msg.charger.battery_voltage)
         assert not msg.bms.available and math.isnan(msg.bms.voltage)
         os.killpg(native.pid, signal.SIGINT)
@@ -181,6 +249,7 @@ def main():
     parser.add_argument("--wire")
     parser.add_argument("--comms")
     parser.add_argument("--ntrip")
+    parser.add_argument("--reference")
     parser.add_argument("--serial")
     parser.add_argument("--bridge")
     parser.add_argument("--artifacts", type=Path)
@@ -188,14 +257,15 @@ def main():
     wire = [opt.wire] if opt.wire else ["ros2", "run", "openmower_simulation", "wire_emulator"]
     comms = [opt.comms] if opt.comms else ["ros2", "run", "mower_comms", "mower_comms"]
     ntrip = [opt.ntrip] if opt.ntrip else ["ros2", "run", "openmower_ntrip", "ntrip_node"]
+    reference = [opt.reference] if opt.reference else ["ros2", "run", "openmower_localization", "reference_node"]
     serial = [opt.serial] if opt.serial else ["ros2", "run", "openmower_simulation", "serial_emulator"]
     if opt.artifacts:
         opt.artifacts.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(prefix="v2-telemetry-", dir=opt.artifacts))
     rclpy.init()
     try:
-        for mode in ("absolute", "local"):
-            test_v2(mode, wire, comms, ntrip, path)
+        for mode in ("absolute", "local", "nmea"):
+            test_v2(mode, wire, comms, ntrip, reference, path)
         if opt.bridge:
             test_v1(serial, opt.bridge, comms, path)
         print(f"Firmware telemetry and live GGA verified. Logs in {path}")

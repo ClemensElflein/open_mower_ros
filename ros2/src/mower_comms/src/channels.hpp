@@ -17,9 +17,10 @@
 namespace mower_comms {
 struct Settings {
   explicit Settings(rclcpp::Node& node);
+  bool has_firmware_fix_epoch() const { return !(profile == "v2" && gps_nmea); }
   std::string profile, bind_ip, peer_ip, firmware_variant, input_config_file, emergency_latch_file;
   std::string base_frame, imu_frame, gps_frame;
-  bool commissioned{}, enable_blade{}, blade_reversible{}, motor_temperature_required{};
+  bool commissioned{}, enable_blade{}, blade_reversible{}, motor_temperature_required{}, motor_temperature_available{};
   bool enable_gps{}, enable_bms{}, enable_input{}, gps_absolute{}, gps_datum_set{}, gps_nmea{};
   double wheel_distance{}, ticks_per_meter{}, linear_per_duty{}, angular_per_duty{}, blade_target{};
   double battery_low{}, battery_full{}, battery_critical_low{}, battery_critical_high{}, dock_voltage{}, motor_hot{}, motor_cold{};
@@ -72,7 +73,7 @@ class Channels {
   std::vector<rclcpp::Node::SharedPtr> nodes() const;
   void refresh_metadata();
   void heartbeat(bool clear, bool incompatible);
-  void send_target(Target target);
+  bool send_target(Target target);
 
  private:
   struct Impl;

@@ -196,11 +196,17 @@ class Supervisor final {
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
       msg.dock_contact = config_.dock_voltage > 0 && contact.value > config_.dock_voltage;
       msg.charging = charging(sample.power, now);
+      const bool contact_known_during_failure = v1 || !charger_failure_reported(sample.power) ||
+          (power_sample && std::isfinite(sample.power.contact_adc) && sample.power.contact_adc >= 0.0);
       msg.rain = fresh(sample.rain_time, now, 1500ms) && sample.rain;
       msg.battery_low = battery_condition.low;
       msg.battery_full = battery_condition.full;
+      // The pinned YFR4 driver has no motor temperature reading. Its default
+      // zero reaches the host through the shared V2 mower service.
+      const bool temperature_supported =
+          config_.motor_temperature_available && (v1 || sample.robot_variant != "YardForce-V4");
       const auto temperature = heat_.update(sample.motor_temperature,
-          msg.online && sample.blade_ok ? sample.motor_temperature_time : Clock::time_point{}, now,
+          msg.online && sample.blade_ok && temperature_supported ? sample.motor_temperature_time : Clock::time_point{}, now,
           config_.motor_hot, config_.motor_cold, std::chrono::milliseconds(config_.motor_temperature_timeout_ms));
       msg.motor_hot = heat_.hot();
 
@@ -215,6 +221,7 @@ class Supervisor final {
         authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
             emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
             wheel_feedback, blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
+                contact_known_during_failure &&
                 (!config_.motor_temperature_required || temperature.has_value()),
             sample.emergency_time}, now);
         msg.session_id = authority_.session();
@@ -239,10 +246,16 @@ class Supervisor final {
         next_heartbeat = now + 500ms;
       }
       last_clear_ = clear;
-      if (!target.blade) blade_direction_.idle();
-      else if (msg.blade_reversible)
-        target.blade = blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now);
-      channels_.send_target(target);
+      if (msg.blade_reversible) {
+        if (blade_session_ != msg.session_id) {
+          blade_session_ = msg.session_id;
+          blade_direction_.reset();
+        }
+        if (target.blade)
+          target.blade = blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now);
+      }
+      const bool sent = channels_.send_target(target);
+      if (msg.blade_reversible) blade_direction_.observe_output(target, sent, sample.rpm_time, Clock::now());
       status_->publish(msg);
       if (now >= next_telemetry) {
         HardwareTelemetry telemetry;
@@ -251,6 +264,7 @@ class Supervisor final {
         telemetry.left_esc = esc_telemetry(sample, 0, now, linked && sample.claimed[DIFF_DRIVE]);
         telemetry.right_esc = esc_telemetry(sample, 1, now, linked && sample.claimed[DIFF_DRIVE]);
         telemetry.mower_esc = esc_telemetry(sample, 2, now, linked && sample.claimed[MOWER]);
+        if (!temperature_supported) telemetry.mower_esc.temperature_motor = NAN;
         telemetry.charger = charger_telemetry(sample.power, linked && sample.claimed[POWER] && power_sample);
         telemetry.bms = bms_telemetry(sample, now, linked && sample.claimed[BMS]);
         telemetry_->publish(telemetry);
@@ -315,7 +329,16 @@ class Supervisor final {
     add("battery voltage critical", battery_condition.critical ? "true" : "false");
     add("dock contact voltage", valid_voltage(contact.value) ? std::to_string(contact.value) : "unknown");
     add("dock contact voltage source", power_source_name(contact.source));
+    add("charger status", sample.power.charging_status.empty() ? "unknown" : sample.power.charging_status);
     array.status.push_back(std::move(msg));
+    if (config_.enable_gps && !config_.has_firmware_fix_epoch()) {
+      diagnostic_msgs::msg::DiagnosticStatus gnss;
+      gnss.level = gnss.WARN;
+      gnss.name = "OpenMower firmware GNSS";
+      gnss.hardware_id = sample.robot_variant;
+      gnss.message = "V2_NMEA_FIX_EPOCH_UNAVAILABLE: the firmware does not identify fresh NMEA position measurements";
+      array.status.push_back(std::move(gnss));
+    }
     diagnostics_->publish(array);
   }
 
@@ -334,6 +357,7 @@ class Supervisor final {
   std::string last_fault_, last_command_session_;
   int64_t last_command_stamp_{};
   BladeDirectionGuard blade_direction_;
+  std::string blade_session_;
   rclcpp::Publisher<HardwareStatus>::SharedPtr status_;
   rclcpp::Publisher<HardwareTelemetry>::SharedPtr telemetry_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;

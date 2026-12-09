@@ -349,11 +349,11 @@ def native_bridge_settings(config):
     for label, src in (("left", "left_xesc"), ("right", "right_xesc"), ("blade", "mower_xesc")):
         esc = drive.get(src, {})
         kind = esc.get("xesc_type", "xesc_mini")
-        keys = {"serial_port", "xesc_type", "max_duty", "reverse", "motor_pole_pairs"}
+        keys = {"serial_port", "xesc_type", "max_duty", "reverse", "motor_pole_pairs", "has_motor_temp"}
         if kind in ("xesc_2040", "xesc_yfr4"):
             keys.update(("motor_current_limit", "min_pcb_temp", "max_pcb_temp"))
         if kind == "xesc_2040":
-            keys.update(("acceleration", "has_motor_temp", "min_motor_temp", "max_motor_temp"))
+            keys.update(("acceleration", "min_motor_temp", "max_motor_temp"))
             keys.update(f"hall_table_{i}" for i in range(8))
         for key in sorted(keys & esc.keys()):
             native_key = {"serial_port": "port", "xesc_type": "type"}.get(key, key)

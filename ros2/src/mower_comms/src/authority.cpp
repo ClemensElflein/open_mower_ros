@@ -10,16 +10,38 @@
 #include <system_error>
 
 namespace mower_comms {
-bool BladeDirectionGuard::allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) {
-  if (direction_ == reverse) {
-    idle();
-    return true;
+namespace {
+// The V2 firmware sends the last ESC reading every 500 ms and can retain it for
+// one second. Allow for the host's 250 ms peer projection bound, plus 250 ms
+// for command delivery and scheduling before treating a report as post-neutral.
+constexpr auto neutral_evidence_delay = 1500ms;
+constexpr auto command_continuity = 250ms;
+constexpr auto blade_sample_max_age = 1500ms;
+}  // namespace
+
+bool BladeDirectionGuard::allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) const {
+  if (direction_ == reverse) return true;
+  return neutral_since_ != Clock::time_point{} && now >= last_neutral_ && now - last_neutral_ < command_continuity &&
+      rpm_time > neutral_since_ + neutral_evidence_delay && rpm_time > before_neutral_rpm_ &&
+      rpm_time <= now && now - rpm_time < blade_sample_max_age && std::isfinite(rpm) && std::abs(rpm) < 1.0;
+}
+
+void BladeDirectionGuard::observe_output(const Target& target, bool sent, Clock::time_point rpm_time, Clock::time_point sent_at) {
+  if (target.blade && sent) direction_ = target.reverse_blade;
+  if (target.blade || !sent) {
+    neutral_since_ = last_neutral_ = {};
+    return;
   }
-  if (pending_since_ == Clock::time_point{}) pending_since_ = now;
-  if (rpm_time < pending_since_ + 300ms || !std::isfinite(rpm) || std::abs(rpm) >= 1.0) return false;
-  direction_ = reverse;
-  idle();
-  return true;
+  if (neutral_since_ == Clock::time_point{} || sent_at - last_neutral_ >= command_continuity) {
+    neutral_since_ = sent_at;
+    before_neutral_rpm_ = rpm_time;
+  }
+  last_neutral_ = sent_at;
+}
+
+void BladeDirectionGuard::reset() {
+  direction_.reset();
+  neutral_since_ = last_neutral_ = before_neutral_rpm_ = {};
 }
 
 std::optional<bool> TemperatureGuard::update(double temperature, Clock::time_point sample, Clock::time_point now,

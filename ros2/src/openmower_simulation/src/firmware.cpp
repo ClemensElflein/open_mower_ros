@@ -11,9 +11,12 @@
 #include <MetaServiceBase.hpp>
 #include <MowerServiceBase.hpp>
 #include <PowerServiceBase.hpp>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -122,6 +125,7 @@ class Power : public PowerServiceBase {
  public:
   explicit Power(Plant& p) : PowerServiceBase(ids::POWER), plant_(p) {
   }
+  void set_comms_error(bool failed) { comms_error_.store(failed); }
 
  private:
   void OnChargingAllowedChanged(const uint8_t& v) override {
@@ -130,16 +134,24 @@ class Power : public PowerServiceBase {
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
-    std::string_view state = s.charging ? "Charging" : "Idle";
+    const bool fault = comms_error_.load();
+    std::string_view state = fault ? "Comms Error" : s.charging ? "Charging" : "Idle";
     StartTransaction();
     SendChargeVoltage(s.contact ? 32. : 0.);
     SendChargeCurrent(s.charging ? 2. : 0.);
     SendBatteryVoltage(s.battery);
     SendChargerEnabled(s.charging);
     SendChargingStatus(state.data(), state.size());
+    if (fault) {
+      // The pinned service retains charger fields on failure and keeps
+      // sending the independent measurements from the board.
+      SendBatteryVoltageADC(s.battery);
+      SendDCDCInputCurrent(0.35F);
+    }
     CommitTransaction();
   }
   Plant& plant_;
+  std::atomic<bool> comms_error_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 100'000, XBOT_FUNCTION_FOR_METHOD(Power, &Power::tick, this)};
 };
 class Gyro : public ImuServiceBase {
@@ -159,13 +171,25 @@ class Gyro : public ImuServiceBase {
 };
 class Gps : public GpsServiceBase {
  public:
-  explicit Gps(Plant& p) : GpsServiceBase(ids::GPS), plant_(p) {
-  }
+  Gps(Plant& p, bool nmea_ancillary)
+      : GpsServiceBase(ids::GPS), plant_(p), nmea_ancillary_(nmea_ancillary) {}
 
  private:
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
+    if (nmea_ancillary_) {
+      // After a GGA, the physical NMEA driver can keep sending that position
+      // and its FIX flag from later GSA/GST callbacks, even after fix loss.
+      if (s.gps) nmea_position_ = {s.x, s.y, 0.0};
+      StartTransaction();
+      SendPosition(nmea_position_.data(), nmea_position_.size());
+      SendPositionHorizontalAccuracy(0.02);
+      SendPositionVerticalAccuracy(0.03);
+      SendFixType("FIX", 3);
+      CommitTransaction();
+      return;
+    }
     const std::string_view quality = s.gps ? "FIX" : "FLOAT";
     double xyz[3]{s.x, s.y, 0.}, v[3]{s.vx * std::cos(s.yaw), s.vx * std::sin(s.yaw), 0.};
     // Simulates a receiver with an absolute heading measurement. Vehicle heading is wire-format ENU radians.
@@ -180,6 +204,8 @@ class Gps : public GpsServiceBase {
     CommitTransaction();
   }
   Plant& plant_;
+  bool nmea_ancillary_;
+  std::array<double, 3> nmea_position_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 100'000, XBOT_FUNCTION_FOR_METHOD(Gps, &Gps::tick, this)};
 };
 }  // namespace
@@ -203,7 +229,7 @@ int main(int argc, char** argv) {
   Blade blade(plant);
   Power power(plant);
   Gyro gyro(plant);
-  Gps gps(plant);
+  Gps gps(plant, node->declare_parameter("emulate_nmea_ancillary", false));
   HighLevelServiceBase panel(ids::HIGH_LEVEL);
   meta.start();
   emergency.start();
@@ -215,6 +241,12 @@ int main(int argc, char** argv) {
   panel.start();
 
   openmower::sim::PlantIO io(*node, plant);
+  using Toggle = std_srvs::srv::SetBool;
+  auto charger_fault = node->create_service<Toggle>(
+      "simulation/charger_comms_error", [&power](const Toggle::Request::SharedPtr req, Toggle::Response::SharedPtr res) {
+        power.set_comms_error(req->data);
+        res->success = true;
+      });
   auto timer = node->create_wall_timer(std::chrono::milliseconds(20), [&] {
     const auto target = plant.step(0.02, Clock::now());
     io.publish(target, plant.snapshot());

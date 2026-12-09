@@ -169,6 +169,7 @@ def runtime(config, data_dir):
         )
     )
     comms["motor_temperature_required"] = drive.get("mower_xesc", {}).get("has_motor_temp", True)
+    comms["motor_temperature_available"] = comms["motor_temperature_required"]
     if power.get("battery_critical_voltage", -1) > 0:
         comms["battery_critical_low_voltage"] = float(power["battery_critical_voltage"])
     if power.get("battery_critical_high_voltage", -1) > 0:
