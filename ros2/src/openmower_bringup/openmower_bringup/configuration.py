@@ -1,4 +1,5 @@
 """Private, versioned mower settings and the ROS 1 import path."""
+
 import copy
 import fcntl
 import hashlib
@@ -44,7 +45,7 @@ def read_yaml(path):
     try:
         data = yaml.load(Path(path).read_text(), Loader=UniqueKeys)
     except yaml.YAMLError as exc:
-        mark = getattr(exc, 'problem_mark', None)
+        mark = getattr(exc, "problem_mark", None)
         line = f" at line {mark.line + 1}" if mark else ""
         raise ConfigError(f"Invalid YAML in {Path(path).name}{line}") from None
     return mapping({} if data is None else data, Path(path).name)
@@ -73,7 +74,7 @@ def atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, 'wb') as stream:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -110,13 +111,15 @@ def write_config(path, config, expected=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
-    with path.with_name('.' + path.name + '.lock').open('a') as lock:
+    with path.with_name("." + path.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = path.read_bytes() if path.exists() else None
         if current == body:
             return hashlib.sha256(body).hexdigest()
         if current is not None and hashlib.sha256(current).hexdigest() != expected:
-            raise ConfigError("Settings changed or already exist. Read the current revision before replacing them.")
+            raise ConfigError(
+                "Settings changed or already exist. Read the current revision before replacing them."
+            )
         if expected is not None and current is None:
             raise ConfigError("The settings to replace no longer exist.")
         atomic_write(path, body)
@@ -135,16 +138,20 @@ def literal_environment(path):
         if not words:
             continue
         if len(words) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*=.*", words[0]):
-            raise ConfigError(f"Line {n} needs a resolved environment export; shell scripts are never executed")
+            raise ConfigError(
+                f"Line {n} needs a resolved environment export; shell scripts are never executed"
+            )
         key, value = words[0].split("=", 1)
-        if any(c in value for c in ('$', '`', '\n')):
-            raise ConfigError(f"{key} uses an expression. Supply its resolved value in an environment export.")
+        if any(c in value for c in ("$", "`", "\n")):
+            raise ConfigError(
+                f"{key} uses an expression. Supply its resolved value in an environment export."
+            )
         env[key] = value
     return env
 
 
 def _nested(path, value):
-    for key in reversed(path.split('/')):
+    for key in reversed(path.split("/")):
         value = {key: value}
     return value
 
@@ -155,35 +162,41 @@ def _env_overlay(env, launch_path):
     group = ET.parse(launch_path).getroot().find("./group[@if]")
     if group is None:
         raise ConfigError("The installed legacy parameter mapping is missing")
-    for param in group.iter('param'):
-        path = param.get('name')
+    for param in group.iter("param"):
+        path = param.get("name")
         # These are the only conditional parameter families in the pinned
         # legacy launch. Read literal values without evaluating shell or XML code.
-        if path in ('ll/services/gps/tcp_host', 'll/services/gps/tcp_port') and env.get('OM_GPS_DEVICE_TYPE', 'serial') != 'tcp':
+        if (
+            path in ("ll/services/gps/tcp_host", "ll/services/gps/tcp_port")
+            and env.get("OM_GPS_DEVICE_TYPE", "serial") != "tcp"
+        ):
             continue
-        relative = env.get('OM_USE_RELATIVE_POSITION', 'false').lower() == 'true'
-        if path.startswith('ll/services/gps/datum_') and relative:
+        relative = env.get("OM_USE_RELATIVE_POSITION", "false").lower() == "true"
+        if path.startswith("ll/services/gps/datum_") and relative:
             continue
-        if path == 'll/services/gps/mode':
-            result = merge(result, _nested(path, 'relative' if relative else 'absolute'))
+        if path == "ll/services/gps/mode":
+            result = merge(result, _nested(path, "relative" if relative else "absolute"))
             continue
-        match = re.fullmatch(r'\$\((?:opt)?env (\w+)(?: (.*))?\)', param.get('value', ''))
+        match = re.fullmatch(r"\$\((?:opt)?env (\w+)(?: (.*))?\)", param.get("value", ""))
         if match:
             key, default = match.groups()
             value = env.get(key, default)
         else:
-            value = param.get('value', '')
-            if '$' in value:
+            value = param.get("value", "")
+            if "$" in value:
                 continue
-        if value is None or value == '':
+        if value is None or value == "":
             continue
-        if path.endswith(('password', 'username', 'mountpoint', 'tcp_host', 'hostname', 'serial_port')) or param.get('type') == 'string':
+        if (
+            path.endswith(("password", "username", "mountpoint", "tcp_host", "hostname", "serial_port"))
+            or param.get("type") == "string"
+        ):
             parsed = value
-        elif value.lower() in ('true', 'false'):
-            parsed = value.lower() == 'true'
-        elif re.fullmatch(r'[-+]?\d+', value):
+        elif value.lower() in ("true", "false"):
+            parsed = value.lower() == "true"
+        elif re.fullmatch(r"[-+]?\d+", value):
             parsed = int(value)
-        elif re.fullmatch(r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?', value):
+        elif re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", value):
             parsed = float(value)
         else:
             parsed = value
@@ -198,12 +211,12 @@ def _env_overlay(env, launch_path):
 def import_legacy(directory, model, profile, esc, stock, shell=None):
     directory, stock = Path(directory), Path(stock)
     for value in (model, esc):
-        if not re.fullmatch(r'[A-Za-z0-9_-]+', value):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
             raise ConfigError("Invalid model or ESC profile name")
     if profile not in ("v1", "v2"):
         raise ConfigError("Legacy imports require the installed firmware generation, v1 or v2")
     params = {}
-    model_dir = stock / 'params' / 'hardware_specific' / model
+    model_dir = stock / "params" / "hardware_specific" / model
     env = literal_environment(shell) if shell else {}
 
     def add(path, prefix=None):
@@ -211,39 +224,48 @@ def import_legacy(directory, model, profile, esc, stock, shell=None):
         overlay = read_yaml(path)
         params = merge(params, _nested(prefix, overlay) if prefix else overlay)
 
-    if model == 'CUSTOM' and not shell:
-        add(directory / 'custom_params.yaml')
+    if model == "CUSTOM" and not shell:
+        add(directory / "custom_params.yaml")
     else:
-        if shell or profile == 'v1':
-            add(stock / 'params' / 'openmower_defaults_v1.yaml')
-            if model != 'CUSTOM':
-                add(model_dir / 'comms_general_params.yaml', 'll')
-                add(model_dir / f'comms_{esc}_params.yaml', 'll/services/diff_drive')
-                add(model_dir / 'comms_gps_params.yaml', 'll/services/gps')
+        if shell or profile == "v1":
+            add(stock / "params" / "openmower_defaults_v1.yaml")
+            if model != "CUSTOM":
+                add(model_dir / "comms_general_params.yaml", "ll")
+                add(model_dir / f"comms_{esc}_params.yaml", "ll/services/diff_drive")
+                add(model_dir / "comms_gps_params.yaml", "ll/services/gps")
             else:
                 if env.get("OM_NO_COMMS", "").lower() != "true":
-                    add(directory / 'comms_params.yaml', 'll')
-                add(directory / 'gps_params.yaml', 'll/services/gps')
+                    add(directory / "comms_params.yaml", "ll")
+                add(directory / "gps_params.yaml", "ll/services/gps")
         if shell:
-            params = merge(params, _env_overlay(env, stock / '_params.launch'))
+            params = merge(params, _env_overlay(env, stock / "_params.launch"))
         else:
-            add(stock / 'params' / 'openmower_defaults_v2.yaml')
-            add(model_dir / 'params_v2.yaml')
-            add(directory / 'mower_params.yaml')
+            add(stock / "params" / "openmower_defaults_v2.yaml")
+            add(model_dir / "params_v2.yaml")
+            add(directory / "mower_params.yaml")
 
     gps = params.get("ll", {}).get("services", {}).get("gps", {})
-    if profile == 'v1' and (str(gps.get("mode", "")).lower() == "relative"
-                            or env.get("OM_USE_RELATIVE_POSITION", "").lower() == "true"):
+    if profile == "v1" and (
+        str(gps.get("mode", "")).lower() == "relative"
+        or env.get("OM_USE_RELATIVE_POSITION", "").lower() == "true"
+    ):
         raise ConfigError("V1 RELPOSNED was retired. Choose an absolute position source and import again.")
-    config = {"schema_version": 2, "hardware": {"profile": profile, "model": model},
-              "telemetry": {"level": "NONE"}, "parameters": params, "nodes": {}}
+    config = {
+        "schema_version": 2,
+        "hardware": {"profile": profile, "model": model},
+        "telemetry": {"level": "NONE"},
+        "parameters": params,
+        "nodes": {},
+    }
     planner = env.get("OM_PLANNER")
     if planner:
         config["legacy_planner"] = planner
         if planner != "slic3r":
             config["nodes"]["coverage"] = {"provider_action": "coverage/providers/legacy"}
-            config["nodes"]["legacy_provider"] = {"legacy_service": "slic3r_coverage_planner/plan_path",
-                                                   "legacy_provider_name": planner}
+            config["nodes"]["legacy_provider"] = {
+                "legacy_service": "slic3r_coverage_planner/plan_path",
+                "legacy_provider_name": planner,
+            }
     if env:
         config["legacy_environment"] = env
     return validate(config)
@@ -255,47 +277,76 @@ def native_bridge_settings(config):
     services = ll.get("services", {})
     drive = services.get("diff_drive", {})
     gps = services.get("gps", {})
-    result = {"board_port": ll.get("ll_serial_port"), "wheel_distance_m": drive.get("wheel_distance_m"),
-              "wheel_ticks_per_m": drive.get("ticks_per_m"), "commissioned": config["hardware"].get("commissioned", False)}
+    result = {
+        "board_port": ll.get("ll_serial_port"),
+        "wheel_distance_m": drive.get("wheel_distance_m"),
+        "wheel_ticks_per_m": drive.get("ticks_per_m"),
+        "commissioned": config["hardware"].get("commissioned", False),
+    }
     if gps.get("device_type") == "tcp":
         host = gps.get("tcp_host", "127.0.0.1")
         try:
             port = int(gps.get("tcp_port", 2102))
         except (ValueError, TypeError):
             raise ConfigError("The V1 GPS TCP port must be an integer") from None
-        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', host) or not 1 <= port <= 65535:
+        if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", host) or not 1 <= port <= 65535:
             raise ConfigError("The V1 GPS needs a valid TCP host and port")
-        result['gps_port'] = f'tcp://{host}:{port}'
+        result["gps_port"] = f"tcp://{host}:{port}"
     elif gps.get("serial_port"):
-        result.update(gps_port=gps["serial_port"], gps_baudrate=gps.get("baud_rate", gps.get("baudrate", 921600)))
+        result.update(
+            gps_port=gps["serial_port"], gps_baudrate=gps.get("baud_rate", gps.get("baudrate", 921600))
+        )
     for label, src in (("left", "left_xesc"), ("right", "right_xesc"), ("blade", "mower_xesc")):
         esc = drive.get(src, {})
-        kind = esc.get('xesc_type', 'xesc_mini')
-        keys = {'serial_port', 'xesc_type', 'max_duty', 'reverse', 'motor_pole_pairs'}
-        if kind in ('xesc_2040', 'xesc_yfr4'):
-            keys.update(('motor_current_limit', 'min_pcb_temp', 'max_pcb_temp'))
-        if kind == 'xesc_2040':
-            keys.update(('acceleration', 'has_motor_temp', 'min_motor_temp', 'max_motor_temp'))
-            keys.update(f'hall_table_{i}' for i in range(8))
+        kind = esc.get("xesc_type", "xesc_mini")
+        keys = {"serial_port", "xesc_type", "max_duty", "reverse", "motor_pole_pairs"}
+        if kind in ("xesc_2040", "xesc_yfr4"):
+            keys.update(("motor_current_limit", "min_pcb_temp", "max_pcb_temp"))
+        if kind == "xesc_2040":
+            keys.update(("acceleration", "has_motor_temp", "min_motor_temp", "max_motor_temp"))
+            keys.update(f"hall_table_{i}" for i in range(8))
         for key in sorted(keys & esc.keys()):
             native_key = {"serial_port": "port", "xesc_type": "type"}.get(key, key)
             result[label + "." + native_key] = esc[key]
-    sound, power = services.get('sound', {}), services.get('power', {})
+    sound, power = services.get("sound", {}), services.get("power", {})
     logic = config["parameters"].get("mower_logic", {})
     sources = (
-        (sound, {'dfp_is_5v': 'board.dfp_is_5v', 'background_sounds': 'board.background_sounds',
-                 'language': 'board.language', 'volume': 'board.volume'}),
-        (power, {'battery_empty_voltage': 'board.v_battery_empty', 'battery_full_voltage': 'board.v_battery_full',
-                 'battery_critical_voltage': 'battery_low_voltage', 'battery_critical_high_voltage': 'board.v_battery_cutoff',
-                 'charge_critical_high_voltage': 'board.v_charge_cutoff', 'charge_critical_high_current': 'board.i_charge_cutoff'}),
-        (logic, {'ignore_charging_current': 'board.ignore_charging_current', 'cu_rain_threshold': 'board.rain_threshold',
-                 'emergency_lift_period': 'board.lift_period', 'emergency_tilt_period': 'board.tilt_period',
-                 'shutdown_esc_max_pitch': 'board.shutdown_esc_max_pitch', 'emergency_input_config': 'board.hall_inputs'}),
+        (
+            sound,
+            {
+                "dfp_is_5v": "board.dfp_is_5v",
+                "background_sounds": "board.background_sounds",
+                "language": "board.language",
+                "volume": "board.volume",
+            },
+        ),
+        (
+            power,
+            {
+                "battery_empty_voltage": "board.v_battery_empty",
+                "battery_full_voltage": "board.v_battery_full",
+                "battery_critical_voltage": "battery_low_voltage",
+                "battery_critical_high_voltage": "board.v_battery_cutoff",
+                "charge_critical_high_voltage": "board.v_charge_cutoff",
+                "charge_critical_high_current": "board.i_charge_cutoff",
+            },
+        ),
+        (
+            logic,
+            {
+                "ignore_charging_current": "board.ignore_charging_current",
+                "cu_rain_threshold": "board.rain_threshold",
+                "emergency_lift_period": "board.lift_period",
+                "emergency_tilt_period": "board.tilt_period",
+                "shutdown_esc_max_pitch": "board.shutdown_esc_max_pitch",
+                "emergency_input_config": "board.hall_inputs",
+            },
+        ),
     )
     for source, names in sources:
         for key, native_key in names.items():
             val = source.get(key)
-            if val is not None and val != '' and not (isinstance(val, (float, int)) and val < 0):
+            if val is not None and val != "" and not (isinstance(val, (float, int)) and val < 0):
                 result[native_key] = val
     result.update(config["hardware"].get("bridge", {}))
     result["commissioned"] = config["hardware"].get("commissioned", False)
@@ -303,15 +354,19 @@ def native_bridge_settings(config):
     if not isinstance(result["enable_blade"], bool):
         raise ConfigError("mower_logic.enable_mower must be a YAML boolean")
     for k in ("board_port", "wheel_distance_m", "wheel_ticks_per_m", "left.port", "right.port"):
-        if result.get(k) in (None, ''):
+        if result.get(k) in (None, ""):
             raise ConfigError(f"V1 bridge setting {k} is missing")
     for k in ("wheel_distance_m", "wheel_ticks_per_m"):
         if not isinstance(result[k], (int, float)) or not math.isfinite(result[k]) or result[k] <= 0:
             raise ConfigError(f"V1 bridge setting {k} must be positive")
     lines = []
     for key, value in result.items():
-        if not re.fullmatch(r'[A-Za-z0-9_.]+', key) or isinstance(value, (dict, list)) or any(c in str(value) for c in '\n\r\x00'):
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_.]+", key)
+            or isinstance(value, (dict, list))
+            or any(c in str(value) for c in "\n\r\x00")
+        ):
             raise ConfigError("Invalid value in native bridge configuration")
         text = str(value).lower() if isinstance(value, bool) else str(value)
         lines.append(f"{key}={text}")
-    return '\n'.join(lines) + '\n'
+    return "\n".join(lines) + "\n"

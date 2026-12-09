@@ -1,4 +1,4 @@
-FROM ros:lyrical-ros-base
+FROM ros:lyrical-ros-base AS ros-runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build python3-pytest python3-yaml python3-pyproj \
@@ -19,3 +19,18 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && python3 -c "import site, pathlib; p=pathlib.Path(site.getsitepackages()[0]); p.mkdir(parents=True,exist_ok=True); p.joinpath('openmower-importer.pth').write_text(str(next(pathlib.Path('/opt/openmower/importer/lib').glob('python*/site-packages')))+'\n')" \
     && rm -rf /var/lib/apt/lists/*
 ENV PIP_FIND_LINKS=/opt/openmower/wheels PIP_NO_INDEX=1
+
+FROM rust:1.96-bookworm AS telemetry-build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+ENV CARGO_TARGET_DIR=/build CARGO_BUILD_JOBS=3
+COPY ros2/src/openmower_diagnostics/telemetry_codec /src/ohttp
+COPY ros2/src/openmower_diagnostics/low_codec /src/dap
+RUN cargo build --release --locked --manifest-path /src/ohttp/Cargo.toml \
+    && cargo test --release --locked --manifest-path /src/dap/Cargo.toml \
+    && cargo build --release --locked --manifest-path /src/dap/Cargo.toml
+
+FROM ros-runtime
+COPY --from=telemetry-build /build/release/openmower-telemetry-codec /usr/local/bin/
+COPY --from=telemetry-build /build/release/openmower-low-telemetry /usr/local/bin/
+ENV OPENMOWER_TEST_OHTTP_CODEC=/usr/local/bin/openmower-telemetry-codec \
+    OPENMOWER_TEST_LOW_CODEC=/usr/local/bin/openmower-low-telemetry

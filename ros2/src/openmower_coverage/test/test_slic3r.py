@@ -20,8 +20,10 @@ def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
     args = (worker, OUTLINE, [HOLE], settings, lambda: False, time.monotonic() + 10)
     plan = plan_slic3r(*args)
     assert len(plan) > 5
-    assert plan[0][0] == plan[0][-1]
-    assert plan[1][0] == plan[1][-1]
+    assert plan[0][1] and plan[1][1]
+    assert plan[0][0][0] == plan[0][0][-1]
+    assert plan[1][0][0] == plan[1][0][-1]
+    assert any(not is_outline for _, is_outline in plan)
     assert plan_slic3r(*args) == plan
-    for path in plan:
+    for path, _ in plan:
         validate_path(samples(sample_line(path)), Polygon(OUTLINE, [HOLE]), settings.clearance, 1, settings)

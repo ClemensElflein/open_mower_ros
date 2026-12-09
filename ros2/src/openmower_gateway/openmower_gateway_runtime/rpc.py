@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from openmower_gateway.msg import RpcRequest
 from openmower_interfaces.srv import SaveMap
 
+from .owner import OWNER_METHODS, PRIVATE_WRITES
 from .wire import MAX_PACKET, RpcError, decode, encode, parse_rpc
 
 LEASE = 15
 RPC_TIMEOUT = 5.0
 MAX_PENDING = 32
 METHOD_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\Z')
-RESERVED = ('meta.', 'ext.', 'mission.', 'map.', 'rpc.', 'diagnostics.', 'telemetry.')
+RESERVED = ('meta.', 'ext.', 'mission.', 'map.', 'rpc.', 'diagnostics.', 'telemetry.', 'params.')
 
 
 @dataclass
@@ -42,6 +43,12 @@ class Rpc:
             'position.history': self.positions, 'position.history.list': self.jobs,
             'position.history.delete': self.delete_positions, 'logs.recent': self.logs,
         }
+        if gateway.heatmaps.publishers:
+            self.methods['heatmap.get'] = gateway.heatmaps.get
+        if gateway.owner.settings:
+            self.methods['params.set'] = partial(gateway.owner.request, 'params.set')
+        self.owner_methods = {name: partial(gateway.owner.request, name) for name in OWNER_METHODS
+                              if (gateway.owner.privacy if name.startswith('telemetry.') else gateway.owner.settings)}
         self.mutations = {'mission.command', 'map.replace', 'events.history.delete',
                           'position.history.delete'}
         if gateway.simulation is not None:
@@ -97,17 +104,27 @@ class Rpc:
             params = request.get('params', {})
             if not isinstance(params, (dict, list)):
                 raise RpcError(-32602, 'Params must be an object or array')
-            provider = self.provider(method)
-            handler = self.methods.get(method)
+            private = packet.topic == 'owner/rpc/request'
+            if private and not (packet.source.local and packet.source.owner_enabled):
+                return
+            if private and (packet.retained or packet.duplicate):
+                raise RpcError(-32003, 'Retained or replayed owner requests are rejected')
+            provider = None if private else self.provider(method)
+            if private and method not in ('rpc.methods', 'rpc.ping'):
+                handler = self.owner_methods.get(method)
+            else:
+                handler = self.methods.get(method)
             if handler is None and provider is None:
                 raise RpcError(-32601, f'Method "{method[:96]}" not found')
-            if method in self.mutations or provider is not None:
+            if method in self.mutations or method in PRIVATE_WRITES or provider is not None:
                 if packet.source.read_only:
                     raise RpcError(-32002, 'Broker connection is read-only')
                 if packet.retained or packet.duplicate:
                     raise RpcError(-32003, 'Retained or replayed commands are rejected')
                 if not self.gateway.history.reserve(request_id):
                     raise RpcError(-32003, 'Request ID was already used or replay storage is full')
+            if method == 'params.set' and (not packet.source.local or packet.retained or packet.duplicate):
+                raise RpcError(-32002, 'Legacy settings previews require a live local request')
             if provider is not None:
                 self.forward(provider, method, params, packet, request_id)
             else:
@@ -139,7 +156,8 @@ class Rpc:
         except (ValueError, OverflowError, RecursionError):
             payload = encode({'jsonrpc': '2.0', 'id': request_id,
                               'error': {'code': -32603, 'message': 'Invalid or oversized RPC response'}})
-        packet.source.publish('rpc/response', payload)
+        topic = 'owner/rpc/response' if packet.topic == 'owner/rpc/request' else 'rpc/response'
+        packet.source.publish(topic, payload)
 
     def call(self, client, request, done):
         if not client.service_is_ready() or len(self.pending) >= MAX_PENDING:
@@ -201,7 +219,11 @@ class Rpc:
 
     def list_methods(self, _params, packet, _request_id):
         names = set(self.methods)
+        if packet.topic == 'owner/rpc/request':
+            return sorted({'rpc.methods', 'rpc.ping', *self.owner_methods})
         if not packet.source.local:
+            names.discard('params.set')
+            names.discard('heatmap.get')
             names.discard('logs.recent')
             names.discard('diagnostics.get')
         if packet.source.read_only:

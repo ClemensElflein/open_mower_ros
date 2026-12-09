@@ -90,8 +90,14 @@ Polygon read_ring(bool is_hole) {
   return polygon;
 }
 
+struct PlannedPath {
+  Polyline line;
+  bool outline;
+};
+using PlannedPaths = std::vector<PlannedPath>;
+
 // Treat each loop as a separate cut. A transit controller must connect different loops.
-void add_group(const Polygons &group, bool obstacle, Point *last_point, Polylines &paths) {
+void add_group(const Polygons &group, bool obstacle, Point *last_point, PlannedPaths &paths) {
   for (const auto &polygon : group) {
     Polyline line = polygon.split_at_first_point();
     if (last_point != nullptr && line.points.size() > 2) {
@@ -104,12 +110,12 @@ void add_group(const Polygons &group, bool obstacle, Point *last_point, Polyline
       if (last_point != nullptr) {
         *last_point = line.points.back();
       }
-      paths.push_back(std::move(line));
+      paths.push_back({std::move(line), true});
     }
   }
 }
 
-void plan(const ExPolygon &area, const Settings &settings, Polylines &paths) {
+void plan(const ExPolygon &area, const Settings &settings, PlannedPaths &paths) {
   Polygons last = area;
   Polygons inner = last;
   const int count = settings.outline_count;
@@ -199,7 +205,9 @@ void plan(const ExPolygon &area, const Settings &settings, Polylines &paths) {
     fill->min_spacing = settings.spacing;
     fill->complete = false;
     fill->link_max_length = 0;
-    append_to(paths, fill->fill_surface(surface));
+    for (auto &line : fill->fill_surface(surface)) {
+      paths.push_back({std::move(line), false});
+    }
   }
 }
 }  // namespace
@@ -216,7 +224,7 @@ int main() {
         settings.overlap_count < 0 || settings.overlap_count > settings.outline_count || islands > 10'000) {
       throw std::invalid_argument("invalid Slic3r options");
     }
-    Polylines paths;
+    PlannedPaths paths;
     for (size_t i = 0; i < islands; ++i) {
       ExPolygon polygon(read_ring(false));
       size_t holes;
@@ -233,19 +241,19 @@ int main() {
     }
     size_t samples = 0;
     for (const auto &path : paths) {
-      samples += path.points.size();
+      samples += path.line.points.size();
       if (samples > 250'000) {
         throw std::invalid_argument("Slic3r sample limit exceeded");
       }
     }
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     for (auto &path : paths) {
-      path.remove_duplicate_points();
-      if (path.points.size() < 2) {
+      path.line.remove_duplicate_points();
+      if (path.line.points.size() < 2) {
         continue;
       }
-      std::cout << path.points.size();
-      for (const auto &point : path.points) {
+      std::cout << path.outline << ' ' << path.line.points.size();
+      for (const auto &point : path.line.points) {
         std::cout << ' ' << unscale(point.x) << ' ' << unscale(point.y);
       }
       std::cout << '\n';

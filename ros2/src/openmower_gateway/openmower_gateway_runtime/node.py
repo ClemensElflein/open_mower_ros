@@ -25,7 +25,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from sensor_msgs.msg import BatteryState
 from std_msgs.msg import String
 
+from .heatmap import Heatmaps
 from .history import History
+from .owner import OwnerConfig
 from .preview import Preview
 from .rpc import Rpc
 from .simulation import Simulation
@@ -85,13 +87,23 @@ class Gateway(Node):
         self.retained = {}
         self.broker_generation = {}
         self.last_state_report = 0.0
-        self.last_status = None
         self.last_events = {}
         self.active_plan = None
         self.recording_overlay = []
         self.external_overlay = []
+        local_owner = param('local_owner_rpc_enabled', False)
+        local_user = param('mqtt_username', '')
+        local_password = param('mqtt_password', '')
+        local_tls = param('mqtt_tls', False)
+        if local_owner and not local_user:
+            self.get_logger().warning('Owner RPC requires a named account on the local broker')
+            local_owner = False
         self.local = Broker(param('mqtt_host', '127.0.0.1'), param('mqtt_port', 1883),
-                            param('mqtt_prefix', ''), self.enqueue, local=True)
+                            param('mqtt_prefix', ''), self.enqueue, local=True,
+                            username=local_user, password=local_password, tls=local_tls,
+                            owner_enabled=local_owner)
+        self.owner = OwnerConfig(self, param('config_path', ''), param('data_dir', str(fallback / 'openmower')),
+                                 param('map_path', ''))
         self.brokers = [self.local]
         owner_host = param('external_mqtt_host', '')
         owner_port = param('external_mqtt_port', 1883)
@@ -114,7 +126,8 @@ class Gateway(Node):
         self.map_get = self.create_client(GetMap, 'map/get')
         self.map_save = self.create_client(SaveMap, 'map/save')
         self.provider_pub = self.create_publisher(RpcRequest, 'xbot/rpc/request', 20)
-        self.preview = Preview(self)
+        self.preview = Preview(self, param('preview_provider_action', 'coverage/providers/slic3r'))
+        self.heatmaps = Heatmaps(self, param('heatmap_sensor_ids', ''), LATCHED)
         self.simulation = Simulation(self) if param('simulation_enabled', False) else None
         self.rpc = Rpc(self)
         self.create_service(RegisterMethods, 'xbot/rpc/register', self.rpc.register)
@@ -139,12 +152,16 @@ class Gateway(Node):
         self.publish_json('version/json', {'version': self.version}, retained=True)
         self.publish('version', bson({'version': self.version}), retained=True, local_only=True)
         self.publish('version', encode({'version': self.version}), retained=True, owner_only=True)
-        self.publish_json('capabilities/json', {'rpc': 1, 'map:json': 1, 'mqtt:params': 1,
-                                               'events': 1, 'position': 1}, retained=True)
-        params = {}
-        if self.datum:
-            params = {f'/ll/services/gps/datum_{key}': value for key, value in self.datum.items()}
-        self.publish_json('params/json', params, retained=True)
+        capabilities = {'rpc': 1, 'map:json': 1, 'mqtt:params': 1, 'events': 1, 'position': 1}
+        if self.owner.settings:
+            capabilities['settings:preview'] = 1
+        self.publish('capabilities/json', encode(capabilities), retained=True, owner_only=True)
+        local_capabilities = dict(capabilities)
+        if self.local.owner_enabled and self.owner.privacy is not None:
+            local_capabilities['rpc:local-owner'] = 1
+            local_capabilities['telemetry:owner'] = 1
+        self.publish('capabilities/json', encode(local_capabilities), retained=True, local_only=True)
+        self.publish_parameters()
         self.sensor_info()
         self.event('BOOTED')
         if param('legacy_remote_enabled', False):
@@ -160,7 +177,23 @@ class Gateway(Node):
             self.remote.close()
         for broker in self.brokers:
             broker.close()
+        self.owner.close()
         self.history.close()
+
+    def publish_parameters(self):
+        params = {}
+        if self.datum:
+            params = {f'/ll/services/gps/datum_{key}': value for key, value in self.datum.items()}
+        try:
+            settings = self.owner.describe_settings()
+        except (ValueError, OSError, RecursionError):
+            settings = None
+        if settings is not None:
+            params.update(settings['values'])
+        self.publish_json('params/json', params, retained=True)
+        public_info = {key: value for key, value in settings.items() if key != 'revision'} if settings else None
+        self.publish('params/info/json', encode(public_info) if public_info else b'',
+                     retained=True, local_only=True)
 
     def enqueue(self, packet):
         try:
@@ -346,6 +379,7 @@ class Gateway(Node):
 
     def clear_map(self):
         self.map_document, self.map_revision = None, ''
+        self.heatmaps.set_map(None, '')
         for topic in ('map/json', 'map/bson'):
             self.publish(topic, b'', retained=True, local_only=topic.endswith('/bson'))
 
@@ -370,6 +404,7 @@ class Gateway(Node):
                     shown['datum'] = self.datum
                 self.publish_json('map/json', shown, retained=True)
                 self.legacy_bson('map', shown, retained=True)
+                self.heatmaps.set_map(doc, reply.revision)
                 self.map_document, self.map_revision = doc, reply.revision
             except (ValueError, KeyError, TypeError, RecursionError):
                 self.clear_map()
@@ -547,17 +582,22 @@ class Gateway(Node):
                 self.history.point(position['x'], position['y'], attributes)
             except sqlite3.Error:
                 self.get_logger().warning('Could not write position history', throttle_duration_sec=10)
+        numbers = {}
         if battery:
-            self.sensor('om_v_battery', battery.voltage)
-            self.sensor('om_charge_current', battery.current)
+            numbers.update(om_v_battery=battery.voltage, om_charge_current=battery.current)
             if percent >= 0:
-                self.sensor('battery_percentage', percent * 100)
+                numbers['battery_percentage'] = percent * 100
         if hardware:
             self.sensor('om_charge_state', 'Charging' if hardware.charging else 'Not charging')
             if hardware.blade_feedback_valid:
-                self.sensor('om_mow_motor_rpm', hardware.blade_rpm)
+                numbers['om_mow_motor_rpm'] = hardware.blade_rpm
         if fresh_position:
-            self.sensor('om_gps_accuracy', pose_view['pos_accuracy'])
+            numbers['om_gps_accuracy'] = pose_view['pos_accuracy']
+        for name, value in numbers.items():
+            self.sensor(name, value)
+            if fresh_position:
+                self.heatmaps.update(name, pose_view['x'], pose_view['y'], value)
+        self.heatmaps.publish()
         changes = {'STATE': {'state': state}, 'GPS': {'available': fresh_position},
                    'EMERGENCY': {'active': bool(legacy['emergency']), 'known': legacy['emergency_known']},
                    'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
@@ -570,16 +610,15 @@ class Gateway(Node):
                 self.event(kind, **detail, job_id=attributes['job_id'], session_id=attributes['session_id'])
                 self.last_events[kind] = value
         gateway_status = {
-            'schema_version': 1, 'availability': online, 'reason_code': availability,
+            'schema': 1, 'schema_version': 1, 'stamp_unix': time.time(),
+            'availability': online, 'reason_code': availability,
             'local_connected': self.local.connected,
             'owner_connected': len(self.brokers) > 1 and self.brokers[1].connected,
             'local_connection_issue': self.local.connection_issue,
             'owner_connection_issue': self.brokers[1].connection_issue if len(self.brokers) > 1 else '',
             'owner_read_only': len(self.brokers) > 1 and self.brokers[1].read_only,
         }
-        if self.last_status != gateway_status:
-            self.status.publish(String(data=encode(gateway_status)))
-            self.last_status = gateway_status
+        self.status.publish(String(data=encode(gateway_status)))
 
     def tick(self):
         now = time.monotonic()
@@ -591,6 +630,7 @@ class Gateway(Node):
                 self.stop_motion()
                 self.neutral_generation = None
         self.rpc.expire(now)
+        self.owner.tick()
         self.preview.expire(now)
         for _ in range(16):
             try:

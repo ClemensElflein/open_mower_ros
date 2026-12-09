@@ -14,6 +14,7 @@ import time
 
 from .full import MAX_REPORT_BYTES, decode_report
 from .local import read_limited, sync_directory
+from .low_policy import MAX_DAP_BYTES, WINDOW, low_deployment, packet_window
 from .privacy import SENDER_SOCKET, _https_address, deployment
 
 CODEC = '/usr/local/bin/openmower-telemetry-codec'
@@ -62,21 +63,41 @@ def post_oblivious(relay, ciphertext, timeout=4, tls=None):
 
 def send_ohttp(profile, report, *, codec=CODEC, post=post_oblivious):
     decode_report(report)
+    return _send_encapsulated(profile, report, 'client', {202}, codec, post)
+
+
+def send_dap_ohttp(profile, payload, *, codec=CODEC, post=post_oblivious, now=None):
+    raw_metric, separator, packet = payload.partition(b'\0')
+    if not separator or len(raw_metric) > 24 or len(packet) > MAX_DAP_BYTES:
+        return False
+    task = profile['tasks'].get(raw_metric.decode('ascii'))
+    if task is None:
+        return False
+    start = packet_window(packet)
+    now = time.time() if now is None else now
+    if not WINDOW <= now - start < 2 * WINDOW:
+        return False
+    receiver = profile['leader'].rstrip('/') + '/tasks/' + task['task'] + '/reports'
+    return _send_encapsulated({**profile, 'receiver': receiver}, packet, 'dap-client', {200, 201}, codec, post)
+
+
+def _send_encapsulated(profile, payload, operation, accepted, codec, post):
     receiver = _https_address(profile['receiver'])
     relay = _https_address(profile['relay'])
     if receiver.hostname == relay.hostname:
         return False
-    with subprocess.Popen([str(codec), 'client', profile['key_config'], receiver.netloc, receiver.path],
+    with subprocess.Popen([str(codec), operation, profile['key_config'], receiver.netloc, receiver.path],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env={'PATH': '/usr/bin:/bin'}) as process:
         try:
-            write_frame(process.stdin, report)
+            write_frame(process.stdin, payload)
             ciphertext = read_frame(process.stdout)
             answer = post(relay, ciphertext)
             if answer is None:
                 return False
             write_frame(process.stdin, answer)
-            return read_frame(process.stdout, 2) == b'\x00\xca' and process.wait(timeout=1) == 0
+            status = int.from_bytes(read_frame(process.stdout, 2), 'big')
+            return status in accepted and process.wait(timeout=1) == 0
         finally:
             if process.poll() is None:
                 process.kill()
@@ -164,7 +185,8 @@ class Outbox:
 def main():
     # systemd connects stdin and stdout to the private Unix socket. The service
     # sees one prepared report and deployment policy, with no mower config/data.
-    if not Path(CODEC).is_file() or not deployment():
+    full_profile, low_profile = deployment(), low_deployment(_https_address)
+    if not Path(CODEC).is_file() or not (full_profile or low_profile):
         return 2
     signal.alarm(12)
     try:
@@ -173,9 +195,12 @@ def main():
                 return 2
             with conn.makefile('rwb') as stream:
                 raw = read_frame(stream, MAX_REPORT_BYTES + 64)
-                profile = deployment()
-                accepted = (bool(profile) and raw[:64] == profile['revision'].encode('ascii') and
-                            send_ohttp(profile, raw[64:]))
+                revision, report = raw[:64], raw[64:]
+                accepted = False
+                if full_profile and revision == full_profile['revision'].encode('ascii'):
+                    accepted = send_ohttp(full_profile, report)
+                elif low_profile and revision == low_profile['revision'].encode('ascii'):
+                    accepted = send_dap_ohttp(low_profile, report)
                 stream.write(b'1' if accepted else b'0')
                 stream.flush()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException, RecursionError):

@@ -8,5 +8,8 @@
   <depend>geometry_msgs</depend><depend>tf2_ros</depend><depend>openmower_interfaces</depend>
   <depend>std_srvs</depend><depend>std_msgs</depend><depend>eigen</depend><depend>geographiclib</depend>
   <test_depend>rclpy</test_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

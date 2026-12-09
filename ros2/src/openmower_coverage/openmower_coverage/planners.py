@@ -76,12 +76,13 @@ def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
             raise ValueError(f'Slic3r failed: {error.strip()[:300]}')
     lines = []
     for line in output.splitlines():
-        point_count, *coordinates = line.split()
+        outline, point_count, *coordinates = line.split()
         n = int(point_count)
-        if n < 2 or n > MAX_SAMPLES or len(coordinates) != 2 * n or len(lines) >= MAX_SEGMENTS:
+        if (outline not in ('0', '1') or n < 2 or n > MAX_SAMPLES
+                or len(coordinates) != 2 * n or len(lines) >= MAX_SEGMENTS):
             raise ValueError('Slic3r returned an invalid polyline')
         values = list(map(float, coordinates))
-        lines.append(list(zip(values[::2], values[1::2])))
+        lines.append((list(zip(values[::2], values[1::2])), outline == '1'))
     return lines
 
 
@@ -116,7 +117,7 @@ def plan_example(outline, holes, settings, canceled, deadline):
             if index % 2:
                 points.reverse()
             if part.length >= 0.02:
-                lines.append(points)
+                lines.append((points, False))
                 if len(lines) > MAX_SEGMENTS:
                     raise ValueError('example provider segment count exceeds the supported limit')
     return lines

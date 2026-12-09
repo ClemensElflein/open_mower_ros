@@ -1,4 +1,5 @@
 """Private, verified backup and restore, independent of ROS and telemetry."""
+
 import hashlib
 import json
 import os
@@ -16,12 +17,12 @@ def _files(roots):
     for name, root in roots.items():
         if not root.is_dir():
             raise ConfigError(f"Missing {name} directory")
-        for path in sorted(root.rglob('*')):
-            if name == 'data' and path.relative_to(root).parts[0] in ('run', 'hardware-emergency'):
+        for path in sorted(root.rglob("*")):
+            if name == "data" and path.relative_to(root).parts[0] in ("run", "hardware-emergency"):
                 continue
             if path.is_symlink():
                 raise ConfigError(f"{name} contains a symlink. Back up its target explicitly.")
-            if path.is_dir() or path.name.endswith('.lock'):
+            if path.is_dir() or path.name.endswith(".lock"):
                 continue
             s = path.stat()
             if not stat.S_ISREG(s.st_mode):
@@ -41,8 +42,11 @@ def _copy(source, target):
 def backup(config_dir, data_dir, destination):
     roots = {"config": Path(config_dir).resolve(), "data": Path(data_dir).resolve()}
     out = Path(destination).resolve()
-    if (any(out.is_relative_to(r) for r in roots.values()) or roots["config"].is_relative_to(roots["data"])
-            or roots["data"].is_relative_to(roots["config"])):
+    if (
+        any(out.is_relative_to(r) for r in roots.values())
+        or roots["config"].is_relative_to(roots["data"])
+        or roots["data"].is_relative_to(roots["config"])
+    ):
         raise ConfigError("Use separate config and data directories and a backup path outside both")
     if out.exists():
         raise ConfigError("Choose a new backup filename")
@@ -52,14 +56,14 @@ def backup(config_dir, data_dir, destination):
     os.close(fd)
     try:
         hashes = {}
-        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, (path, *_) in before.items():
-                with path.open('rb') as src, archive.open(name, 'w', force_zip64=True) as dst:
+                with path.open("rb") as src, archive.open(name, "w", force_zip64=True) as dst:
                     hashes[name] = _copy(src, dst)
             if _files(roots) != before:
                 raise ConfigError("Data changed during backup. Stop the application and retry.")
-            archive.writestr('manifest.json', json.dumps({"version": 1, "sha256": hashes}, sort_keys=True))
-        with open(tmp, 'rb') as f:
+            archive.writestr("manifest.json", json.dumps({"version": 1, "sha256": hashes}, sort_keys=True))
+        with open(tmp, "rb") as f:
             os.fsync(f.fileno())
         os.link(tmp, out)
         fsync_directory(out.parent)
@@ -76,22 +80,26 @@ def restore(archive_path, destination):
     try:
         with zipfile.ZipFile(archive_path) as archive:
             names = archive.namelist()
-            if len(names) != len(set(names)) or 'manifest.json' not in names:
+            if len(names) != len(set(names)) or "manifest.json" not in names:
                 raise ConfigError("Incomplete or ambiguous backup manifest")
-            manifest = json.loads(archive.read('manifest.json'))
-            hashes = manifest.get('sha256', {})
-            if manifest.get('version') != 1 or set(names) != set(hashes) | {'manifest.json'}:
+            manifest = json.loads(archive.read("manifest.json"))
+            hashes = manifest.get("sha256", {})
+            if manifest.get("version") != 1 or set(names) != set(hashes) | {"manifest.json"}:
                 raise ConfigError("Backup contents disagree with the manifest")
-            for base in ('config', 'data'):
+            for base in ("config", "data"):
                 (temp / base).mkdir(mode=0o700)
             for name, expected in hashes.items():
                 path = PurePosixPath(name)
-                if (len(path.parts) < 2 or path.parts[0] not in ('config', 'data')
-                        or '..' in path.parts or path.as_posix() != name):
+                if (
+                    len(path.parts) < 2
+                    or path.parts[0] not in ("config", "data")
+                    or ".." in path.parts
+                    or path.as_posix() != name
+                ):
                     raise ConfigError("Invalid backup member path")
                 dest = temp / path
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(name) as src, dest.open('xb') as dst:
+                with archive.open(name) as src, dest.open("xb") as dst:
                     if _copy(src, dst) != expected:
                         raise ConfigError("A restored file failed its checksum")
                     os.fchmod(dst.fileno(), 0o600)

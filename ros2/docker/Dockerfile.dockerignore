@@ -1,0 +1,12 @@
+**
+!ros2/
+!ros2/src/
+!ros2/src/openmower_diagnostics/
+!ros2/src/openmower_diagnostics/low_codec/
+!ros2/src/openmower_diagnostics/low_codec/Cargo.*
+!ros2/src/openmower_diagnostics/low_codec/src/
+!ros2/src/openmower_diagnostics/low_codec/src/**
+!ros2/src/openmower_diagnostics/telemetry_codec/
+!ros2/src/openmower_diagnostics/telemetry_codec/Cargo.*
+!ros2/src/openmower_diagnostics/telemetry_codec/src/
+!ros2/src/openmower_diagnostics/telemetry_codec/src/**

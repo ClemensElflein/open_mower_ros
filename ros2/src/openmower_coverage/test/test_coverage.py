@@ -40,7 +40,8 @@ def test_example_clips_rotate_and_spacing_and_keeps_stable_samples():
     assert len(plan) > 10
     assert stable_id(plan_example(*args)) == stable_id(plan)
     cut = Polygon(OUTLINE, [HOLE])
-    for path in plan:
+    for path, is_outline in plan:
+        assert not is_outline
         validate_path(samples(sample_line(path)), cut, SETTINGS.clearance, 1, SETTINGS)
     with pytest.raises(PlanCanceled):
         plan_example(OUTLINE, [], SETTINGS, lambda: True, time.monotonic() + 10)

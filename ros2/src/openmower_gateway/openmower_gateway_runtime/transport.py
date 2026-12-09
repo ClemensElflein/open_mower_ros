@@ -26,12 +26,13 @@ class Packet:
 
 class Broker:
     def __init__(self, host, port, prefix, ingress, *, local, username='', password='', tls=False,
-                 read_only=False):
+                 read_only=False, owner_enabled=False):
         if not host or not 1 <= port <= 65535 or any(value in prefix for value in ('\x00', '#', '+')):
             raise ValueError('Invalid MQTT host, port or topic prefix')
         self.prefix = prefix + '/' if prefix and not prefix.endswith('/') else prefix
         self.local = local
         self.read_only = read_only
+        self.owner_enabled = local and owner_enabled and not read_only
         self.connection_issue = "MQTT_DISCONNECTED"
         self.ingress = ingress
         self.generation = 0
@@ -39,6 +40,8 @@ class Broker:
         self.topics = {self.prefix + topic: topic for topic in (
             'action', '/action', 'teleop', '/teleop', 'rpc/request',
         )}
+        if self.owner_enabled:
+            self.topics[self.prefix + 'owner/rpc/request'] = 'owner/rpc/request'
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2, client_id=f'openmower-{uuid.uuid4().hex[:16]}',
             protocol=mqtt.MQTTv311 if read_only else mqtt.MQTTv5,
@@ -93,7 +96,7 @@ class Broker:
 
     def _message(self, _client, _userdata, message):
         topic = self.topics.get(message.topic)
-        limit = MAX_PACKET if topic == 'rpc/request' else 128
+        limit = MAX_PACKET if topic in ('rpc/request', 'owner/rpc/request') else 128
         if topic is not None and len(message.payload) <= limit:
             self.ingress(Packet(self, self.generation, topic, message.payload, time.monotonic(),
                                 message.retain, message.dup))

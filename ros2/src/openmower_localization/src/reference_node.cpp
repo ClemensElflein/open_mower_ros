@@ -1,25 +1,24 @@
 #include <GeographicLib/UTMUPS.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <limits>
+#include <memory>
 #include <nav_msgs/msg/odometry.hpp>
-#include <openmower_interfaces/msg/localization_status.hpp>
 #include <openmower_interfaces/msg/hardware_status.hpp>
-#include <std_msgs/msg/bool.hpp>
+#include <openmower_interfaces/msg/localization_status.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_srvs/srv/set_bool.hpp>
-#include <tf2_ros/transform_broadcaster.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <limits>
-#include <memory>
-#include <optional>
 #include <string>
+#include <tf2_ros/transform_broadcaster.hpp>
 #include <vector>
 
 #include "xbot_positioning_core.h"
@@ -40,7 +39,7 @@ struct Sample {
   Steady::time_point received{};
 };
 
-double seconds(const builtin_interfaces::msg::Time &time) {
+double seconds(const builtin_interfaces::msg::Time& time) {
   return rclcpp::Time(time).seconds();
 }
 
@@ -51,8 +50,8 @@ geometry_msgs::msg::Quaternion quaternion(double yaw) {
   return result;
 }
 
-TransformStamped transform(const std_msgs::msg::Header &header, const std::string &child,
-                           double x, double y, double yaw) {
+TransformStamped transform(const std_msgs::msg::Header& header, const std::string& child, double x, double y,
+                           double yaw) {
   TransformStamped t;
   t.header = header;
   t.child_frame_id = child;
@@ -84,40 +83,46 @@ class ReferenceNode : public rclcpp::Node {
     filter_.setAntennaOffset(offset_x_, offset_y_);
     const auto sensors = rclcpp::SensorDataQoS();
     const auto latched = rclcpp::QoS(1).reliable().transient_local();
-    permit_sub_ = create_subscription<std_msgs::msg::Bool>("localization/use_gnss", latched,
-        [this](const std_msgs::msg::Bool &msg) { set_gnss(msg.data); });
+    if (declare_parameter("comparison_inputs", false)) {
+      trial_fix_ = create_publisher<PoseWithCovarianceStamped>("localization/comparison/gnss_position", sensors);
+      trial_heading_ = create_publisher<PoseWithCovarianceStamped>("localization/comparison/gnss_heading", sensors);
+    }
+    permit_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "localization/use_gnss", latched, [this](const std_msgs::msg::Bool& msg) { set_gnss(msg.data); });
     hardware_sub_ = create_subscription<openmower_interfaces::msg::HardwareStatus>(
-        "hardware/status", sensors, [this](const openmower_interfaces::msg::HardwareStatus &msg) {
+        "hardware/status", sensors, [this](const openmower_interfaces::msg::HardwareStatus& msg) {
           if (!accept(hardware_, msg.header.stamp)) return;
           contact_ = msg.online && msg.charging && msg.dock_contact;
           if (!contact_) dock_aligned_ = false;
         });
-    dock_sub_ = create_subscription<PoseWithCovarianceStamped>("localization/dock_reference", latched,
-        [this](const PoseWithCovarianceStamped &msg) {
-          if (!contact_ || !fresh(hardware_,max_age_) || msg.header.frame_id != "map" || !accept(dock_ref_,msg.header.stamp)) return;
-          const auto &p = msg.pose.pose.position;
-          const auto &q = msg.pose.pose.orientation;
-          const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
-          if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(norm) || std::abs(norm-1) > 0.001) return;
-          const double yaw = std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));
+    dock_sub_ = create_subscription<PoseWithCovarianceStamped>(
+        "localization/dock_reference", latched, [this](const PoseWithCovarianceStamped& msg) {
+          if (!contact_ || !fresh(hardware_, max_age_) || msg.header.frame_id != "map" ||
+              !accept(dock_ref_, msg.header.stamp))
+            return;
+          const auto& p = msg.pose.pose.position;
+          const auto& q = msg.pose.pose.orientation;
+          const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+          if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(norm) || std::abs(norm - 1) > 0.001) return;
+          const double yaw = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
           if (std::abs(speed_) > 0.03 || std::abs(omega_) > 0.08) return;
-          filter_.setState(p.x,p.y,yaw,0,0);
+          filter_.setState(p.x, p.y, yaw, 0, 0);
           seeded_ = dock_aligned_ = true;
           heading_ = dock_ref_;
           travel_since_fix_ = 0;
           recovery_.reset();
-          last_x_=p.x+std::cos(yaw)*offset_x_-std::sin(yaw)*offset_y_;
-          last_y_=p.y+std::sin(yaw)*offset_x_+std::cos(yaw)*offset_y_;
+          last_x_ = p.x + std::cos(yaw) * offset_x_ - std::sin(yaw) * offset_y_;
+          last_y_ = p.y + std::sin(yaw) * offset_x_ + std::cos(yaw) * offset_y_;
         });
-    wheel_sub_ = create_subscription<TwistStamped>("hardware/twist", sensors, [this](const TwistStamped &msg) {
+    wheel_sub_ = create_subscription<TwistStamped>("hardware/twist", sensors, [this](const TwistStamped& msg) {
       const auto speed = msg.twist.linear.x;
       if (std::isfinite(speed) && std::abs(speed) <= max_speed_ && accept(wheel_, msg.header.stamp)) {
         if ((speed > 0) != (speed_ > 0) || std::abs(speed) < 0.03) baseline_.reset();
         speed_ = speed;
       }
     });
-    imu_sub_ = create_subscription<Imu>("hardware/imu", sensors, [this](const Imu &msg) { imu(msg); });
-    fix_sub_ = create_subscription<NavSatFix>("hardware/fix", sensors, [this](const NavSatFix &msg) {
+    imu_sub_ = create_subscription<Imu>("hardware/imu", sensors, [this](const Imu& msg) { imu(msg); });
+    fix_sub_ = create_subscription<NavSatFix>("hardware/fix", sensors, [this](const NavSatFix& msg) {
       if (local_input_ || !gps_enabled_) return;
       if (zone_ < 0 || msg.status.status != sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX ||
           msg.position_covariance_type == NavSatFix::COVARIANCE_TYPE_UNKNOWN || !std::isfinite(msg.latitude) ||
@@ -130,7 +135,7 @@ class ReferenceNode : public rclcpp::Node {
       double x, y;
       try {
         GeographicLib::UTMUPS::Forward(msg.latitude, msg.longitude, z, north, x, y, zone_);
-      } catch (const GeographicLib::GeographicErr &) {
+      } catch (const GeographicLib::GeographicErr&) {
         invalidate_fix(msg.header.stamp);
         return;
       }
@@ -140,32 +145,35 @@ class ReferenceNode : public rclcpp::Node {
       }
       position(msg.header.stamp, x - east_, y - northing_, msg.position_covariance[0], msg.position_covariance[4]);
     });
-    local_sub_ = create_subscription<PoseWithCovarianceStamped>("hardware/gnss_local", sensors,
-        [this](const PoseWithCovarianceStamped &msg) {
+    local_sub_ = create_subscription<PoseWithCovarianceStamped>(
+        "hardware/gnss_local", sensors, [this](const PoseWithCovarianceStamped& msg) {
           if (!local_input_ || !gps_enabled_ || msg.header.frame_id != "map") return;
-          const auto &p = msg.pose.pose.position;
+          const auto& p = msg.pose.pose.position;
           if (!position(msg.header.stamp, p.x, p.y, msg.pose.covariance[0], msg.pose.covariance[7])) return;
-          const auto &q = msg.pose.pose.orientation;
-          const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+          const auto& q = msg.pose.pose.orientation;
+          const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
           const double var = msg.pose.covariance[35];
           if (var > 0 && var < 0.04 && std::abs(norm - 1) < 0.001) {
-            heading(std::atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z)), var, fix_);
+            heading(std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)), var, fix_);
           }
         });
-    velocity_sub_ = create_subscription<TwistWithCovarianceStamped>("hardware/gnss_velocity", sensors,
-        [this](const TwistWithCovarianceStamped &msg) {
-          if (!gps_enabled_ || msg.header.frame_id != "map" || !fresh(fix_, max_age_) || !fresh(wheel_, max_age_)) return;
-          const auto &v = msg.twist.twist.linear;
+    velocity_sub_ = create_subscription<TwistWithCovarianceStamped>(
+        "hardware/gnss_velocity", sensors, [this](const TwistWithCovarianceStamped& msg) {
+          if (!gps_enabled_ || msg.header.frame_id != "map" || !fresh(fix_, max_age_) || !fresh(wheel_, max_age_))
+            return;
+          const auto& v = msg.twist.twist.linear;
           const double var = std::max(msg.twist.covariance[0], msg.twist.covariance[7]);
-          if (var <= 0 || !std::isfinite(var) || !std::isfinite(v.x) || !std::isfinite(v.y)
-              || std::hypot(v.x,v.y) < std::max(0.1, 4*std::sqrt(var))
-              || std::abs(speed_) < 0.1 || std::abs(omega_) > 0.25 || !accept(velocity_, msg.header.stamp)) return;
-          heading(std::atan2(v.y,v.x) + (speed_ < 0 ? pi : 0), var/(v.x*v.x+v.y*v.y), velocity_);
+          if (var <= 0 || !std::isfinite(var) || !std::isfinite(v.x) || !std::isfinite(v.y) ||
+              std::hypot(v.x, v.y) < std::max(0.1, 4 * std::sqrt(var)) || std::abs(speed_) < 0.1 ||
+              std::abs(omega_) > 0.25 || !accept(velocity_, msg.header.stamp))
+            return;
+          heading(std::atan2(v.y, v.x) + (speed_ < 0 ? pi : 0), var / (v.x * v.x + v.y * v.y), velocity_);
         });
     pose_pub_ = create_publisher<PoseWithCovarianceStamped>("localization/pose", 5);
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 5);
     status_pub_ = create_publisher<Status>("localization/status", 5);
-    gate_ = create_service<std_srvs::srv::SetBool>("localization/enable_gnss",
+    gate_ = create_service<std_srvs::srv::SetBool>(
+        "localization/enable_gnss",
         [this](const std_srvs::srv::SetBool::Request::SharedPtr req, std_srvs::srv::SetBool::Response::SharedPtr res) {
           set_gnss(req->data);
           res->success = true;
@@ -175,27 +183,45 @@ class ReferenceNode : public rclcpp::Node {
 
  private:
   void set_gnss(bool enable) {
-    if (gps_enabled_ != enable) { fix_good_=false; baseline_.reset(); recovery_.reset(); }
-    gps_enabled_=enable;
+    if (gps_enabled_ != enable) {
+      fix_good_ = false;
+      baseline_.reset();
+      recovery_.reset();
+    }
+    gps_enabled_ = enable;
   }
-  bool fresh(const Sample &sample, double timeout) const {
+  bool fresh(const Sample& sample, double timeout) const {
     const double age = now().seconds() - sample.stamp;
     return sample.stamp >= 0 && age >= -0.02 && age <= timeout &&
-        std::chrono::duration<double>(Steady::now()-sample.received).count() <= timeout;
+           std::chrono::duration<double>(Steady::now() - sample.received).count() <= timeout;
   }
-  bool accept(Sample &sample, const builtin_interfaces::msg::Time &stamp) {
+  bool accept(Sample& sample, const builtin_interfaces::msg::Time& stamp) {
     Sample candidate{seconds(stamp), Steady::now()};
     if (candidate.stamp <= sample.stamp || !fresh(candidate, max_age_)) return false;
     sample = candidate;
     return true;
   }
-  void invalidate_fix(const builtin_interfaces::msg::Time &stamp) {
-    if (accept(last_fix_input_, stamp)) { fix_good_ = false; baseline_.reset(); recovery_.reset(); }
+  void invalidate_fix(const builtin_interfaces::msg::Time& stamp) {
+    if (accept(last_fix_input_, stamp)) {
+      fix_good_ = false;
+      baseline_.reset();
+      recovery_.reset();
+    }
   }
-  void heading(double yaw, double variance, const Sample &sample) {
+  void heading(double yaw, double variance, const Sample& sample) {
     if (!std::isfinite(yaw) || !std::isfinite(variance) || variance <= 0 || variance > 0.09) return;
+    if (trial_heading_) {
+      last_measured_yaw_ = yaw;
+      last_measured_yaw_stamp_ = sample.stamp;
+      PoseWithCovarianceStamped measured;
+      measured.header.frame_id = "map";
+      measured.header.stamp = rclcpp::Time(static_cast<int64_t>(sample.stamp * 1e9));
+      measured.pose.pose.orientation = quaternion(yaw);
+      measured.pose.covariance[35] = variance;
+      trial_heading_->publish(measured);
+    }
     const auto current = filter_.getState().theta();
-    const auto unwrapped = current + std::remainder(yaw-current, 2*pi);
+    const auto unwrapped = current + std::remainder(yaw - current, 2 * pi);
     if (heading_.stamp < 0) {
       const auto state = filter_.getState();
       filter_.setState(state.x_pos(), state.y_pos(), unwrapped, speed_, omega_);
@@ -204,17 +230,22 @@ class ReferenceNode : public rclcpp::Node {
     }
     heading_ = sample;
   }
-  struct Anchor { double x, y; };
-  struct Recovery { double x, y, stamp; unsigned count; };
+  struct Anchor {
+    double x, y;
+  };
+  struct Recovery {
+    double x, y, stamp;
+    unsigned count;
+  };
   // After an outage, require a cluster of fixes near the independent wheel/IMU
   // prediction. Repeated stationary outliers cannot move the map origin.
   bool reacquired(double x, double y, double stamp) {
     const auto& state = filter_.getState();
     const auto yaw = state.theta();
-    const auto predicted_x = state.x_pos() + std::cos(yaw)*offset_x_ - std::sin(yaw)*offset_y_;
-    const auto predicted_y = state.y_pos() + std::sin(yaw)*offset_x_ + std::cos(yaw)*offset_y_;
+    const auto predicted_x = state.x_pos() + std::cos(yaw) * offset_x_ - std::sin(yaw) * offset_y_;
+    const auto predicted_y = state.y_pos() + std::sin(yaw) * offset_x_ + std::cos(yaw) * offset_y_;
     if (!fresh(imu_, max_age_) || !fresh(wheel_, max_age_) ||
-        std::hypot(x-predicted_x,y-predicted_y) > 6*max_sigma_ + std::min(1.0,0.12*travel_since_fix_)) {
+        std::hypot(x - predicted_x, y - predicted_y) > 6 * max_sigma_ + std::min(1.0, 0.12 * travel_since_fix_)) {
       recovery_.reset();
       return false;
     }
@@ -222,81 +253,116 @@ class ReferenceNode : public rclcpp::Node {
     if (recovery_) {
       const auto elapsed = stamp - recovery_->stamp;
       if (elapsed > 0 && elapsed <= max_age_ &&
-          std::hypot(x-recovery_->x,y-recovery_->y) <= max_speed_*elapsed + 3*max_sigma_) {
+          std::hypot(x - recovery_->x, y - recovery_->y) <= max_speed_ * elapsed + 3 * max_sigma_) {
         count += recovery_->count;
       }
     }
-    recovery_ = Recovery{x,y,stamp,count};
+    recovery_ = Recovery{x, y, stamp, count};
     return count >= 3;
   }
-  bool position(const builtin_interfaces::msg::Time &stamp, double x, double y, double varx, double vary) {
+  bool position(const builtin_interfaces::msg::Time& stamp, double x, double y, double varx, double vary) {
     if (!accept(last_fix_input_, stamp)) return false;
     fix_good_ = false;
     const double variance = std::max(varx, vary);
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(varx) || !std::isfinite(vary) ||
-        varx <= 0 || vary <= 0 || variance > max_sigma_*max_sigma_) { baseline_.reset(); recovery_.reset(); return false; }
-    if (!seeded_) { filter_.setState(x-offset_x_, y-offset_y_, 0, speed_, omega_); seeded_=true; }
-    else {
-      const double gap = last_fix_input_.stamp-fix_.stamp;
-      if (fix_.stamp >= 0 && gap > max_age_ && !reacquired(x,y,last_fix_input_.stamp)) return false;
-      const double travel = gap > max_age_ ? travel_since_fix_ : max_speed_*std::max(0.0,gap);
-      if (std::hypot(x-last_x_, y-last_y_) > travel + 6*max_sigma_) { baseline_.reset(); return false; }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(varx) || !std::isfinite(vary) || varx <= 0 ||
+        vary <= 0 || variance > max_sigma_ * max_sigma_) {
+      baseline_.reset();
+      recovery_.reset();
+      return false;
     }
-    filter_.updatePosition(x,y,variance);
+    // Both estimators receive the measured GNSS observations before the
+    // reference filter rejects outliers or updates its state. A receiver on
+    // a lever arm needs independently observed yaw for the base measurement.
+    if (trial_fix_ && ((offset_x_ == 0 && offset_y_ == 0) ||
+                       (last_measured_yaw_stamp_ >= 0 && last_fix_input_.stamp - last_measured_yaw_stamp_ >= 0 &&
+                        last_fix_input_.stamp - last_measured_yaw_stamp_ < max_age_))) {
+      PoseWithCovarianceStamped measured;
+      measured.header.frame_id = "map";
+      measured.header.stamp = stamp;
+      const auto c = std::cos(last_measured_yaw_), s = std::sin(last_measured_yaw_);
+      measured.pose.pose.position.x = x - c * offset_x_ + s * offset_y_;
+      measured.pose.pose.position.y = y - s * offset_x_ - c * offset_y_;
+      measured.pose.pose.orientation.w = 1;
+      measured.pose.covariance[0] = varx;
+      measured.pose.covariance[7] = vary;
+      trial_fix_->publish(measured);
+    }
+    if (!seeded_) {
+      filter_.setState(x - offset_x_, y - offset_y_, 0, speed_, omega_);
+      seeded_ = true;
+    } else {
+      const double gap = last_fix_input_.stamp - fix_.stamp;
+      if (fix_.stamp >= 0 && gap > max_age_ && !reacquired(x, y, last_fix_input_.stamp)) return false;
+      const double travel = gap > max_age_ ? travel_since_fix_ : max_speed_ * std::max(0.0, gap);
+      if (std::hypot(x - last_x_, y - last_y_) > travel + 6 * max_sigma_) {
+        baseline_.reset();
+        return false;
+      }
+    }
+    filter_.updatePosition(x, y, variance);
     fix_ = last_fix_input_;
-    last_x_ = x; last_y_ = y;
+    last_x_ = x;
+    last_y_ = y;
     travel_since_fix_ = 0;
     recovery_.reset();
     fix_good_ = true;
     if (fresh(wheel_, max_age_) && std::abs(speed_) >= 0.1 && std::abs(omega_) <= 0.15) {
-      if (!baseline_) baseline_ = Anchor{x,y};
-      const double dx = x-baseline_->x, dy = y-baseline_->y;
-      const double d2 = dx*dx+dy*dy;
-      if (d2 >= std::max(min_baseline_*min_baseline_, 36*variance)) {
-        heading(std::atan2(dy,dx) + (speed_ < 0 ? pi : 0), 2*variance/d2, fix_);
-        baseline_ = Anchor{x,y};
+      if (!baseline_) baseline_ = Anchor{x, y};
+      const double dx = x - baseline_->x, dy = y - baseline_->y;
+      const double d2 = dx * dx + dy * dy;
+      if (d2 >= std::max(min_baseline_ * min_baseline_, 36 * variance)) {
+        heading(std::atan2(dy, dx) + (speed_ < 0 ? pi : 0), 2 * variance / d2, fix_);
+        baseline_ = Anchor{x, y};
       }
-    } else baseline_.reset();
+    } else
+      baseline_.reset();
     return true;
   }
-  void imu(const Imu &msg) {
+  void imu(const Imu& msg) {
     const double angular = msg.angular_velocity.z - gyro_bias_;
     if (!std::isfinite(angular) || std::abs(angular) > 12) return;
     const double prev = imu_.stamp;
     if (!accept(imu_, msg.header.stamp)) return;
     omega_ = angular;
-    const double dt = imu_.stamp-prev;
-    if (prev < 0 || dt <= 0 || dt > max_age_ || !fresh(wheel_, max_age_)) { baseline_.reset(); return; }
+    const double dt = imu_.stamp - prev;
+    if (prev < 0 || dt <= 0 || dt > max_age_ || !fresh(wheel_, max_age_)) {
+      baseline_.reset();
+      return;
+    }
     filter_.predict(speed_, angular, dt);
-    travel_since_fix_ += dt*(std::abs(speed_) + std::abs(angular)*std::hypot(offset_x_,offset_y_));
+    travel_since_fix_ += dt * (std::abs(speed_) + std::abs(angular) * std::hypot(offset_x_, offset_y_));
     filter_.updateSpeed(speed_, angular, 0.01);
-    ox_ += speed_*std::cos(oyaw_ + angular*dt/2)*dt;
-    oy_ += speed_*std::sin(oyaw_ + angular*dt/2)*dt;
-    oyaw_ += angular*dt;
+    ox_ += speed_ * std::cos(oyaw_ + angular * dt / 2) * dt;
+    oy_ += speed_ * std::sin(oyaw_ + angular * dt / 2) * dt;
+    oyaw_ += angular * dt;
     auto header = msg.header;
     header.frame_id = "odom";
     nav_msgs::msg::Odometry odom;
     odom.header = header;
     odom.child_frame_id = "base_link";
-    odom.pose.pose.position.x = ox_; odom.pose.pose.position.y = oy_;
+    odom.pose.pose.position.x = ox_;
+    odom.pose.pose.position.y = oy_;
     odom.pose.pose.orientation = quaternion(oyaw_);
-    odom.twist.twist.linear.x = speed_; odom.twist.twist.angular.z = angular;
+    odom.twist.twist.linear.x = speed_;
+    odom.twist.twist.angular.z = angular;
     odom_pub_->publish(odom);
     tf_.sendTransform(transform(header, "base_link", ox_, oy_, oyaw_));
     if (!seeded_) return;
-    const auto &state = filter_.getState();
+    const auto& state = filter_.getState();
     header.frame_id = "map";
     PoseWithCovarianceStamped pose;
     pose.header = header;
-    pose.pose.pose.position.x = state.x_pos(); pose.pose.pose.position.y = state.y_pos();
+    pose.pose.pose.position.x = state.x_pos();
+    pose.pose.pose.position.y = state.y_pos();
     pose.pose.pose.orientation = quaternion(state.theta());
-    const auto &cov = filter_.getCovariance();
+    const auto& cov = filter_.getCovariance();
     constexpr int axes[] = {0, 1, 5};
-    for (int i=0;i<3;i++) for (int j=0;j<3;j++) pose.pose.covariance[axes[i]*6+axes[j]] = cov(i,j);
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) pose.pose.covariance[axes[i] * 6 + axes[j]] = cov(i, j);
     pose_pub_->publish(pose);
-    const double angle = state.theta()-oyaw_;
-    tf_.sendTransform(transform(header, "odom", state.x_pos()-std::cos(angle)*ox_+std::sin(angle)*oy_,
-                                state.y_pos()-std::sin(angle)*ox_-std::cos(angle)*oy_, angle));
+    const double angle = state.theta() - oyaw_;
+    tf_.sendTransform(transform(header, "odom", state.x_pos() - std::cos(angle) * ox_ + std::sin(angle) * oy_,
+                                state.y_pos() - std::sin(angle) * ox_ - std::cos(angle) * oy_, angle));
   }
   void publish_status() {
     Status status;
@@ -304,26 +370,30 @@ class ReferenceNode : public rclcpp::Node {
     status.header.frame_id = "map";
     status.gnss_enabled = gps_enabled_;
     status.odometry_valid = fresh(wheel_, max_age_) && fresh(imu_, max_age_);
-    status.dock_pose_valid = dock_aligned_ && contact_ && fresh(hardware_,max_age_) && status.odometry_valid;
-    status.position_valid = gps_enabled_ && fix_good_ && fresh(fix_, max_age_) &&
-                            fresh(wheel_, max_age_) && fresh(imu_, max_age_);
+    status.dock_pose_valid = dock_aligned_ && contact_ && fresh(hardware_, max_age_) && status.odometry_valid;
+    status.position_valid =
+        gps_enabled_ && fix_good_ && fresh(fix_, max_age_) && fresh(wheel_, max_age_) && fresh(imu_, max_age_);
     status.heading_valid = status.dock_pose_valid || (status.position_valid && fresh(heading_, heading_age_));
-    if (!status.position_valid) status.fault_code = "POSITION_UNAVAILABLE";
-    else if (!status.heading_valid) status.fault_code = "HEADING_UNCONFIRMED";
+    if (!status.position_valid)
+      status.fault_code = "POSITION_UNAVAILABLE";
+    else if (!status.heading_valid)
+      status.fault_code = "HEADING_UNCONFIRMED";
     status_pub_->publish(status);
   }
 
   xbot::positioning::xbot_positioning_core filter_;
   tf2_ros::TransformBroadcaster tf_;
   double max_age_, max_sigma_, max_speed_, heading_age_, min_baseline_, offset_x_, offset_y_, gyro_bias_;
-  double east_=0, northing_=0, speed_=0, omega_=0, ox_=0, oy_=0, oyaw_=0, last_x_=0, last_y_=0;
-  bool north_=true, local_input_=false, gps_enabled_=true, fix_good_=false;
-  bool contact_=false, dock_aligned_=false, seeded_=false;
-  int zone_=-1;
+  double east_ = 0, northing_ = 0, speed_ = 0, omega_ = 0, ox_ = 0, oy_ = 0, oyaw_ = 0, last_x_ = 0, last_y_ = 0;
+  bool north_ = true, local_input_ = false, gps_enabled_ = true, fix_good_ = false;
+  bool contact_ = false, dock_aligned_ = false, seeded_ = false;
+  int zone_ = -1;
   Sample imu_, wheel_, last_fix_input_, fix_, heading_, velocity_, hardware_, dock_ref_;
   std::optional<Anchor> baseline_;
   double travel_since_fix_{};
   std::optional<Recovery> recovery_;
+  rclcpp::Publisher<PoseWithCovarianceStamped>::SharedPtr trial_fix_, trial_heading_;
+  double last_measured_yaw_{}, last_measured_yaw_stamp_{-1};
   rclcpp::Subscription<TwistStamped>::SharedPtr wheel_sub_;
   rclcpp::Subscription<Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr permit_sub_;
@@ -340,7 +410,7 @@ class ReferenceNode : public rclcpp::Node {
 };
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<ReferenceNode>());
   rclcpp::shutdown();

@@ -4,18 +4,25 @@ from contextlib import contextmanager
 import http.server
 import json
 import os
+import socket
 from pathlib import Path
 import ssl
 import subprocess
 import threading
+import time
 from urllib.parse import urlsplit
 
 import pytest
 
+from test_low import local_profile
+
 from openmower_diagnostics.full import make_report
 from openmower_diagnostics.local import json_bytes
-from openmower_diagnostics.receiver import LimitedGateway, Vault, handler
-from openmower_diagnostics.sender import OHTTP_REQUEST, OHTTP_RESPONSE, post_oblivious, send_ohttp
+from openmower_diagnostics.low import encode_contribution, upload_payload
+from openmower_diagnostics.low_policy import WINDOW
+from openmower_diagnostics.receiver import LimitedGateway
+from openmower_diagnostics.sender import (OHTTP_REQUEST, OHTTP_RESPONSE, post_oblivious, read_frame,
+                                             send_dap_ohttp, send_ohttp, write_frame)
 
 
 @contextmanager
@@ -29,6 +36,35 @@ def serve(tls, address, handler_type):
         finally:
             server.shutdown()
             thread.join(timeout=3)
+
+
+@contextmanager
+def receiver_cli(tmp_path, cert, key, seed, codec):
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.2', 0))
+        port = reservation.getsockname()[1]
+    receiver = urlsplit(f'https://127.0.0.2:{port}/report')
+    command = Path(__file__).parents[1] / 'scripts/openmower_telemetry_receive'
+    with subprocess.Popen([command, '--destination', receiver.geturl(), '--certificate', cert,
+                           '--private-key', key, '--seed', seed, '--vault', tmp_path / 'vault',
+                           '--listen', '127.0.0.2', '--port', str(port), '--codec', codec],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            until = time.monotonic() + 5
+            while process.poll() is None and time.monotonic() < until:
+                try:
+                    with socket.create_connection(('127.0.0.2', port), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                stderr = process.stderr.read().decode() if process.poll() is not None else ''
+                raise AssertionError(f'FULL receiver CLI could not start: {stderr}')
+            yield receiver
+        finally:
+            process.terminate()
+            _, stderr = process.communicate(timeout=3)
+            assert not stderr
 
 
 def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
@@ -45,7 +81,7 @@ def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
     tls.load_cert_chain(cert, key)
     trust = ssl.create_default_context(cafile=str(cert))
     key_config = subprocess.check_output([codec, 'key', seed], text=True).strip()
-    vault = Vault(tmp_path / 'vault')
+    vault = tmp_path / 'vault'
     captured = []
     envelope = {'areas': [{'properties': {'type': 'mow', 'name': 'SECRET PLACE'}, 'id': 'SECRET JOB',
                            'outline': [{'x': 1, 'y': 1}, {'x': 2, 'y': 1}, {'x': 2, 'y': 2}]}],
@@ -71,13 +107,7 @@ def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
             self.end_headers()
             self.wfile.write(answer)
 
-    # The inner authority and path are independent of the encrypted outer
-    # exchange. Ingress test servers bind only to loopback.
-    target = urlsplit('https://127.0.0.2/report')
-    with serve(tls, ('127.0.0.2', 0), handler(target, seed, vault, codec)) as gateway:
-        receiver = urlsplit(f'https://127.0.0.2:{gateway.server_port}/report')
-        # The gateway checks the bHTTP authority against the enrolled target.
-        gateway.RequestHandlerClass = handler(receiver, seed, vault, codec)
+    with receiver_cli(tmp_path, cert, key, seed, codec) as receiver:
         with serve(tls, ('127.0.0.1', 0), Relay) as relay:
             profile = {'relay': f'https://127.0.0.1:{relay.server_port}/relay', 'receiver': receiver.geturl(),
                        'key_config': key_config}
@@ -90,8 +120,79 @@ def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
     assert len(ciphertext) == len(captured[1][1]) > 512 * 1024
     assert ciphertext != captured[1][1]
     assert report['report_id'].encode() not in ciphertext and b'53.2345' not in ciphertext
-    assert len(list(vault.root.glob('*.json'))) == 1
-    stored = (vault.root / f"{report['report_id']}.json").read_bytes()
+    assert len(list(vault.glob('*.json'))) == 1
+    stored = (vault / f"{report['report_id']}.json").read_bytes()
     assert json.loads(stored) == report
     assert b'SECRET' not in stored and b'53.2345' not in stored
     assert capsys.readouterr().err == ''
+
+
+def test_low_dap_wire_uses_ciphertext_only_relay(tmp_path):
+    codec = os.environ.get('OPENMOWER_TEST_OHTTP_CODEC')
+    low = os.environ.get('OPENMOWER_TEST_LOW_CODEC')
+    if not codec or not low:
+        pytest.skip('Build both optional codecs and set OPENMOWER_TEST_OHTTP_CODEC and OPENMOWER_TEST_LOW_CODEC')
+    key, cert, seed = [tmp_path / name for name in ('key.pem', 'cert.pem', 'seed')]
+    seed.write_bytes(os.urandom(32))
+    subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-keyout', str(key),
+                    '-out', str(cert), '-days', '1', '-subj', '/CN=localhost', '-addext',
+                    'subjectAltName=IP:127.0.0.1,IP:127.0.0.2'], check=True, capture_output=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    trust = ssl.create_default_context(cafile=str(cert))
+    key_config = subprocess.check_output([codec, 'key', seed], text=True).strip()
+    profile = local_profile()
+    task = profile['tasks']['esc_heat']
+    start = WINDOW * 20000
+    packet = encode_contribution(task, start, 1, codec=low)
+    captured = []
+    received = []
+
+    def reply(handler, answer):
+        handler.send_response_only(200)
+        handler.send_header('Content-Type', OHTTP_RESPONSE)
+        handler.send_header('Content-Length', str(len(answer)))
+        handler.end_headers()
+        handler.wfile.write(answer)
+
+    class Leader(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            assert self.path == '/dap/oblivious'
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            inner_path = f'/dap/tasks/{task["task"]}/reports'
+            with subprocess.Popen([codec, 'dap-server', seed, gateway.netloc, inner_path],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                write_frame(process.stdin, body)
+                received.append(read_frame(process.stdout))
+                write_frame(process.stdin, (201).to_bytes(2, 'big'))
+                answer = read_frame(process.stdout)
+                assert process.wait(timeout=2) == 0
+            reply(self, answer)
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            captured.append((dict(self.headers), body))
+            reply(self, post_oblivious(gateway, body, tls=trust))
+
+    with serve(tls, ('127.0.0.2', 0), Leader) as leader:
+        gateway = urlsplit(f'https://127.0.0.2:{leader.server_port}/dap/oblivious')
+        with serve(tls, ('127.0.0.1', 0), Relay) as relay:
+            profile.update(leader=f'https://{gateway.netloc}/dap',
+                           relay=f'https://127.0.0.1:{relay.server_port}/relay', key_config=key_config)
+            post = lambda url, payload: post_oblivious(url, payload, tls=trust)
+            for _ in range(2):
+                assert send_dap_ohttp(profile, upload_payload('esc_heat', packet),
+                                     codec=codec, post=post, now=start + WINDOW + 60)
+    assert received == [packet, packet]
+    assert set(captured[0][0]) == {'Host', 'Content-Type', 'Content-Length'}
+    assert len(captured[0][1]) == len(captured[1][1]) > 8192
+    assert captured[0][1] != captured[1][1]
+    assert packet[:16] not in captured[0][1]
+    assert b'esc_heat' not in captured[0][1]

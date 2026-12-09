@@ -15,3 +15,43 @@ JSON-RPC uses a string ID and the existing `rpc/request` and `rpc/response` topi
 ROS RPC providers register through `xbot/rpc/register`, renew before the returned lease expires, and consume `xbot/rpc/request`. A provider replies through `xbot/rpc/response` using the request's `call_id` and its own `node_id`. `meta.*` and `ext.*` remain available to external broker services.
 
 Simulation bringup can set `simulation_enabled` to expose the live simulator view, stop and release, movement, battery presets and GPS fault controls. The ROS 2 simulator currently supplies these controls as boolean services.
+
+## Installation settings and consent
+
+`params/json` keeps the legacy flat parameter names. `params/info/json` describes the locally editable fields and reports when saved values need a restart. The legacy `params.set` request accepts `{"params":{"/mower_logic/outline_count":2}}` and returns the validated values in their existing flat shape. It previews the edit without changing mower settings. The editable fields cover outline count, overlap and offset, and the mowing angle offset and increment. Node-overridden fields are read-only.
+
+Enable `local_owner_rpc_enabled` with a named gateway account on the local broker. Set the gateway connection with `mqtt_username`, `mqtt_password`, and `mqtt_tls` as appropriate. For the configured local topic prefix, the broker must limit `owner/rpc/request` write and `owner/rpc/response` read to the owner, and grant the gateway the inverse permissions. Anonymous or ordinary app and automation accounts must have no access to the owner topics. For example, with an empty prefix and separate broker users, add these entries to the existing ACL:
+
+```text
+user mower-owner
+topic write owner/rpc/request
+topic read owner/rpc/response
+
+user mower-gateway
+topic read owner/rpc/request
+topic write owner/rpc/response
+```
+
+On the owner channel, `rpc.methods` lists the available operations. Use `params.get` to read the current YAML revision and `params.preview` to validate the proposed edits. An explicit `params.save` with `{"expected_revision":"…","params":{"/mower_logic/outline_count":2}}` merges those edits into the installation YAML and returns the saved revision and restart requirement. The mower uses the updated values after restart. A simultaneous CLI edit or save yields a revision conflict and leaves the existing file intact.
+
+Use `telemetry.get` to read the sharing preference and actual outbound level. `telemetry.preview` accepts a level and returns the local review, its limitations and any confirmation token. `telemetry.set` accepts the reviewed level and confirmation token. The owner can set `NONE` without a token. The gateway exposes these operations only on the local owner channel and uses the same durable preference and consent policy as the CLI.
+
+## Preview and heatmaps
+
+`mowing.plan` accepts a saved `area_id` or draft `outline` and optional `obstacles`. The latter calls the configured preview provider directly and creates a preview ID. A saved-area preview uses `coverage/plan` and its saved-map checks. Both use the current mission angle progression when the mission reports it. Paths include `is_outline`, `outline_known` and the indices of the reported points in the full path. The current mission uses relative angle offsets. Imported absolute-angle mode has no ROS 2 equivalent.
+
+Set `heatmap_sensor_ids` to a comma-separated list such as `om_v_battery,om_gps_accuracy` to collect local 20 cm sensor heatmaps from fresh ROS pose and measurements. Each surface retains the latest sample per cell, bounds its cache to 4096 cells, and clears on map changes. Read it locally with `heatmap.get` or subscribe to the latched ROS 2 `heatmap/<sensor_id>` PointCloud2 topic.
+
+## Local client acceptance
+
+The opt-in `test/test_ha_contract.py` target uses a fresh Home Assistant 2026.11.3 config with the installed HACS OpenMower integration pinned to 0.6.3. Give the fixture Home Assistant and the ROS 2 test process one isolated loopback network, using a fresh Home Assistant config. The test starts its own MQTT broker, creates the fixture user and registry, saves an automation, restarts Home Assistant, and verifies the unchanged registry entries, the saved automation and the typed mower commands. Enable the test with `OPENMOWER_HA_CONTRACT=1`; `OPENMOWER_HA_URL` defaults to `http://127.0.0.1:8123` and `OPENMOWER_HA_MQTT_PORT` defaults to `11883`. The Home Assistant config needs these entries alongside the pinned integration:
+
+```yaml
+config:
+automation: !include automations.yaml
+input_boolean:
+  run_openmower:
+    name: Run OpenMower
+```
+
+Initialize `automations.yaml` to an empty list. Keep the fixture instance disposable because the test writes an integration entry, registry and automation. For browser tests, serve the unmodified app builds separately. The bundled Flutter app uses the CanvasKit revision declared in `web/flutter_bootstrap.js`; supply those renderer files from the corresponding Flutter web SDK for an offline browser run.

@@ -10,6 +10,34 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PAD_SIZE: usize = 512 * 1024;
 const MAX_FRAME: usize = PAD_SIZE + 4096;
 
+enum Request {
+    Full,
+    Dap,
+}
+
+impl Request {
+    fn method(&self) -> &[u8] {
+        match self {
+            Self::Full => b"POST",
+            Self::Dap => b"PUT",
+        }
+    }
+
+    fn media_type(&self) -> &[u8] {
+        match self {
+            Self::Full => b"application/json",
+            Self::Dap => b"application/dap-report",
+        }
+    }
+
+    fn pad_size(&self) -> usize {
+        match self {
+            Self::Full => PAD_SIZE,
+            Self::Dap => 8192,
+        }
+    }
+}
+
 fn read_frame() -> Result<Vec<u8>> {
     let mut size = [0; 4];
     let mut input = io::stdin().lock();
@@ -31,21 +59,21 @@ fn write_frame(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn client(key: &str, host: &str, path: &str) -> Result<()> {
+fn client(key: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     let mut request = Message::request(
-        b"POST".to_vec(),
+        kind.method().to_vec(),
         b"https".to_vec(),
         host.as_bytes().to_vec(),
         path.as_bytes().to_vec(),
     );
-    request.put_header(b"content-type".to_vec(), b"application/json".to_vec());
+    request.put_header(b"content-type".to_vec(), kind.media_type().to_vec());
     request.write_content(read_frame()?);
     let mut plaintext = Vec::new();
     request.write_bhttp(Mode::KnownLength, &mut plaintext)?;
-    if plaintext.len() > PAD_SIZE {
+    if plaintext.len() > kind.pad_size() {
         return Err("report too large".into());
     }
-    plaintext.resize(PAD_SIZE, 0);
+    plaintext.resize(kind.pad_size(), 0);
     let client = ClientRequest::from_encoded_config_list(&hex::decode(key)?)?;
     let (ciphertext, response) = client.encapsulate(&plaintext)?;
     write_frame(&ciphertext)?;
@@ -70,18 +98,18 @@ fn config(path: &str) -> Result<KeyConfig> {
     )?)
 }
 
-fn server(seed: &str, host: &str, path: &str) -> Result<()> {
+fn server(seed: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     let gateway = Server::new(config(seed)?)?;
     let ciphertext = read_frame()?;
     let (plaintext, response) = gateway.decapsulate(&ciphertext)?;
-    if plaintext.len() != PAD_SIZE {
+    if plaintext.len() != kind.pad_size() {
         return Err("invalid padding".into());
     }
     let message = Message::read_bhttp(&mut Cursor::new(plaintext))?;
     let control = message.control();
-    if control.method() != Some(b"POST") || control.scheme() != Some(b"https") ||
+    if control.method() != Some(kind.method()) || control.scheme() != Some(b"https") ||
         control.authority() != Some(host.as_bytes()) || control.path() != Some(path.as_bytes()) ||
-        message.header().len() != 1 || message.header().get(b"content-type") != Some(b"application/json") ||
+        message.header().len() != 1 || message.header().get(b"content-type") != Some(kind.media_type()) ||
         !message.trailer().is_empty()
     {
         return Err("invalid report request".into());
@@ -99,8 +127,10 @@ fn run() -> Result<()> {
     ohttp::init();
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [operation, key, host, path] if operation == "client" => client(key, host, path),
-        [operation, seed, host, path] if operation == "server" => server(seed, host, path),
+        [operation, key, host, path] if operation == "client" => client(key, host, path, Request::Full),
+        [operation, key, host, path] if operation == "dap-client" => client(key, host, path, Request::Dap),
+        [operation, seed, host, path] if operation == "server" => server(seed, host, path, Request::Full),
+        [operation, seed, host, path] if operation == "dap-server" => server(seed, host, path, Request::Dap),
         [operation, seed] if operation == "key" => {
             println!("{}", hex::encode(KeyConfig::encode_list(&[&config(seed)?])?));
             Ok(())

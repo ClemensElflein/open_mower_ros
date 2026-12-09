@@ -14,7 +14,7 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamp
 from nav2_msgs.action import FollowPath, NavigateToPose
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import ActuatorCommand, CoverageSegment, HardwareStatus, LocalizationStatus, MissionState
-from openmower_interfaces.srv import AcknowledgeEmergency, GetMap, MissionCommand
+from openmower_interfaces.srv import AcknowledgeEmergency, GetMap, MissionCommand, SaveMap
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -61,6 +61,7 @@ class Fixture(Node):
         self.block_follow = False
         self.release_unrelated = threading.Event()
         self.cancelled_uuids = []
+        self.saved_map = None
         group = ReentrantCallbackGroup()
         self.io = (
             self.create_subscription(ActuatorCommand, "hardware/command", self.receive, 10),
@@ -79,6 +80,7 @@ class Fixture(Node):
         self.fixture_services = (
             self.create_service(Trigger, "lifecycle_manager_navigation/is_active", self.nav_ready, callback_group=group),
             self.create_service(GetMap, "map/get", self.get_map, callback_group=group),
+            self.create_service(SaveMap, "map/save", self.save_map, callback_group=group),
             self.create_service(AcknowledgeEmergency, "hardware/acknowledge", self.acknowledge, callback_group=group),
         )
         self.servers = [
@@ -162,6 +164,9 @@ class Fixture(Node):
 
     def get_map(self, _request, reply):
         reply.success = True
+        if self.saved_map is not None:
+            reply.revision, reply.map_json = self.saved_map
+            return reply
         reply.revision = "fixture-map-v1"
         outline = [{"x": x, "y": y} for x, y in [(-2, -2), (2, -2), (2, 2), (-2, 2)]]
         reply.map_json = json.dumps({
@@ -169,6 +174,15 @@ class Fixture(Node):
             "docking_stations": [{"id": "dock", "position": {"x": self.dock, "y": 0.0},
                                   "approach_position": {"x": self.approach, "y": 0.0}, "heading": 0.0}],
         })
+        return reply
+
+    def save_map(self, request, reply):
+        reply.success = request.expected_revision == "fixture-map-v1" and self.saved_map is None
+        if reply.success:
+            reply.revision = "fixture-map-v2"
+            self.saved_map = (reply.revision, request.map_json)
+        else:
+            reply.reason = "Map revision changed"
         return reply
 
     def acknowledge(self, request, reply):
@@ -292,6 +306,8 @@ def scenario(fixture, executable, chart, directory):
         assert request.accepted, request
         fixture.await_state(lambda value: value.state == "Cutting" and value.confirmed_index >= 1,
                             "first contiguous cut")
+        assert not fixture.send("DeleteMaps", "clear-while-cutting").accepted
+        assert fixture.saved_map is None
         assert fixture.send("Pause", "pause").accepted
         until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade, "inhibited permits")
         between = fixture.send("Resume", "resume-while-cancelling")
@@ -386,6 +402,15 @@ def scenario(fixture, executable, chart, directory):
         until(lambda: fixture.output.enable_blade, "separately restarted blade")
         assert fixture.send("StopManualMowing", "manual-stop").accepted
         until(lambda: not fixture.output.enable_blade, "explicit blade stop")
+        fixture.manual_request = 0.0
+        assert fixture.send("DiscardRecording", "discard-recording").accepted
+        fixture.await_state(lambda value: "DeleteMaps" in value.allowed_commands, "idle map controls")
+        assert fixture.send("DeleteMaps", "clear-idle-map").accepted
+        until(lambda: any(event.reason_code == "MAP_CLEARED" for event in fixture.events),
+              "confirmed map service commit")
+        revision, body = fixture.saved_map
+        document = json.loads(body)
+        assert revision == "fixture-map-v2" and document["areas"] == [] and document["docking_stations"] == []
     finally:
         fixture.allow_follow.set()
         fixture.release_unrelated.set()

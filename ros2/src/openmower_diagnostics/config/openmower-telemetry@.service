@@ -1,6 +1,7 @@
 [Unit]
 Description=OpenMower optional project telemetry worker
-ConditionPathExists=/etc/openmower/telemetry-deployment.json
+ConditionPathExists=|/etc/openmower/telemetry-deployment.json
+ConditionPathExists=|/etc/openmower/telemetry-low-deployment.json
 
 [Service]
 Type=exec

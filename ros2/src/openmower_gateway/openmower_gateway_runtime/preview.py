@@ -1,5 +1,6 @@
 """Translate a legacy area preview into a read-only coverage goal."""
 
+import hashlib
 import math
 import time
 
@@ -10,7 +11,7 @@ from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
 from rclpy.parameter import parameter_value_to_python
 
-from .wire import RpcError
+from .wire import RpcError, encode
 
 SETTINGS = {
     'mowing_distance': 'distance', 'outline_offset': 'outer_offset', 'outline_count': 'outline_count',
@@ -28,7 +29,7 @@ def polygon(points):
     values = []
     for point in points:
         x, y = point['x'], point['y']
-        if not all(type(value) in (float, int) and math.isfinite(value) and abs(value) <= 1e7
+        if not all(type(value) in (float, int) and math.isfinite(value) and abs(value) <= 10_000
                    for value in (x, y)):
             raise RpcError(-32602, 'Preview polygon coordinates must be finite map points')
         values.append(Point32(x=float(x), y=float(y)))
@@ -57,14 +58,17 @@ def simplify(points, tolerance=0.01):
         if index is not None:
             keep.add(index)
             ranges.extend(((start, index), (index, end)))
+    for start, end in ranges:
+        keep.update(range(start, end + 1))
     return sorted(keep)
 
 
 class Preview:
-    def __init__(self, gateway):
+    def __init__(self, gateway, provider_action):
         self.gateway = gateway
         self.parameters = gateway.create_client(GetParameters, 'openmower_mission/get_parameters')
         self.planner = ActionClient(gateway, PlanCoverage, 'coverage/plan')
+        self.provider = ActionClient(gateway, PlanCoverage, provider_action) if provider_action else None
         self.active = None
 
     def expire(self, now):
@@ -78,22 +82,42 @@ class Preview:
 
     def request(self, params, packet, request_id):
         gateway = self.gateway
-        if not isinstance(params, dict) or not isinstance(params.get('area_id'), str):
-            raise RpcError(-32602, 'Coverage previews require the ID of an existing mowing area')
-        if not gateway.map_document or not self.planner.server_is_ready() or self.active is not None:
-            raise RpcError(-32001, 'Coverage provider is unavailable or busy')
-        area_id = params['area_id']
-        area = next((area for area in gateway.map_document['areas'] if area['id'] == area_id), None)
-        if area is None:
-            raise RpcError(-32602, 'Mowing area was not found')
-        properties = area.get('properties', {})
-        outline = polygon(params.get('outline', area['outline']))
-        obstacles = params.get('obstacles', area.get('holes', []))
+        if not isinstance(params, dict):
+            raise RpcError(-32602, 'Expected preview parameters as an object')
+        area_id = params.get('area_id', '')
+        if not isinstance(area_id, str) or len(area_id) > 128:
+            raise RpcError(-32602, 'Preview area_id must be a string')
+        mission = gateway.fresh(gateway.mission, time.monotonic())
+        if mission is None or mission.state not in ('Ready', 'Docked', 'Paused', 'Recording'):
+            raise RpcError(-32001, 'Pause the mission before requesting a coverage preview')
+        if self.active is not None:
+            raise RpcError(-32001, 'A coverage preview is already running')
+        areas = gateway.map_document['areas'] if gateway.map_document else []
+        area = next((entry for entry in areas if entry['id'] == area_id), None)
+        if area is None and (area_id or 'outline' not in params):
+            raise RpcError(-32602, 'Choose a saved area or supply an unsaved outline')
+        properties = area.get('properties', {}) if area else {}
+        outline = polygon(params.get('outline', area['outline'] if area else None))
+        raw_preview = 'outline' in params or 'obstacles' in params
+        planner = self.provider if raw_preview else self.planner
+        if planner is None or not planner.server_is_ready():
+            if raw_preview:
+                raise RpcError(-32001, 'The configured coverage provider is unavailable for unsaved previews')
+            raise RpcError(-32001, 'The coverage planner is unavailable')
+        obstacles = params.get('obstacles', area.get('holes', []) if area else [])
+        if (raw_preview and area is not None and 'obstacles' not in params):
+            obstacles = [*obstacles, *(entry['outline'] for entry in areas
+                          if entry.get('properties', {}).get('type') == 'obstacle'
+                          and entry.get('properties', {}).get('active', True))]
         if not isinstance(obstacles, list) or len(obstacles) > 64:
             raise RpcError(-32602, 'Expected a bounded list of obstacle polygons')
-        goal = PlanCoverage.Goal(map_revision=gateway.map_revision, area_id=area_id,
-                                 outline=outline, holes=[polygon(hole) for hole in obstacles],
-                                 preview_only=True)
+        holes = [polygon(hole) for hole in obstacles]
+        revision = gateway.map_revision
+        if raw_preview:
+            geometry = encode([[(point.x, point.y) for point in ring.points] for ring in [outline, *holes]])
+            revision = 'preview:' + hashlib.sha256(geometry.encode()).hexdigest()
+        goal = PlanCoverage.Goal(map_revision=revision, area_id=area_id or 'unsaved-preview',
+                                 outline=outline, holes=holes, preview_only=True)
         goal.header.frame_id = 'map'
         goal.header.stamp = gateway.get_clock().now().to_msg()
 
@@ -103,14 +127,16 @@ class Preview:
             if value is None:
                 continue
             if (type(value) not in (int, float) or not math.isfinite(value) or
-                    (name.endswith('count') and (type(value) is not int or not 0 <= value <= 255))):
+                    (name.endswith('count') and (type(value) is not int or not 0 <= value <= 32))):
                 raise RpcError(-32602, f'Invalid preview parameter {name}')
             overrides[name] = value
 
-        work = {'deadline': time.monotonic() + PREVIEW_TIMEOUT, 'goal': None,
+        progression = getattr(mission, 'angle_offset_radians', None)
+        work = {'deadline': time.monotonic() + PREVIEW_TIMEOUT, 'goal': None, 'area_id': area_id,
+                'progression': progression, 'unsaved': raw_preview,
                 'reply': lambda result=None, error=None: gateway.rpc.reply(packet, request_id, result, error)}
         self.active = work
-        names = [*SETTINGS, 'fill', 'mow_angle_degrees']
+        names = [*SETTINGS, 'fill', 'mow_angle_degrees', 'mow_angle_offset_is_absolute']
 
         def configured(response, error):
             if self.active is not work:
@@ -127,9 +153,11 @@ class Preview:
                 default_angle = next((math.atan2(point.y - base.y, point.x - base.x)
                                       for point in goal.outline.points[1:]
                                       if math.hypot(point.x - base.x, point.y - base.y) > 2.0), 0.0)
-                goal.angle = math.remainder(overrides.get('angle', default_angle) +
-                                            math.radians(runtime['mow_angle_degrees']), math.tau)
-                future = self.planner.send_goal_async(goal)
+                area_angle = 0.0 if runtime['mow_angle_offset_is_absolute'] else overrides.get('angle', default_angle)
+                goal.angle = math.remainder(area_angle +
+                                            math.radians(runtime['mow_angle_degrees']) +
+                                            (progression or 0.0), math.tau)
+                future = planner.send_goal_async(goal)
                 future.add_done_callback(lambda reply: self.accepted(work, goal, reply))
             except (TypeError, ValueError, AssertionError, RuntimeError):
                 self.finish(work, error=RpcError(-32001, 'Coverage settings are unavailable'))
@@ -163,10 +191,15 @@ class Preview:
             for segment in reply.result.segments:
                 points = [(p.pose.position.x, p.pose.position.y) for p in segment.path.poses]
                 indices = simplify(points)
-                paths.append({'is_outline': False, 'pose_index': indices,
+                classification = segment.outline_classification
+                paths.append({'is_outline': classification == segment.OUTLINE,
+                              'outline_known': classification != segment.OUTLINE_UNKNOWN, 'pose_index': indices,
                               'points': [[round(coord, 3) for coord in points[index]] for index in indices]})
-            self.finish(work, result={'area_id': goal.area_id, 'angle': goal.angle, 'paths': paths,
-                                      'plan_id': reply.result.plan_id})
+            raw_id = reply.result.plan_id
+            identifier = raw_id if raw_id.startswith('preview:') else 'preview:' + raw_id
+            self.finish(work, result={'area_id': work['area_id'], 'angle': goal.angle, 'paths': paths,
+                                      'plan_id': identifier, 'preview_only': True, 'unsaved': work['unsaved'],
+                                      'angle_progression_known': work['progression'] is not None})
         except RpcError as error:
             self.finish(work, error=error)
         except (ValueError, RuntimeError):

@@ -16,6 +16,7 @@ from std_msgs.msg import String, UInt8MultiArray
 from .catalog import FAULTS
 from .health import NTRIP_CODES, assess, safe_code
 from .local import atomic_write, json_bytes, parse_json
+from .low import LowCapture, LowOutbox
 from .privacy import Privacy
 from .run import COLLECTION_ERRORS, RunCapture
 from .sender import Outbox
@@ -32,6 +33,9 @@ class Diagnostics(Node):
         self.status = None
         self.observations = {}
         self.epoch = None
+        self.low_epoch = None
+        self.low_capture = None
+        self.low_outbox = None
         self.capture = None
         self.outbox = None
         self.full_subscribers = []
@@ -104,7 +108,7 @@ class Diagnostics(Node):
     def gateway(self, message):
         try:
             candidate = parse_json(message.data) if len(message.data) < 4096 else None
-            if isinstance(candidate, dict) and candidate.get('schema_version') == 1:
+            if isinstance(candidate, dict) and candidate.get('schema', candidate.get('schema_version')) == 1:
                 self.observations['gateway'] = {'at': time.time(), 'local_connected': candidate.get('local_connected'),
                                                 'owner_connected': candidate.get('owner_connected')}
         except (ValueError, RecursionError):
@@ -158,7 +162,17 @@ class Diagnostics(Node):
                     self.create_subscription(PoseWithCovarianceStamped, 'localization/pose', self.pose, 5),
                     self.create_subscription(TwistStamped, 'hardware/twist', self.motion, qos_profile_sensor_data),
                 ])
-        if epoch is None:
+        low_epoch, profile = self.privacy.low_grant()
+        if low_epoch != self.low_epoch:
+            if self.low_outbox:
+                self.low_outbox.close()
+            self.low_outbox = None
+            self.low_capture = None
+            self.low_epoch = low_epoch
+            if low_epoch:
+                self.low_outbox = LowOutbox(self.privacy, low_epoch)
+                self.low_capture = LowCapture(self.low_outbox, profile['tasks'])
+        if epoch is None and low_epoch is None:
             self.privacy.reconcile()
 
     def tick(self):
@@ -185,6 +199,8 @@ class Diagnostics(Node):
         else:
             self.storage_error = False
         self.status = status
+        if self.low_capture:
+            self.low_capture.observe(status)
         if self.capture:
             self.capture.faults(event['code'] for event in status['faults'])
         self.publisher.publish(String(data=json_bytes(status).decode()))
@@ -216,5 +232,7 @@ def main():
     finally:
         if node.outbox:
             node.outbox.close()
+        if node.low_outbox:
+            node.low_outbox.close()
         node.destroy_node()
         rclpy.try_shutdown()

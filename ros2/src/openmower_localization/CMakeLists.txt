@@ -19,6 +19,7 @@ target_link_libraries(reference_node PRIVATE rclcpp::rclcpp tf2_ros::tf2_ros Eig
   ${GEOGRAPHIC_LIB} ${nav_msgs_TARGETS} ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS}
   ${std_srvs_TARGETS} ${std_msgs_TARGETS} ${openmower_interfaces_TARGETS})
 install(TARGETS reference_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()

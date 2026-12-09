@@ -8,7 +8,7 @@ Start in the repository root on a machine with Docker. The initial build downloa
 
 ```sh
 git submodule update --init --recursive
-docker build -t openmower-ros2:local ros2/docker
+docker build -f ros2/docker/Dockerfile -t openmower-ros2:local .
 mkdir -p .ros2-work
 # The container writes build products and synthetic mower data to .ros2-work.
 docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -23,7 +23,7 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation
 ```
 
-Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. The default synthetic map contains a dock, a lawn and a raised bed. The estimator receives noisy or missing observations when faults are injected. The mission receives the same hardware messages on the fast, Gazebo and physical profiles. The simulator publishes its own plant observations separately for test assertions.
+Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. For the V1 serial plant, use `simulation_firmware:=v1 v1_bridge_binary:=/work/build/native-build/openmower-v1-bridge` with the fast backend. The V1 plant models the board, wheel ESCs and GNSS receiver as serial devices. Both firmware paths run the production communications process. The default map contains a dock, a lawn and a raised bed. Tests use independent plant observations to check travel, stopping and contact. Separate sensor-replay tests inject GNSS noise, outliers, stale observations and loss of fixes.
 
 In a second sourced shell in the same container, inspect state and control the simulator. Every motion request needs a new request ID. Replaying a request ID returns its recorded response.
 

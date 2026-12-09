@@ -1,4 +1,5 @@
 import json
+import os
 import queue
 import shutil
 import socket
@@ -17,8 +18,10 @@ from openmower_interfaces.srv import GetMap, MissionCommand, SaveMap
 from rclpy.action import ActionServer
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import BatteryState
+from std_msgs.msg import String
 from std_srvs.srv import SetBool
 
 from openmower_gateway_runtime.node import Gateway, LATCHED
@@ -32,10 +35,11 @@ def available_port():
 
 
 class Broker:
-    def __init__(self, path, port):
+    def __init__(self, path, port, extra=None):
         self.path = path
         self.port = port
-        self.path.write_text(f'listener {port} 127.0.0.1\nallow_anonymous true\n')
+        self.path.write_text(f'listener {port} 127.0.0.1\n' +
+                             (extra if extra is not None else 'allow_anonymous true\n'))
         self.process = None
         self.start()
 
@@ -59,9 +63,11 @@ class Broker:
 
 
 class Mqtt:
-    def __init__(self, port, prefix=''):
+    def __init__(self, port, prefix='', credentials=None):
         self.prefix = prefix
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311)
+        if credentials:
+            self.client.username_pw_set(*credentials)
         self.messages = queue.Queue()
         self.backlog = []
         self.client.on_connect = lambda client, *args: client.subscribe(prefix + '#', qos=1)
@@ -74,11 +80,11 @@ class Mqtt:
         result.wait_for_publish(timeout=1)
         assert result.is_published()
 
-    def rpc(self, method, request_id, params=None, retain=False):
+    def rpc(self, method, request_id, params=None, retain=False, private=False):
         request = {'jsonrpc': '2.0', 'id': request_id, 'method': method}
         if params is not None:
             request['params'] = params
-        self.send('rpc/request', json.dumps(request), retain=retain)
+        self.send('owner/rpc/request' if private else 'rpc/request', json.dumps(request), retain=retain)
 
     def close(self):
         self.client.disconnect()
@@ -102,10 +108,12 @@ class Mower(Node):
             ('outline_overlap_count', 0), ('skip_area_outline', False), ('skip_obstacle_outlines', False),
             ('skip_fill', False), ('allow_reverse', False), ('allow_pivot', True), ('min_turn_radius', 0.0),
             ('cut_width', 0.22), ('clearance_radius', 0.38), ('fill', 'linear'), ('mow_angle_degrees', 0.0),
+            ('mow_angle_offset_is_absolute', False),
         ])
         self.preview_goals = []
         self.sim_requests = []
         self.action = ActionServer(self, PlanCoverage, 'coverage/plan', self.plan)
+        self.preview_action = ActionServer(self, PlanCoverage, 'coverage/providers/slic3r', self.plan)
         self.create_service(SetBool, 'simulation/stuck', self.sim_stuck)
         self.pub = self.create_publisher(MissionState, 'mission/state', LATCHED)
         self.hw = self.create_publisher(HardwareStatus, 'hardware/status', qos_profile_sensor_data)
@@ -128,7 +136,7 @@ class Mower(Node):
 
     def plan(self, handle):
         self.preview_goals.append(handle.request)
-        segment = CoverageSegment()
+        segment = CoverageSegment(outline_classification=CoverageSegment.OUTLINE)
         for x, y in ((1.0, 1.0), (1.5, 1.0), (2.0, 1.0), (2.0, 2.0)):
             pose = PoseStamped()
             pose.pose.position.x, pose.pose.position.y = x, y
@@ -142,6 +150,8 @@ class Mower(Node):
                            command_rejections=['AcknowledgeEmergency=EMERGENCY_CAUSE_NOT_CLEAR'],
                            job_id='test-job', session_id='test-session')
         msg.header.stamp = stamp
+        if hasattr(msg, 'angle_offset_radians'):
+            msg.angle_offset_radians = 0.25
         self.pub.publish(msg)
         hw = HardwareStatus(online=True, emergency_known=True, drive_ready=True, rain=True,
                             charging=True, dock_contact=True, blade_feedback_valid=True, blade_rpm=100.0)
@@ -197,7 +207,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                      '-p', 'external_mqtt_enabled:=true', '-p', 'external_mqtt_host:=127.0.0.1',
                      '-p', f'external_mqtt_port:={owner_port}', '-p', 'external_mqtt_topic_prefix:=garden',
                      '-p', 'datum_set:=true', '-p', 'datum_lat:=48.0', '-p', 'datum_long:=11.0',
-                     '-p', 'simulation_enabled:=true'])
+                     '-p', 'simulation_enabled:=true', '-p', 'heatmap_sensor_ids:=om_v_battery'])
     executor = SingleThreadedExecutor()
     gateway, fixture = Gateway(), Mower()
     executor.add_node(gateway)
@@ -309,10 +319,28 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert plan['paths'][0]['pose_index'] == [0, 2, 3]
         assert fixture.preview_goals[-1].preview_only and fixture.preview_goals[-1].map_revision == 'r1'
         assert fixture.preview_goals[-1].clearance_radius == 0.38
+        assert plan['paths'][0]['is_outline'] and plan['paths'][0]['outline_known']
+        if hasattr(MissionState(), 'angle_offset_radians'):
+            assert plan['angle'] == pytest.approx(0.25)
+        local.rpc('mowing.plan', 'draft', {'outline': [
+            {'x': 0, 'y': 0}, {'x': 3, 'y': 0}, {'x': 3, 'y': 4},
+        ]})
+        draft = reply(local, 'draft')['result']
+        assert draft['unsaved'] and draft['preview_only'] and draft['plan_id'].startswith('preview:')
+        assert fixture.preview_goals[-1].map_revision.startswith('preview:')
+        assert fixture.preview_goals[-1].preview_only
+        fixture.set_parameters([Parameter('mow_angle_offset_is_absolute', value=True)])
+        local.rpc('mowing.plan', 'absolute', {'area_id': 'lawn', 'angle': 1.7})
+        absolute = reply(local, 'absolute')['result']
+        assert absolute['angle'] == pytest.approx(0.25)
         owner.rpc('sim.movement.set', 'movement', {'allowed': False})
         assert reply(owner, 'movement')['result']['movement_allowed'] is False
         assert fixture.sim_requests == [True]
 
+        local.rpc('heatmap.get', 'heat', {'sensor_id': 'om_v_battery'})
+        heat = reply(local, 'heat')['result']
+        assert heat['frame'] == 'map' and heat['resolution'] == 0.2
+        assert heat['points'][0][-1] == 26.0
         local.rpc('map.get', 'read-map')
         assert reply(local, 'read-map')['result']['revision'] == 'r1'
         local.rpc('map.replace', 'bad-map', {'map': fixture.document, 'expected_revision': 'old'})
@@ -358,6 +386,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
     finally:
         gateway.close()
         fixture.action.destroy()
+        fixture.preview_action.destroy()
         fixture.destroy_node()
         gateway.destroy_node()
         executor.shutdown()
@@ -408,6 +437,7 @@ def test_mqtt3_owner_is_read_only(tmp_path):
     finally:
         gateway.close()
         fixture.action.destroy()
+        fixture.preview_action.destroy()
         fixture.destroy_node()
         gateway.destroy_node()
         executor.shutdown()
@@ -415,3 +445,115 @@ def test_mqtt3_owner_is_read_only(tmp_path):
         owner.close()
         owner_broker.stop()
         local_broker.stop()
+
+
+@pytest.mark.skipif(any(shutil.which(exe) is None for exe in ('mosquitto', 'mosquitto_passwd')),
+                    reason='Mosquitto and its password tool are required')
+def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_path):
+    port, external_port = available_port(), available_port()
+    acl = tmp_path / 'acls'
+    acl.write_text('user gateway\ntopic readwrite #\nuser ordinary\ntopic readwrite rpc/#\n'
+                   'topic read params/#\nuser owner\ntopic readwrite owner/rpc/#\n')
+    passwords = tmp_path / 'passwords'
+    for index, name in enumerate(('gateway', 'ordinary', 'owner')):
+        args = ['mosquitto_passwd', '-b']
+        if index == 0:
+            args.append('-c')
+        subprocess.run([*args, str(passwords), name, 'test-pass'], check=True, capture_output=True)
+    user = 'user root\n' if os.geteuid() == 0 else ''
+    local_broker = Broker(tmp_path / 'settings.conf', port,
+                          f'{user}allow_anonymous false\npassword_file {passwords}\nacl_file {acl}\n')
+    external_broker = Broker(tmp_path / 'external.conf', external_port)
+    ordinary = Mqtt(port, credentials=('ordinary', 'test-pass'))
+    owner = Mqtt(port, credentials=('owner', 'test-pass'))
+    external = Mqtt(external_port, 'observer/')
+    config = tmp_path / 'config.yaml'
+    config.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
+                      'parameters: {mower_logic: {outline_count: 1}}\nprivate_value: stay-local\n')
+    rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
+                     '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
+                     '-p', 'local_owner_rpc_enabled:=true', '-p', f'config_path:={config}',
+                     '-p', f'data_dir:={tmp_path}', '-p', 'external_mqtt_enabled:=true',
+                     '-p', 'external_mqtt_host:=127.0.0.1', '-p', f'external_mqtt_port:={external_port}',
+                     '-p', 'external_mqtt_topic_prefix:=observer'])
+    executor = SingleThreadedExecutor()
+    gateway = Gateway()
+    observer = Node('status_observer')
+    heartbeat = []
+    observer.create_subscription(String, 'gateway/status', lambda msg: heartbeat.append(json.loads(msg.data)), LATCHED)
+    executor.add_node(gateway)
+    executor.add_node(observer)
+
+    def recv(client, topic, test=lambda _value: True):
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            executor.spin_once(timeout_sec=0.025)
+            while not client.messages.empty():
+                client.backlog.append(client.messages.get_nowait())
+            for index, message in enumerate(client.backlog):
+                if message.topic != client.prefix + topic:
+                    continue
+                value = json.loads(message.payload)
+                if test(value):
+                    client.backlog.pop(index)
+                    return value
+        raise AssertionError(f'No {topic} response')
+
+    def request(client, method, tag, params=None, private=False, retained=False):
+        client.rpc(method, tag, params, retain=retained, private=private)
+        return recv(client, 'owner/rpc/response' if private else 'rpc/response',
+                    lambda value: value.get('id') == tag)
+
+    try:
+        info = recv(ordinary, 'params/info/json')
+        assert info['values']['/mower_logic/outline_count'] == 1
+        assert 'revision' not in info and 'stay-local' not in json.dumps(info)
+        assert not request(external, 'rpc.methods', 'remote-methods')['result'].count('telemetry.get')
+        assert request(external, 'telemetry.get', 'remote-telemetry')['error']['code'] == -32601
+        assert request(ordinary, 'telemetry.preview', 'public-preview', {'level': 'FULL'})['error']['code'] == -32601
+        ordinary.rpc('telemetry.preview', 'acl-denied', {'level': 'FULL'}, private=True)
+        methods = request(owner, 'rpc.methods', 'admin-methods', private=True)['result']
+        assert 'telemetry.preview' in methods and 'params.save' in methods
+        assert not any(b'acl-denied' in m.payload for m in owner.backlog if m.topic.endswith('rpc/response'))
+        assert request(owner, 'telemetry.preview', 'retained-confirmation',
+                       {'level': 'FULL'}, private=True, retained=True)['error']['code'] == -32003
+
+        old = request(owner, 'params.get', 'get', private=True)['result']
+        edits = {'params': {'/mower_logic/outline_count': 2}}
+        assert request(ordinary, 'params.set', 'legacy', edits)['result'] == edits['params']
+        assert 'outline_count: 1' in config.read_text()
+        assert request(owner, 'params.preview', 'cfg-preview', edits, private=True)['result']['requires_restart']
+        assert request(owner, 'params.save', 'bad', {
+            'expected_revision': old['revision'], 'params': {'/mower_logic/enable_mower': True},
+        }, private=True)['error']['code'] == -32602
+        saved = request(owner, 'params.save', 'save', {**edits, 'expected_revision': old['revision']}, private=True)
+        assert saved['result']['saved'] and saved['result']['requires_restart']
+        assert 'outline_count: 2' in config.read_text() and 'private_value: stay-local' in config.read_text()
+        assert request(owner, 'params.save', 'conflict', {**edits, 'expected_revision': old['revision']},
+                       private=True)['error']['data']['reason_code'] == 'SETTINGS_REVISION_CONFLICT'
+
+        preview = request(owner, 'telemetry.preview', 'preview', {'level': 'FULL'}, private=True)['result']
+        assert preview['preview_level'] == 'FULL' and preview['confirmation'] and preview['outbound_level'] == 'NONE'
+        assert request(owner, 'telemetry.preview', 'preview',
+                       {'level': 'FULL'}, private=True)['error']['code'] == -32003
+        done = request(owner, 'telemetry.set', 'confirm', {
+            'level': 'FULL', 'confirmation': preview['confirmation'],
+        }, private=True)['result']
+        assert done['level'] == 'FULL' and done['outbound_level'] == 'NONE'
+        assert request(owner, 'telemetry.set', 'opt-out', {'level': 'NONE'}, private=True)['result']['level'] == 'NONE'
+        until = time.monotonic() + 3
+        while time.monotonic() < until and len(heartbeat) < 3:
+            executor.spin_once(timeout_sec=0.025)
+        assert heartbeat[-1]['schema'] == 1
+        assert heartbeat[-1]['stamp_unix'] > heartbeat[-2]['stamp_unix']
+        assert heartbeat[-1]['local_connected']
+    finally:
+        gateway.close()
+        gateway.destroy_node()
+        observer.destroy_node()
+        executor.shutdown()
+        rclpy.shutdown()
+        for client in (ordinary, owner, external):
+            client.close()
+        local_broker.stop()
+        external_broker.stop()

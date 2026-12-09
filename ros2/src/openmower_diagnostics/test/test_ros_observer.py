@@ -17,7 +17,8 @@ from openmower_diagnostics.node import Diagnostics
 def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
     cfg = tmp_path / 'mower_params.yaml'
     cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
-    monkeypatch.setattr('openmower_diagnostics.node.Outbox', lambda _: pytest.fail('NONE started a worker'))
+    monkeypatch.setattr('openmower_diagnostics.node.Outbox', lambda *_: pytest.fail('NONE started a FULL worker'))
+    monkeypatch.setattr('openmower_diagnostics.node.LowOutbox', lambda *_: pytest.fail('NONE started a LOW worker'))
     rclpy.init(args=['--ros-args', '-p', f'data_dir:={tmp_path}', '-p', f'config_path:={cfg}'])
     node = Diagnostics()
     fixture = rclpy.create_node('diagnostics_fixture')

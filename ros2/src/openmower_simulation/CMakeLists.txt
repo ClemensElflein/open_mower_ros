@@ -27,7 +27,17 @@ foreach(service IN ITEMS meta emergency diff_drive mower power imu gps high_leve
   endforeach()
   target_add_service(wire_emulator "${class}Service" "${OPENMOWER_SERVICES_DIR}/${service}_service.json")
 endforeach()
-install(TARGETS wire_emulator DESTINATION lib/${PROJECT_NAME})
+set(legacy "${OPENMOWER_NATIVE_DIR}/../src")
+set(xesc "${legacy}/lib/xesc_ros")
+find_library(GEOGRAPHIC_LIB GeographicLib REQUIRED)
+find_package(Boost REQUIRED)
+add_executable(serial_emulator src/serial_firmware.cpp "${OPENMOWER_NATIVE_DIR}/src/serial.cpp")
+target_include_directories(serial_emulator PRIVATE "${OPENMOWER_NATIVE_DIR}/src")
+target_include_directories(serial_emulator SYSTEM PRIVATE
+  "${legacy}/mower_comms_v1/src" "${xesc}/xesc_2040_driver/include" "${xesc}/vesc_driver/include")
+target_link_libraries(serial_emulator PRIVATE
+  rclcpp::rclcpp ${nav_msgs_TARGETS} ${std_srvs_TARGETS} ${GEOGRAPHIC_LIB} Boost::headers util)
+install(TARGETS wire_emulator serial_emulator DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY worlds launch config DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)

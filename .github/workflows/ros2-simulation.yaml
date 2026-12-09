@@ -35,7 +35,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Build ROS 2 toolchain
-        run: docker build --tag openmower-ros2-ci:local ros2/docker
+        run: docker build -f ros2/docker/Dockerfile --tag openmower-ros2-ci:local .
       - name: Build hardware, mission and simulation
         run: |
           mkdir -p "$RUNNER_TEMP/mower-build"

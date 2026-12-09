@@ -15,6 +15,7 @@ import yaml
 
 from .full import MAX_REPORT_BYTES, decode_report, make_report
 from .local import atomic_write, json_bytes, parse_json, read_config, read_limited, sync_directory
+from .low_policy import CATEGORIES, LOW_CODEC, MIN_BATCH, MIN_CELL, WINDOW, low_deployment, root_deployment
 
 LEVELS = ('NONE', 'LOW', 'FULL')
 DEPLOYMENT = Path('/etc/openmower/telemetry-deployment.json')
@@ -52,11 +53,7 @@ def _https_address(text):
 def deployment(path=DEPLOYMENT):
     """Only deployment-owned policy can qualify a project transport."""
     try:
-        metadata = path.stat(follow_symlinks=False)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
-            return {}
-        raw = read_limited(path, 8192)
-        value = parse_json(raw)
+        value, revision = root_deployment(path)
         if set(value) != {'schema', 'protocol', 'relay', 'receiver', 'relay_operator', 'receiver_operator', 'key_config'}:
             return {}
         if value['schema'] != 1 or value['protocol'] != 'RFC9458':
@@ -68,7 +65,7 @@ def deployment(path=DEPLOYMENT):
                 operators[0].strip().casefold() == operators[1].strip().casefold() or
                 re.fullmatch(r'(?:[\da-fA-F]{2}){16,1024}', value['key_config']) is None):
             return {}
-        return {**value, 'revision': hashlib.sha256(raw).hexdigest()}
+        return {**value, 'revision': revision}
     except (OSError, ValueError, TypeError, RecursionError):
         return {}
 
@@ -81,6 +78,7 @@ class Privacy:
         self.consent = self.root / 'telemetry-consent.json'
         self.review = self.root / 'telemetry-preview.json'
         self.queue = self.root / 'telemetry-pending'
+        self.low_queue = self.root / 'telemetry-low-pending'
 
     @contextmanager
     def lock(self):
@@ -100,41 +98,63 @@ class Privacy:
         except (OSError, ValueError, RecursionError):
             return 'NONE', None
 
-    def grant(self):
+    def _profile(self, level):
+        if level == 'FULL':
+            return deployment()
+        if level == 'LOW':
+            return low_deployment(_https_address)
+        return {}
+
+    def _grant(self, level):
         """Return the permitted review generation and freshly validated deployment."""
-        level, identity = self._settings()
-        if level != 'FULL':
+        configured, identity = self._settings()
+        if configured != level or not identity:
             return None, {}
         record = _read_record(self.consent)
-        profile = deployment()
-        if not identity or not profile or record.get('level') != level:
+        if record.get('level') != level:
             return None, {}
-        if record.get('deployment') != profile['revision']:
+        if level == 'LOW' and not LOW_CODEC.is_file():
+            return None, {}
+        profile = self._profile(level)
+        if not profile or record.get('deployment') != profile['revision']:
             return None, {}
         epoch = record.get('epoch')
         if not isinstance(epoch, str) or not re.fullmatch(r'[0-9a-f]{32}', epoch):
             return None, {}
         return epoch, profile
 
+    def grant(self):
+        return self._grant('FULL')
+
+    def low_grant(self):
+        return self._grant('LOW')
+
     def describe(self):
         level, _ = self._settings()
-        epoch, profile = self.grant()
-        return {'schema': 1, 'level': level, 'outbound_level': 'FULL' if epoch else 'NONE',
+        epoch, profile = self._grant(level) if level != 'NONE' else (None, {})
+        return {'schema': 1, 'level': level, 'outbound_level': level if epoch else 'NONE',
                 'destination': profile.get('receiver'), 'relay': profile.get('relay'),
-                'low_availability': 'withheld_until_independent_aggregation_is_qualified',
+                'aggregators': [profile['leader'], profile['helper']] if epoch and level == 'LOW' else [],
+                'low_availability': 'qualified' if epoch and level == 'LOW' else 'withheld_until_reviewed',
                 'expiry': {'pending_hours': 24, 'received_full_days': FULL_RETENTION_DAYS,
                            'aggregate_low_days': LOW_RETENTION_DAYS}}
 
     def preview(self, level):
         if level not in LEVELS:
             raise ValueError('Choose NONE, LOW or FULL')
-        profile = deployment() if level == 'FULL' else {}
+        profile = self._profile(level)
         status = self.describe()
         status.update(preview_level=level, destination=profile.get('receiver'), relay=profile.get('relay'),
                       limitations=['Reports already delivered cannot be recalled.'])
         if level == 'LOW':
             status['contents'] = 'Approved fault totals and coarse bands from independently aggregated large batches.'
-            status['availability'] = 'Withheld. Secure aggregation and batch privacy have not been qualified.'
+            status['aggregators'] = [profile['leader'], profile['helper']] if profile else []
+            status['metrics'] = {key: CATEGORIES[key] for key in CATEGORIES
+                                 if not profile or key in profile['tasks']}
+            status['thresholds'] = {'reports': MIN_BATCH, 'per_cell': MIN_CELL, 'window_seconds': WINDOW}
+            status['availability'] = ('Configured independent aggregators'
+                                      if profile and LOW_CODEC.is_file() else
+                                      'Withheld. Secure aggregation or its local encoder is unavailable.')
         elif level == 'FULL':
             status['contents'] = ('Actual boundaries, holes, docks, accepted cutting and transit paths, driven trace, '
                                   'relative time, measured blade and mission transitions, and approved fault codes.')
@@ -179,28 +199,31 @@ class Privacy:
             if type(config.get('schema_version')) is not int or config['schema_version'] != 2:
                 raise ValueError('Expected configuration schema_version 2')
             existing, identity = self._settings()
-            profile = deployment() if level == 'FULL' else {}
-            if existing == level == 'FULL' and self.grant()[0] and confirmation is None:
+            profile = self._profile(level)
+            if existing == level and level != 'NONE' and self._grant(level)[0] and confirmation is None:
                 return self.describe()
-            wants_review = LEVELS.index(level) > LEVELS.index(existing) or level == 'FULL'
-            if wants_review:
-                reviewed = _read_record(self.review)
-                expires = reviewed.get('expires')
-                token = reviewed.get('token')
-                if (reviewed.get('level') != level or reviewed.get('config') != identity or
-                        reviewed.get('deployment') != profile.get('revision') or
-                        type(expires) not in (int, float) or not time.time() <= expires <= time.time()+PREVIEW_LIFETIME or
-                        not isinstance(token, str) or not isinstance(confirmation, str) or
-                        not secrets.compare_digest(confirmation, token)):
-                    raise ValueError('Preview this level, then confirm the current preview to enable it')
+            increasing = LEVELS.index(level) > LEVELS.index(existing)
+            decreasing = LEVELS.index(level) < LEVELS.index(existing)
+            reviewed = _read_record(self.review) if level != 'NONE' else {}
+            expires = reviewed.get('expires')
+            token = reviewed.get('token')
+            confirmed = (
+                reviewed.get('level') == level and reviewed.get('config') == identity and
+                reviewed.get('deployment') == profile.get('revision') and
+                type(expires) in (int, float) and time.time() <= expires <= time.time() + PREVIEW_LIFETIME and
+                isinstance(token, str) and isinstance(confirmation, str) and secrets.compare_digest(confirmation, token)
+            )
+            if (increasing or (level != 'NONE' and profile and not decreasing)) and not confirmed:
+                raise ValueError('Preview this level, then confirm the current preview to enable it')
             # Invalidate the previous generation before anything can become eligible.
             self._revoke()
             self.purge()
+            self.purge_low()
             config['telemetry'] = {**(config['telemetry'] if isinstance(config.get('telemetry'), dict) else {}),
                                    'level': level}
             atomic_write(self.config, yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode())
             self.review.unlink(missing_ok=True)
-            if level == 'FULL' and profile:
+            if confirmed and profile and (level == 'FULL' or LOW_CODEC.is_file()):
                 atomic_write(self.consent, json_bytes({'level': level,
                                                        'deployment': profile['revision'],
                                                        'epoch': secrets.token_hex(16)}))
@@ -251,13 +274,33 @@ class Privacy:
             atomic_write(self.queue / f'{epoch}-{report["report_id"]}-0.json', data)
             return True
 
+    def purge_low(self, epoch=None):
+        if not self.low_queue.is_dir():
+            return
+        now = time.time()
+        prefix = epoch + '-' if epoch else None
+        for path in self.low_queue.iterdir():
+            try:
+                metadata = path.stat(follow_symlinks=False)
+                if (prefix and path.name.startswith(prefix) and stat.S_ISREG(metadata.st_mode) and
+                        0 <= now - metadata.st_mtime <= QUEUE_LIFETIME):
+                    continue
+                if stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
+                    path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+        if epoch is None and not any(self.low_queue.iterdir()):
+            self.low_queue.rmdir()
+
     def reconcile(self):
         # Default NONE is read-only and creates no spool directory or worker.
-        if self.queue.exists() or self.consent.exists():
+        if self.queue.exists() or self.low_queue.exists() or self.consent.exists():
             with self.lock():
                 epoch, _ = self.grant()
+                low_epoch, _ = self.low_grant()
                 self.purge(epoch)
-                if epoch is None:
+                self.purge_low(low_epoch)
+                if epoch is None and low_epoch is None:
                     self._revoke()
-                return epoch
+                return epoch or low_epoch
         return None

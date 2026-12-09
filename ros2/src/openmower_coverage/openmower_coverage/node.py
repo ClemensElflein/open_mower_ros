@@ -185,12 +185,13 @@ class CoverageServer(Node):
         lines = self.generator(outline, holes, settings, canceled, deadline)
         segments = []
         count = 0
-        for line in lines:
+        for line, is_outline in lines:
             check_running(canceled, deadline)
             points = sample_line(line, sample_limit=MAX_SAMPLES - count)
             if len(points) > 1:
                 count += len(points)
                 segment = build_segment(points, request)
+                segment.outline_classification = segment.OUTLINE if is_outline else segment.INFILL
                 segment.id = stable_id((request.map_revision, request.area_id, len(segments), points))
                 segment.sample_ids = [f'{segment.id}:{index}' for index in range(len(points))]
                 segments.append(segment)
@@ -233,6 +234,8 @@ class CoverageServer(Node):
             if item.direction not in (CoverageSegment.FORWARD, CoverageSegment.REVERSE):
                 raise ValueError('legacy service must declare a driving direction for every path')
             segment = CoverageSegment(kind=kind, direction=item.direction, path=item.path)
+            if kind == CoverageSegment.CUT:
+                segment.outline_classification = segment.OUTLINE if item.is_outline else segment.INFILL
             samples = [yaw_from_pose(pose.pose) for pose in segment.path.poses]
             segment.id = stable_id((request.map_revision, request.area_id, len(segments),
                                     segment.kind, segment.direction, samples))
@@ -294,6 +297,9 @@ class CoverageServer(Node):
         has_cut = False
         for segment in result.segments:
             check_running(canceled, deadline)
+            if segment.outline_classification not in (
+                    segment.OUTLINE_UNKNOWN, segment.OUTLINE, segment.INFILL):
+                raise ValueError('provider returned an invalid outline classification')
             if segment.path.header.frame_id != self.frame or any(
                     pose.header.frame_id != self.frame for pose in segment.path.poses):
                 raise ValueError('provider path uses the wrong frame')

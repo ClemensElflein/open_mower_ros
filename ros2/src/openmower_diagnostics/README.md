@@ -31,11 +31,12 @@ through `diagnostic_updater` and the optional analyzer configuration in
 openmower telemetry get
 openmower telemetry preview FULL --map-output ./telemetry-preview.svg
 openmower telemetry set FULL --confirm CONFIRMATION_FROM_PREVIEW
-openmower telemetry set LOW
+openmower telemetry preview LOW
+openmower telemetry set LOW --confirm CONFIRMATION_FROM_PREVIEW
 openmower telemetry set NONE
 ```
 
-Run `telemetry preview LOW` and confirm it when moving from NONE to LOW.
+Confirm a LOW preview before enabling its aggregation destination. A downgrade to LOW without a reviewed destination stops FULL immediately and leaves sharing withheld.
 The local owner app can use the same `Privacy.describe`, `Privacy.preview` and
 `Privacy.set_level` methods.
 
@@ -126,27 +127,90 @@ OHTTP. There is no direct delivery fallback. A TLS proxy may forward the
 configured gateway path only and must omit access logs. The gateway rejects
 plaintext JSON and unrecognized report fields.
 
-### LOW release status
+### LOW private aggregation
 
-LOW is visible as a preference and all metrics are withheld in this release.
-The FULL route cannot accept LOW. No purpose-built secure aggregation backend
-is shipped. [Janus](https://github.com/divviup/janus) with
-[DAP draft 09](https://datatracker.ietf.org/doc/html/draft-ietf-ppm-dap-09) is a
-candidate whose separate leader and helper can validate encrypted shares.
-Before enabling any metric, qualify a pinned release across independent
-operators with a fixed, non-overlapping collection window. Require one
-bounded contribution per metric per window and retain the same random report
-ID through retries. Verify the replay and expiry behavior before deployment.
-Thresholding accepted report counts does not count distinct devices. Release
-criteria must address repeated contributions, small cohorts, rare cells,
-differencing between collections and timing correlation. The collector must
-withhold results without adequately large disjoint batches and expire any
-published aggregate within 90 days. No dates, identifiers, per-mower events or
-precise measurements may appear in the released totals.
+LOW uses [Janus DAP draft 09](https://datatracker.ietf.org/doc/html/draft-ietf-ppm-dap-09)
+and the pinned [libprio Prio3Histogram](https://crates.io/crates/prio/0.16.8)
+implementation. Each approved metric is a separate task with two bins. A
+mower samples only fresh typed status. For each task and UTC day, it produces
+one encrypted contribution, with a value in precisely one bin.
+
+| Task | Bins |
+| --- | --- |
+| `hardware_feedback` | Available, or one reviewed drive/mainboard/xbot feedback fault occurred |
+| `esc_heat` | Normal, or the motor thermal limit flag was observed |
+| `gnss_position` | Any observed unqualified position, or all observed positions qualified |
+
+An installation stores a local high-water mark to prevent same-window
+contributions across restarts or renewed consent. Pending packets contain two
+separately encrypted Janus input shares. A retry reuses the same DAP report
+and random report ID. The mower makes at most three durable attempts before
+the end of the following day. It selects a random pending task for each
+scheduled send, padded and encrypted to a separate OHTTP relay. There is no
+plaintext or direct upload fallback.
+
+Leader and helper independently validate and aggregate their shares. They
+must have separate operators, keys, logging and infrastructure. The relay
+must also have a separate operator. It sees the mower's network address and
+fixed-size ciphertext. DAP's leader sees the report's task, window start,
+random per-window report ID and encrypted helper share. Report IDs and window
+timestamps are protocol inputs. The project receives only gate-approved
+histogram counts and the approved metric name. It receives no report ID,
+window timestamp, installation ID, exact sensor reading, location or event
+text. Timing can still correlate traffic when operators collude or a fleet is
+small. A collector has access to the whole histogram inside its private release
+environment.
+
+Run separate Janus 0.7.118 leader and helper deployments. Provision every metric
+as a time-interval task with a precision of one day, Prio3Histogram with length
+2 and chunk length 1, minimum batch size 100, a three-day report expiry, and
+different leader and helper HPKE public keys for the X25519/HKDF-SHA256/
+AES-128-GCM suite. Disable access logs and correlation headers. Configure an
+RFC 9458 gateway at the leader to accept the fixed `PUT` report resource for
+each task and route to the private Janus leader. The relay forwards the
+encrypted request and cannot read its task or change the DAP report. Put the
+collector on an isolated privacy service. Have it query each closed UTC day
+only once after a 24-hour retry grace and a further 15-minute margin. The
+collector validates the authenticated Janus aggregation result, rejects
+cohorts below 100 accepted reports, and withholds the entire result when either
+cell has fewer than 20 reports. This prevents recovering a suppressed bin from
+its complement. Do not equate reports with distinct people or devices. New
+weekly or overlapping windows require a new privacy assessment. Verify an
+appropriate cohort and independence before enabling each task.
+
+Build the binary in `low_codec` with `cargo build --release --locked` and install
+it at `/usr/local/bin/openmower-low-telemetry`. The same optional worker socket
+uses the deployment's root-owned `/etc/openmower/telemetry-low-deployment.json`.
+This requires `schema: 1`, protocol `DAP-09+RFC9458`, HTTPS URLs for `leader`,
+`helper` and `relay`, distinct names for `leader_operator`, `helper_operator` and
+`relay_operator`, the pinned gateway `key_config`, `min_batch: 100`,
+`min_cell: 20`, `window_seconds: 86400` and a `tasks` object keyed by approved
+metric names. A task supplies its Janus base64url `task` ID, and hex
+`leader_hpke` and `helper_hpke` DAP-encoded public configurations. These can be
+enrolled out of band without giving the mower an aggregator key-discovery
+endpoint. Incomplete policies and unsupported tasks are withheld. Neither
+this repository nor the default ROS deployment config points to a public
+telemetry service.
+
+Use `openmower-low-telemetry collect COLLECTOR_CONFIG WINDOW_START PRIVATE_VAULT`
+on the privacy service. The config requires the Janus `task`, approved
+`metric`, HTTPS `leader`, authenticated `token` and `collector_key` using Janus
+JSON serialization. The binary reserves each metric/window before collecting
+and emits only a release-approved JSON result. Publish only that JSON. Keep
+the working vault private and run `openmower-low-telemetry expire PRIVATE_VAULT`
+every day. Retention for released counts is at most 90 days, including backups.
+Expire aggregator shares and replay records at the task's configured three-day
+limit. LOW cannot ship until those operational controls are qualified with
+independent operators for the deployment.
 
 ## Local verification
 
 `colcon test --packages-select openmower_diagnostics` runs the offline and
-typed ROS checks. Build the optional codec and set `OPENMOWER_TEST_OHTTP_CODEC`
-to its absolute path for the TLS loopback relay and receiver check. These tests
-use synthetic inputs and no public telemetry endpoint.
+typed ROS checks. Build both optional codecs and set `OPENMOWER_TEST_OHTTP_CODEC`
+and `OPENMOWER_TEST_LOW_CODEC` to their paths for the TLS loopback relay tests and
+the real FULL receiver CLI check. Run `cargo test --locked` under `low_codec` to
+exercise two local aggregator fixtures using real Janus wire messages, separate
+HPKE keys and libprio proof verification. The official Janus Collector client
+retrieves authenticated aggregate shares from a local fixture. The tests cover
+repeated uploads, insufficient cohorts, rare cells and successful release.
+They use synthetic inputs and no public endpoint.
