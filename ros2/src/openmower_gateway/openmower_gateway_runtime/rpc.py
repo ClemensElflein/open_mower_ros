@@ -116,6 +116,8 @@ class Rpc:
                 handler = self.methods.get(method)
             if handler is None and provider is None:
                 raise RpcError(-32601, f'Method "{method[:96]}" not found')
+            if method == 'params.set' and not packet.source.local:
+                raise RpcError(-32601, 'Method "params.set" requires the local broker')
             if method in self.mutations or method in PRIVATE_WRITES or provider is not None:
                 if packet.source.read_only:
                     raise RpcError(-32002, 'Broker connection is read-only')
@@ -123,8 +125,6 @@ class Rpc:
                     raise RpcError(-32003, 'Retained or replayed commands are rejected')
                 if not self.gateway.history.reserve(request_id):
                     raise RpcError(-32003, 'Request ID was already used or replay storage is full')
-            if method == 'params.set' and (not packet.source.local or packet.retained or packet.duplicate):
-                raise RpcError(-32002, 'Legacy settings previews require a live local request')
             if provider is not None:
                 self.forward(provider, method, params, packet, request_id)
             else:

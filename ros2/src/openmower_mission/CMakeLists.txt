@@ -35,7 +35,7 @@ add_library(openmower_mission_graph SHARED src/graph.cpp)
 target_link_libraries(openmower_mission_graph PRIVATE openmower_mission_core tinyxml2::tinyxml2 pluginlib::pluginlib yasmin::yasmin)
 pluginlib_export_plugin_description_file(yasmin plugins.xml)
 
-add_executable(mission_node src/node.cpp src/execution.cpp src/map.cpp)
+add_executable(mission_node src/node.cpp src/execution.cpp src/map.cpp src/tuning.cpp)
 target_link_libraries(mission_node PRIVATE
   openmower_mission_core openmower_mission_graph nlohmann_json::nlohmann_json SQLite::SQLite3
   action_msgs::action_msgs ament_index_cpp::ament_index_cpp geometry_msgs::geometry_msgs

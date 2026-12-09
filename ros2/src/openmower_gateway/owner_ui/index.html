@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenMower owner settings</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div><p class="brand">OpenMower</p><h1>Owner settings</h1></div>
+    <button id="logout" type="button" class="quiet" hidden>Sign out</button>
+  </header>
+  <main>
+    <p id="status" role="status" aria-live="polite"></p>
+    <section id="login" class="panel login">
+      <h2>Sign in</h2>
+      <p>Use your owner account on the mower’s local MQTT broker.</p>
+      <form id="login-form" method="post" action="/owner/api/login" autocomplete="off">
+        <label>MQTT username<input id="username" required maxlength="128" autocomplete="off"></label>
+        <label>MQTT password<input id="password" type="password" required maxlength="256" autocomplete="off"></label>
+        <button type="submit" disabled>Sign in</button>
+      </form>
+      <noscript><p>Enable JavaScript to sign in.</p></noscript>
+    </section>
+    <div id="console" class="console" hidden>
+      <section class="panel">
+        <h2>Coverage settings</h2>
+        <p>Apply changes while the mission is idle and has no unfinished job. Save changes to keep them across restarts.</p>
+        <form id="coverage">
+          <div id="fields" class="fields"></div>
+          <div class="actions">
+            <button type="button" id="settings-preview" class="quiet">Preview edits</button>
+            <button type="button" id="settings-apply" class="quiet">Apply for this session</button>
+            <button type="button" id="settings-save">Save to mower</button>
+            <button type="button" id="settings-rollback" class="quiet">Restore saved settings</button>
+          </div>
+        </form>
+        <p id="settings-state"></p>
+      </section>
+      <section class="panel">
+        <h2>Project telemetry</h2>
+        <dl class="levels"><dt>Saved level</dt><dd id="saved-level">—</dd><dt>Outbound level</dt><dd id="outbound-level">—</dd></dl>
+        <fieldset id="levels">
+          <legend>Review a sharing level</legend>
+          <label><input type="radio" name="level" value="NONE" checked>Off</label>
+          <label><input type="radio" name="level" value="LOW">Low</label>
+          <label><input type="radio" name="level" value="FULL">Full</label>
+        </fieldset>
+        <div class="actions">
+          <button type="button" id="telemetry-preview" class="quiet">Show preview</button>
+          <button type="button" id="telemetry-confirm" disabled>Confirm level</button>
+        </div>
+        <section id="preview" class="preview" hidden>
+          <h3 id="preview-level"></h3>
+          <p id="preview-content"></p>
+          <dl id="preview-details"></dl>
+          <ul id="preview-limits"></ul>
+          <canvas id="preview-map" width="640" height="360" aria-label="Transformed map outline in the outbound preview" hidden></canvas>
+          <details id="preview-report" hidden><summary>View report data</summary><pre id="report"></pre></details>
+        </section>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

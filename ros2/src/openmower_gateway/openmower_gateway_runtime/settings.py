@@ -30,7 +30,7 @@ class Field:
     def metadata(self):
         return {'title': self.label, 'type': 'integer' if self.kind is int else 'number',
                 'minimum': self.low, 'maximum': self.high, 'default': self.default,
-                'requires_restart': True}
+                'live_editable': True}
 
 
 FIELDS = {
@@ -46,10 +46,8 @@ PREFIX = '/mower_logic/'
 class Settings:
     def __init__(self, path):
         self.path = Path(path)
-        # Compare with the effective choices when this gateway started. A
-        # changed filename or credentials should not report an app-edit restart.
         _, config = self.read()
-        self.startup = self.values(config)
+        self.values(config)
 
     def read(self):
         raw, config = read_config(self.path)
@@ -78,8 +76,7 @@ class Settings:
                 info['readOnly'] = True
                 info['reason_code'] = 'NODE_OVERRIDE'
             schema[PREFIX + name] = info
-        return {'schema': 1, 'revision': revision, 'values': values, 'fields': schema,
-                'restart_required': values != self.startup}
+        return {'schema': 1, 'revision': revision, 'values': values, 'fields': schema}
 
     def preview(self, params):
         revision, config = self.read()
@@ -87,8 +84,7 @@ class Settings:
         if expected is not None and revision != expected:
             raise conflict(revision)
         updates = self.edit(config, edits)
-        return {'schema': 1, 'revision': revision, 'params': updates,
-                'requires_restart': self.values(config) != self.startup}
+        return {'schema': 1, 'revision': revision, 'params': updates, 'values': self.values(config)}
 
     def save(self, params):
         expected, edits = self.input(params, require_revision=True)
@@ -106,26 +102,49 @@ class Settings:
                 body = yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
                 atomic_write(self.path, body)
                 revision = hashlib.sha256(body).hexdigest()
-        return {'schema': 1, 'revision': revision, 'params': updates,
-                'saved': True, 'requires_restart': current != self.startup}
+        return {'schema': 1, 'revision': revision, 'params': updates, 'values': current, 'saved': True}
 
     @staticmethod
     def input(params, require_revision):
         if not isinstance(params, dict) or set(params) - {'params', 'expected_revision'}:
             raise ValueError('Expected params and optional expected_revision')
         expected = params.get('expected_revision')
-        if (require_revision or expected is not None) and (
-            not isinstance(expected, str) or len(expected) != 64 or
-            any(char not in '0123456789abcdef' for char in expected)
-        ):
-            raise ValueError('Read the current settings revision before saving')
+        if require_revision or expected is not None:
+            Settings.validate_revision(expected)
         edits = params.get('params')
         if not isinstance(edits, dict) or not 1 <= len(edits) <= len(FIELDS):
             raise ValueError('Expected a nonempty object of editable parameter values')
         return expected, edits
 
-    def edit(self, config, edits):
-        logic, overrides = nested(config)
+    @staticmethod
+    def validate_revision(expected):
+        if (not isinstance(expected, str) or len(expected) != 64 or
+                any(char not in '0123456789abcdef' for char in expected)):
+            raise ValueError('Read the current settings revision first')
+
+    def session_edits(self, params):
+        expected, edits = self.input(params, require_revision=False)
+        revision, config = self.read()
+        if expected is not None and revision != expected:
+            raise conflict(revision)
+        return self.normalize(config, edits)
+
+    def rollback(self, params):
+        if not isinstance(params, dict) or set(params) != {'expected_revision'}:
+            raise ValueError('Expected the current settings revision')
+        expected = params['expected_revision']
+        self.validate_revision(expected)
+        revision, config = self.read()
+        if revision != expected:
+            raise conflict(revision)
+        _, overrides = nested(config)
+        values = self.values(config)
+        return {PREFIX + name: values[PREFIX + name] for name, field in FIELDS.items()
+                if field.ros_name not in overrides}
+
+    @staticmethod
+    def normalize(config, edits):
+        _, overrides = nested(config)
         updates = {}
         for full, value in edits.items():
             field = FIELDS.get(full.removeprefix(PREFIX)) if full.startswith(PREFIX) else None
@@ -134,6 +153,11 @@ class Settings:
             if field.ros_name in overrides:
                 raise ValueError(f'{field.label} is set by a node override')
             updates[full] = field.validate(value)
+        return updates
+
+    def edit(self, config, edits):
+        logic, _ = nested(config)
+        updates = self.normalize(config, edits)
         for full, value in updates.items():
             logic[full.removeprefix(PREFIX)] = value
         effective = self.values(config)

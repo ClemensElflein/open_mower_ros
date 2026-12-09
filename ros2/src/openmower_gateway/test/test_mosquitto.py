@@ -108,6 +108,7 @@ class Mower(Node):
             ('outline_overlap_count', 0), ('skip_area_outline', False), ('skip_obstacle_outlines', False),
             ('skip_fill', False), ('allow_reverse', False), ('allow_pivot', True), ('min_turn_radius', 0.0),
             ('cut_width', 0.22), ('clearance_radius', 0.38), ('fill', 'linear'), ('mow_angle_degrees', 0.0),
+            ('mow_angle_increment_degrees', 0.0), ('tracking_corridor', 0.13), ('endpoint_tolerance', 0.12),
             ('mow_angle_offset_is_absolute', False),
             ('tracking_corridor', 0.13), ('endpoint_tolerance', 0.12),
         ])
@@ -473,17 +474,19 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
                       'parameters: {mower_logic: {outline_count: 1}}\nprivate_value: stay-local\n')
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
                      '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
-                     '-p', 'local_owner_rpc_enabled:=true', '-p', f'config_path:={config}',
+                     '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_port:=0', '-p', f'config_path:={config}',
                      '-p', f'data_dir:={tmp_path}', '-p', 'external_mqtt_enabled:=true',
                      '-p', 'external_mqtt_host:=127.0.0.1', '-p', f'external_mqtt_port:={external_port}',
                      '-p', 'external_mqtt_topic_prefix:=observer'])
     executor = SingleThreadedExecutor()
     gateway = Gateway()
+    fixture = Mower()
     observer = Node('status_observer')
     heartbeat = []
     observer.create_subscription(String, 'gateway/status', lambda msg: heartbeat.append(json.loads(msg.data)), LATCHED)
     executor.add_node(gateway)
     executor.add_node(observer)
+    executor.add_node(fixture)
 
     def recv(client, topic, test=lambda _value: True):
         until = time.monotonic() + 5
@@ -505,7 +508,48 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         return recv(client, 'owner/rpc/response' if private else 'rpc/response',
                     lambda value: value.get('id') == tag)
 
+    from concurrent.futures import ThreadPoolExecutor
+    import urllib.error
+    import urllib.request
+
+    http = ThreadPoolExecutor(max_workers=1)
+
+    def browser(endpoint, body, *, cookie=None, origin=None):
+        def send():
+            headers = {'Content-Type': 'application/json',
+                       'Origin': origin or gateway.owner_ui.origin}
+            if cookie:
+                headers['Cookie'] = cookie
+            url = gateway.owner_ui.origin + '/owner/api/' + endpoint
+            req = urllib.request.Request(url, json.dumps(body).encode(), headers)
+            try:
+                response = urllib.request.urlopen(req, timeout=9)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                return response.code, json.load(response), response.headers.get('Set-Cookie')
+
+        work = http.submit(send)
+        deadline = time.monotonic() + 10
+        while not work.done() and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.025)
+        return work.result(timeout=0)
+
     try:
+        index = urllib.request.urlopen(gateway.owner_ui.origin).read().decode()
+        assert 'Coverage settings' in index and 'Project telemetry' in index
+        assert browser('rpc', {'method': 'telemetry.get'}, origin='http://other.invalid')[0] == 403
+        assert browser('rpc', {'method': 'telemetry.get'})[0] == 401
+        assert browser('login', {'username': 'owner', 'password': 'wrong'})[0] == 401
+        code, result, cookie = browser('login', {'username': 'owner', 'password': 'test-pass'})
+        assert code == 200 and result['signed_in']
+        assert 'HttpOnly' in cookie and 'SameSite=Strict' in cookie and 'Secure' in cookie
+        cookie = cookie.split(';', 1)[0]
+        code, result, _ = browser('rpc', {'method': 'telemetry.get'}, cookie=cookie)
+        assert code == 200 and result['result']['level'] == 'NONE'
+        assert browser('logout', {}, cookie=cookie)[0] == 200
+        assert browser('rpc', {'method': 'telemetry.get'}, cookie=cookie)[0] == 401
+
         info = recv(ordinary, 'params/info/json')
         assert info['values']['/mower_logic/outline_count'] == 1
         assert 'revision' not in info and 'stay-local' not in json.dumps(info)
@@ -523,12 +567,12 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         edits = {'params': {'/mower_logic/outline_count': 2}}
         assert request(ordinary, 'params.set', 'legacy', edits)['result'] == edits['params']
         assert 'outline_count: 1' in config.read_text()
-        assert request(owner, 'params.preview', 'cfg-preview', edits, private=True)['result']['requires_restart']
+        assert request(owner, 'params.preview', 'cfg-preview', edits, private=True)['result']['requires_restart'] is False
         assert request(owner, 'params.save', 'bad', {
             'expected_revision': old['revision'], 'params': {'/mower_logic/enable_mower': True},
         }, private=True)['error']['code'] == -32602
         saved = request(owner, 'params.save', 'save', {**edits, 'expected_revision': old['revision']}, private=True)
-        assert saved['result']['saved'] and saved['result']['requires_restart']
+        assert saved['result']['saved'] and saved['result']['requires_restart'] is False
         assert 'outline_count: 2' in config.read_text() and 'private_value: stay-local' in config.read_text()
         assert request(owner, 'params.save', 'conflict', {**edits, 'expected_revision': old['revision']},
                        private=True)['error']['data']['reason_code'] == 'SETTINGS_REVISION_CONFLICT'
@@ -549,8 +593,12 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         assert heartbeat[-1]['stamp_unix'] > heartbeat[-2]['stamp_unix']
         assert heartbeat[-1]['local_connected']
     finally:
+        http.shutdown(wait=True)
         gateway.close()
         gateway.destroy_node()
+        fixture.action.destroy()
+        fixture.preview_action.destroy()
+        fixture.destroy_node()
         observer.destroy_node()
         executor.shutdown()
         rclpy.shutdown()

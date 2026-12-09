@@ -461,6 +461,7 @@ void MissionNode::attach_viewer() {
   if (declare_parameter("publish_yasmin_viewer", true)) {
     viewer_ = std::make_shared<yasmin_viewer::YasminViewerPub>(graph_->machine(), "OpenMowerMission_v1");
   }
+  initialize_coverage_tuning();
 }
 
 bool MissionNode::fresh(const builtin_interfaces::msg::Time& stamp, Clock::time_point received, double seconds) const {

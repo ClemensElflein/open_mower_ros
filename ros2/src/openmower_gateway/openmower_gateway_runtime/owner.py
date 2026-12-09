@@ -1,17 +1,20 @@
-"""Local configuration and telemetry operations isolated from the ROS I/O loop."""
+"""Local configuration, live mission tuning and owner consent."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from openmower_diagnostics.privacy import Privacy
+from rcl_interfaces.srv import GetParameters, SetParametersAtomically
+from rclpy.parameter import Parameter, parameter_value_to_python
 
-from .settings import Settings
+from .settings import FIELDS, PREFIX, Settings
 from .wire import RpcError
 
 OWNER_METHODS = frozenset({
-    'params.get', 'params.preview', 'params.save',
+    'params.get', 'params.preview', 'params.set', 'params.save', 'params.rollback',
     'telemetry.get', 'telemetry.preview', 'telemetry.set',
 })
-PRIVATE_WRITES = frozenset({'params.save', 'telemetry.preview', 'telemetry.set'})
+PRIVATE_WRITES = frozenset({'params.set', 'params.save', 'params.rollback', 'telemetry.preview', 'telemetry.set'})
 
 
 class OwnerConfig:
@@ -21,19 +24,35 @@ class OwnerConfig:
         self.privacy = Privacy(config_path, data_dir, map_path or None) if config_path else None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mower-settings')
         self.pending = None
+        self.applying = False
+        self.polling = False
+        self.poll_after = 0.0
+        self.live = None
+        self.epoch = 0
+        self.get_parameters = gateway.create_client(GetParameters, 'openmower_mission/get_parameters')
+        self.set_parameters = gateway.create_client(SetParametersAtomically,
+                                                     'openmower_mission/set_parameters_atomically')
         if config_path:
             try:
                 self.settings = Settings(config_path)
             except (OSError, ValueError, RecursionError):
                 gateway.get_logger().warning('Application settings could not be loaded from installation YAML')
 
+    def loaded(self, result):
+        live_known = self.live is not None
+        updates = ({name: value for name, value in self.live.items() if value != result['values'].get(name)}
+                   if live_known else {})
+        return {**result, 'effective_values': self.live, 'session_overrides': updates,
+                'requires_restart': bool(updates) if live_known else None,
+                'restart_required': bool(updates) if live_known else None}
+
     def describe_settings(self):
         if self.settings is None:
             return None
-        return self.settings.describe()
+        return self.loaded(self.settings.describe())
 
     def request(self, method, params, packet, request_id):
-        if self.pending is not None:
+        if self.pending is not None or self.applying:
             raise RpcError(-32001, 'A settings operation is already in progress')
         self.pending = (self.worker.submit(self.execute, method, params), packet, request_id, method)
 
@@ -43,10 +62,13 @@ class OwnerConfig:
                 raise RpcError(-32001, 'Installation settings are unavailable')
             if method == 'params.get':
                 return self.settings.describe()
+            if method == 'params.set':
+                return self.settings.session_edits(params)
             if method == 'params.save':
                 return self.settings.save(params)
-            result = self.settings.preview(params)
-            return result['params'] if method == 'params.set' else result
+            if method == 'params.rollback':
+                return self.settings.rollback(params)
+            return self.settings.preview(params)
         if self.privacy is None:
             raise RpcError(-32001, 'Telemetry settings are unavailable')
         if method == 'telemetry.get':
@@ -64,22 +86,80 @@ class OwnerConfig:
         return self.privacy.set_level(level, confirmation)
 
     def tick(self):
+        self.poll_live()
         if self.pending is None or not self.pending[0].done():
             return
         future, packet, request_id, method = self.pending
         self.pending = None
+        respond = lambda result=None, error=None: self.gateway.rpc.reply(packet, request_id, result, error)
         try:
             result = future.result()
         except RpcError as error:
-            self.gateway.rpc.reply(packet, request_id, error=error)
+            respond(error=error)
         except (ValueError, RecursionError) as error:
-            self.gateway.rpc.reply(packet, request_id, error=RpcError(-32602, str(error)))
+            respond(error=RpcError(-32602, str(error)))
         except OSError:
-            self.gateway.rpc.reply(packet, request_id, error=RpcError(-32001, 'Local settings storage is unavailable'))
+            respond(error=RpcError(-32001, 'Local settings storage is unavailable'))
         else:
+            if method in ('params.set', 'params.rollback'):
+                if packet.source.valid(packet.generation):
+                    self.apply_live(result, respond, method == 'params.rollback')
+                return
+            if method.startswith('params.'):
+                result = self.loaded(result)
             if method in ('params.save', 'telemetry.set'):
                 self.gateway.publish_parameters()
-            self.gateway.rpc.reply(packet, request_id, result)
+            respond(result)
+
+    def poll_live(self):
+        now = time.monotonic()
+        if (self.settings is None or self.polling or self.applying or now < self.poll_after):
+            return
+        self.poll_after = now + 1.0
+        self.polling = True
+        epoch = self.epoch
+
+        def done(reply, error):
+            self.polling = False
+            if epoch != self.epoch:
+                return
+            values = None
+            if error is None:
+                try:
+                    values = {PREFIX + key: field.validate(parameter_value_to_python(value))
+                              for (key, field), value in zip(FIELDS.items(), reply.values, strict=True)}
+                except ValueError:
+                    pass
+            if self.live != values:
+                self.live = values
+                self.gateway.publish_parameters()
+
+        request = GetParameters.Request(names=[field.ros_name for field in FIELDS.values()])
+        self.gateway.rpc.call(self.get_parameters, request, done)
+
+    def apply_live(self, edits, respond, rollback):
+        if not edits:
+            respond({'applied': {}, 'effective_values': self.live} if rollback else {})
+            return
+        self.applying = True
+        self.epoch += 1
+        values = [Parameter(FIELDS[full.removeprefix(PREFIX)].ros_name, value=value).to_parameter_msg()
+                  for full, value in edits.items()]
+
+        def done(reply, error):
+            self.applying = False
+            self.poll_after = 0.0
+            if error is not None:
+                respond(error=error)
+            elif not reply.result.successful:
+                respond(error=RpcError(-32002, reply.result.reason, {'reason_code': 'LIVE_SETTINGS_REJECTED'}))
+            else:
+                if self.live is not None:
+                    self.live = {**self.live, **edits}
+                self.gateway.publish_parameters()
+                respond({'applied': edits, 'effective_values': self.live} if rollback else edits)
+
+        self.gateway.rpc.call(self.set_parameters, SetParametersAtomically.Request(parameters=values), done)
 
     def close(self):
         self.worker.shutdown(wait=False, cancel_futures=True)

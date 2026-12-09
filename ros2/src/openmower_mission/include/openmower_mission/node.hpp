@@ -123,6 +123,7 @@ class MissionNode final : public rclcpp::Node {
   void commit_map(std::string revision, std::string data, bool clearing, bool keep_recording = false);
   void reset_plan(Checkpoint& checkpoint);
 
+  void initialize_coverage_tuning();
   void request_plan();
   void accept_plan(const Coverage::Result& result);
   void publish_plan(const std::vector<Segment>& segments);
@@ -271,6 +272,8 @@ class MissionNode final : public rclcpp::Node {
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
   Map map_;
   Coverage::Goal coverage_settings_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr tune_validation_;
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr tune_commit_;
   bool mow_angle_absolute_{false};
   std::optional<Coverage::Goal> coverage_request_;
   std::vector<Segment> segments_;

@@ -28,6 +28,7 @@ from std_msgs.msg import String
 from .heatmap import Heatmaps
 from .history import History
 from .owner import OwnerConfig
+from .owner_http import OwnerServer
 from .preview import Preview
 from .rpc import Rpc
 from .simulation import Simulation
@@ -98,7 +99,9 @@ class Gateway(Node):
         if local_owner and not local_user:
             self.get_logger().warning('Owner RPC requires a named account on the local broker')
             local_owner = False
-        self.local = Broker(param('mqtt_host', '127.0.0.1'), param('mqtt_port', 1883),
+        local_host = param('mqtt_host', '127.0.0.1')
+        local_port = param('mqtt_port', 1883)
+        self.local = Broker(local_host, local_port,
                             param('mqtt_prefix', ''), self.enqueue, local=True,
                             username=local_user, password=local_password, tls=local_tls,
                             owner_enabled=local_owner)
@@ -168,6 +171,15 @@ class Gateway(Node):
             self.remote = RemoteSocket(socket_host, socket_port, self.enqueue)
         for broker in self.brokers:
             broker.start()
+        self.owner_ui = None
+        ui_enabled = param('owner_ui_enabled', local_owner)
+        ui_port = param('owner_ui_port', 8765)
+        if ui_enabled and local_owner:
+            try:
+                self.owner_ui = OwnerServer(ui_port, local_host, local_port, self.local.prefix, local_tls)
+                self.get_logger().info(f'Owner view listening at {self.owner_ui.origin}')
+            except OSError:
+                self.get_logger().warning('Could not start the local owner view')
 
     def close(self):
         if self.context.ok():
@@ -177,6 +189,8 @@ class Gateway(Node):
             self.remote.close()
         for broker in self.brokers:
             broker.close()
+        if self.owner_ui is not None:
+            self.owner_ui.close()
         self.owner.close()
         self.history.close()
 
@@ -189,7 +203,7 @@ class Gateway(Node):
         except (ValueError, OSError, RecursionError):
             settings = None
         if settings is not None:
-            params.update(settings['values'])
+            params.update(settings['effective_values'] or settings['values'])
         self.publish_json('params/json', params, retained=True)
         public_info = {key: value for key, value in settings.items() if key != 'revision'} if settings else None
         self.publish('params/info/json', encode(public_info) if public_info else b'',
