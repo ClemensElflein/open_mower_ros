@@ -10,6 +10,7 @@ import tempfile
 import time
 
 import rclpy
+from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
 from openmower_interfaces.msg import ActuatorCommand, HardwareStatus
 from openmower_interfaces.srv import AcknowledgeEmergency
@@ -73,7 +74,8 @@ def main():
             )
             rclpy.init()
             n = rclpy.create_node("wire_roundtrip_observer")
-            hw, odom = [], []
+            hw, odom, wheel_twist = [], [], []
+            wheel_odom = [] if opt.backend == "gazebo" else odom
 
             def set_hw(msg):
                 hw[:] = [msg]
@@ -81,8 +83,17 @@ def main():
             def set_odom(msg):
                 odom[:] = [msg]
 
+            def set_wheel_twist(msg):
+                wheel_twist[:] = [msg]
+
             n.create_subscription(HardwareStatus, "hardware/status", set_hw, qos_profile_sensor_data)
             n.create_subscription(Odometry, "simulation/observed_odom", set_odom, 10)
+            if opt.backend == "gazebo":
+                def set_wheel_odom(msg):
+                    wheel_odom[:] = [msg]
+
+                n.create_subscription(Odometry, "simulation/odom", set_wheel_odom, 10)
+            n.create_subscription(TwistStamped, "hardware/twist", set_wheel_twist, qos_profile_sensor_data)
             pub = n.create_publisher(ActuatorCommand, "hardware/command", 1)
             ack = n.create_client(AcknowledgeEmergency, "hardware/acknowledge")
 
@@ -115,16 +126,17 @@ def main():
             until(lambda: pub.get_subscription_count() > 0, 5, "single command subscriber")
             seq = 1
 
-            def publish_permit(speed=None, blade=False, blade_request=0):
+            def publish_permit(speed=None, blade=False, blade_request=0, angular=0.0):
                 nonlocal seq
                 msg = ActuatorCommand()
                 msg.header.stamp = n.get_clock().now().to_msg()
                 msg.session_id = token
                 msg.sequence = seq
                 seq += 1
-                msg.enable_drive = speed is not None
+                msg.enable_drive = speed is not None or angular != 0.0
                 if speed is not None:
                     msg.twist.linear.x = speed
+                msg.twist.angular.z = angular
                 msg.enable_blade = blade
                 msg.blade_request_id = blade_request
                 pub.publish(msg)
@@ -160,8 +172,19 @@ def main():
             drive_until(0.10, lambda: hw[0].dock_contact and hw[0].charging, 8)
             assert hw[0].dock_contact and hw[0].charging, "Charger feedback absent on physical return"
             assert not hw[0].blade_feedback_valid or abs(hw[0].blade_rpm) < 1
+
+            def turning(rate):
+                publish_permit(angular=rate)
+                if not wheel_twist or not wheel_odom:
+                    return False
+                measured = wheel_twist[-1].twist.angular.z
+                source_rate = wheel_odom[0].twist.twist.angular.z
+                return measured * rate > 0.1 and abs(measured - source_rate) < 0.08
+
+            for rate in (0.55, -0.55):
+                until(lambda: turning(rate), 5, f"calibrated wheel yaw at turn command {rate}")
             print(
-                f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, blade standstill, dock contact and charging verified"
+                f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, blade standstill, dock contact, charging and calibrated turns verified"
             )
         finally:
             if rclpy.ok():

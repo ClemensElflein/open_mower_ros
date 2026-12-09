@@ -1,5 +1,6 @@
 #include "authority.hpp"
 #include "panel_actions.hpp"
+#include "v2_firmware.hpp"
 #include "wire_peer.hpp"
 
 #include <unistd.h>
@@ -90,9 +91,16 @@ int main() {
   check(v2_hold && v2_hold->power_hold + v2_hold->rpm_delay == 14s);
   for (const auto* release : {"v1.4.0", "v1.4.1", "v1.4.2", "v1.4.3", "v1.5.0"}) {
     check(blade_timing(false, release, "YardForce") == v2_hold);
+    check(v2_firmware::wheel_yaw(release, "YardForce") == v2_firmware::WheelYaw::HalfWheelSpeedDifference);
   }
   const auto sim = blade_timing(false, "1.0.0-simulation", "Simulation");
   check(sim && sim->rpm_delay == 100ms);
+  check(blade_timing(false, "1.1.0-simulation", "Simulation") == sim);
+  check(v2_firmware::wheel_yaw("1.0.0-simulation", "Simulation") == v2_firmware::WheelYaw::RadiansPerSecond);
+  check(v2_firmware::wheel_yaw("1.1.0-simulation", "Simulation") == v2_firmware::WheelYaw::HalfWheelSpeedDifference);
+  check(v2_firmware::wheel_yaw("v1.5.0-9-g1193063", "YardForce") == v2_firmware::WheelYaw::HalfWheelSpeedDifference);
+  check(v2_firmware::wheel_yaw("v1.5.0-9-g1193063-dirty", "YardForce") == v2_firmware::WheelYaw::Unknown);
+  check(v2_firmware::wheel_yaw("1.1.0-simulation", "YardForce") == v2_firmware::WheelYaw::Unknown);
   check(!blade_timing(false, "unknown", "YardForce"));
   check(!blade_timing(false, "v1.4.3-custom", "YardForce"));
   check(!blade_timing(false, "v1.5.0-9-g1193063-dirty", "YardForce"));

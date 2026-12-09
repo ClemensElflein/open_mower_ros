@@ -67,15 +67,30 @@ class Emergency final : public EmergencyServiceBase {
 
 class Drive final : public DiffDriveServiceBase {
  public:
-  explicit Drive(const std::filesystem::path& malformed) : DiffDriveServiceBase(ids::DIFF_DRIVE), malformed_(malformed) {}
+  Drive(const std::filesystem::path& malformed, const std::filesystem::path& pushed)
+      : DiffDriveServiceBase(ids::DIFF_DRIVE), malformed_(malformed), pushed_(pushed) {}
 
  private:
   void OnControlTwistChanged(const double* values, uint32_t length) override {
-    if (length == 6) linear_.store(values[0]);
+    if (length != 6) return;
+    linear_.store(values[0]);
+    angular_.store(values[5]);
+    if ((values[0] != 0.0 || values[5] != 0.0) && !commanded_.exchange(true)) {
+      std::cout << "Nonzero drive command" << std::endl;
+    }
   }
   void tick() {
     const bool malformed = std::filesystem::exists(malformed_);
-    const double velocity[]{linear_.load(), 0, 0, 0, 0, 0};
+    double velocity[]{linear_.load(), 0, 0, 0, 0, 0};
+    const auto turn = std::filesystem::exists(pushed_) ? 1.0 : angular_.load();
+    if (turn != 0.0) {
+      // Released boards count forward tacho in opposite directions on each side.
+      // A 0.1 s interval at 1000 ticks/m gives 0.1 and 0.3 m/s wheel speeds.
+      const auto left_ticks = turn > 0.0 ? 10 : 30;
+      const auto right_ticks = turn > 0.0 ? -30 : -10;
+      velocity[0] = (left_ticks - right_ticks) / 200.0;
+      velocity[5] = -(left_ticks + right_ticks) / 200.0;
+    }
     const uint32_t ticks[]{10123, 10456};
     StartTransaction();
     SendActualTwist(velocity, 6);
@@ -89,7 +104,9 @@ class Drive final : public DiffDriveServiceBase {
     CommitTransaction();
   }
   const std::filesystem::path& malformed_;
-  std::atomic<double> linear_{};
+  const std::filesystem::path& pushed_;
+  std::atomic<double> linear_{}, angular_{};
+  std::atomic<bool> commanded_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
                             XBOT_FUNCTION_FOR_METHOD(Drive, &Drive::tick, this)};
 };
@@ -193,22 +210,23 @@ class Bms final : public BmsServiceBase {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 6) return 2;
+  if (argc != 7) return 2;
   const std::string_view firmware = argv[1];
   const std::filesystem::path malformed = argv[2];
   const std::filesystem::path voltage_missing = argv[3];
-  const std::string_view robot = argv[4];
+  const std::filesystem::path pushed = argv[4];
+  const std::string_view robot = argv[5];
   xbot::service::system::initSystem(13802);
   if (!Io::start("127.0.0.1")) return 1;
 
-  Meta meta(firmware, std::string_view(argv[5]) == "major-1");
+  Meta meta(firmware, std::string_view(argv[6]) == "major-1");
   meta.start();
   // Match a board that needs the commissioned robot variant before its other services start.
   while (!meta.has_configured_variant(robot)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   std::cout << "Configured robot " << robot << std::endl;
 
   Emergency emergency;
-  Drive drive(malformed);
+  Drive drive(malformed, pushed);
   Mower mower(malformed);
   Power power(voltage_missing);
   Imu imu;

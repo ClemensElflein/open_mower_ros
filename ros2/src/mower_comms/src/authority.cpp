@@ -1,4 +1,5 @@
 #include "authority.hpp"
+#include "v2_firmware.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -22,10 +23,10 @@ constexpr BladeTiming simulated_blade_timing{13900ms, 100ms};
 
 std::optional<BladeTiming> blade_timing(bool v1, std::string_view firmware, std::string_view variant) {
   if (v1) return native_blade_timing;
-  if (variant == "Simulation" && firmware == "1.0.0-simulation") return simulated_blade_timing;
-  if (firmware == "v1.4.0" || firmware == "v1.4.1" || firmware == "v1.4.2" || firmware == "v1.4.3" ||
-      firmware == "v1.5.0" || firmware == "v1.5.0-9-g1193063" || firmware == "1193063" ||
-      firmware == "1193063db99987aae0f03807bce51d20573d8c6b") return v2_blade_timing;
+  if (variant == "Simulation" && (firmware == v2_firmware::simulator_si || firmware == v2_firmware::simulator_raw)) {
+    return simulated_blade_timing;
+  }
+  if (v2_firmware::released(firmware) || v2_firmware::pinned(firmware)) return v2_blade_timing;
   return {};
 }
 

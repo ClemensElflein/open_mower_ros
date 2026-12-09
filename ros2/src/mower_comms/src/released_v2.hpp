@@ -17,11 +17,6 @@ inline uint32_t current_version(uint16_t id, std::string_view type, uint32_t ver
   return 0;
 }
 
-inline bool supported_firmware(std::string_view version) {
-  return version == "v1.4.0" || version == "v1.4.1" || version == "v1.4.2" || version == "v1.4.3" ||
-      version == "v1.5.0";
-}
-
 inline bool configured_robot(std::string_view variant) {
   // Variant names used by GetRobotByName and the two board autodetections.
   return variant == "YardForce" || variant == "YardForce-V4" || variant == "Universal-5S" ||

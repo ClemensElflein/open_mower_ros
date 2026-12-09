@@ -20,6 +20,7 @@ from wire_telemetry import args as ros_args, child, wait
 
 
 ROBOT = "YardForce-V4"
+TRACK_METERS = 0.46
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -27,6 +28,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
     work = Path(tempfile.mkdtemp(prefix=f"{release}-", dir=artifacts))
     malformed = work / "malformed"
     voltage_missing = work / "voltage-missing"
+    pushed = work / "pushed"
     input_config = work / "input.json"
     input_config.write_text("{}\n")
     fixture_log = work / "firmware.log"
@@ -39,12 +41,13 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
         node.create_subscription(TwistStamped, "hardware/twist", twists.append, qos_profile_sensor_data)
         node.create_subscription(DiagnosticArray, "diagnostics", diagnostics.append, 10)
         command = node.create_publisher(ActuatorCommand, "hardware/command", qos_profile_sensor_data)
-        firmware = child(stack, [fixture, release, malformed, voltage_missing, ROBOT,
+        firmware = child(stack, [fixture, release, malformed, voltage_missing, pushed, ROBOT,
                                  "major-1" if major else "no-major"], fixture_log)
         supervisor = child(stack, [comms, *ros_args({
             "firmware_variant": ROBOT, "commissioned": "true", "enable_input": "false", "enable_gps": "false",
             "enable_bms": "true", "enable_blade": "true", "blade_reversible": "false",
             "battery_empty_voltage": 23.0, "battery_full_voltage": 29.0,
+            "wheel_distance_m": TRACK_METERS, "wheel_ticks_per_m": 1000.0,
             "battery_critical_low_voltage": 21.0, "battery_critical_high_voltage": 30.0,
             "input_config_file": input_config, "emergency_latch_file": work / "latch",
         })], work / "comms.log")
@@ -53,11 +56,14 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
             assert firmware.poll() is None, fixture_log
             wait(predicate, node, supervisor, work, seconds=seconds)
 
+        def hardware_diagnostic():
+            return next((report for item in reversed(diagnostics) for report in item.status
+                         if report.name == "OpenMower hardware"), None)
+
         def observed_firmware():
-            for item in reversed(diagnostics):
-                for report in item.status:
-                    if report.name == "OpenMower hardware":
-                        return report.hardware_id, dict((kv.key, kv.value) for kv in report.values).get("firmware")
+            report = hardware_diagnostic()
+            if report:
+                return report.hardware_id, {kv.key: kv.value for kv in report.values}.get("firmware")
             return None
 
         await_wire(lambda: f"Configured robot {ROBOT}" in fixture_log.read_text())
@@ -76,8 +82,14 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
                     rclpy.spin_once(node, timeout_sec=0.02)
             assert not any(row.online or row.drive_ready or row.blade_feedback_valid for row in status), status[-1]
             assert all(row.twist.linear.x == 0.0 for row in twists)
-            assert "Mower duty " not in fixture_log.read_text()
-            print(f"{release}: motion stayed inhibited with firmware report {reported_version}", flush=True)
+            assert "Mower duty " not in fixture_log.read_text() and "Nonzero drive command" not in fixture_log.read_text()
+            pushed.touch()
+            await_wire(lambda: twists[-1].twist.linear.x == 0.2)
+            assert all(math.isnan(row.twist.angular.z) for row in twists), twists[-1]
+            if major:
+                values = {row.key: row.value for row in hardware_diagnostic().values}
+                assert "verified wheel-rate convention" in values["wheel yaw"], values
+            print(f"{release}: motion stayed inhibited and observed wheel yaw stayed unknown", flush=True)
             return
 
         await_wire(lambda: status and status[-1].online and status[-1].drive_ready and status[-1].blade_feedback_valid
@@ -102,6 +114,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
 
         session = status[-1].session_id
         tick = 0
+        angular = 0.0
 
         def send_and_observe():
             nonlocal tick
@@ -110,11 +123,16 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
                                       enable_blade=release == "v1.5.0")
             request.header.stamp = node.get_clock().now().to_msg()
             request.twist.linear.x = 0.125
+            request.twist.angular.z = angular
             command.publish(request)
 
         timer = node.create_timer(0.06, send_and_observe)
         try:
-            await_wire(lambda: twists and twists[-1].twist.linear.x == 0.125)
+            await_wire(lambda: twists and twists[-1].twist.linear.x == 0.125 and twists[-1].twist.angular.z == 0.0)
+            for angular in (0.25, -0.25):
+                expected_yaw = math.copysign((0.3 - 0.1) / TRACK_METERS, angular)
+                await_wire(lambda: twists[-1].twist.linear.x == 0.2 and
+                           math.isclose(twists[-1].twist.angular.z, expected_yaw, rel_tol=1e-12))
             if release == "v1.5.0":
                 await_wire(lambda: "Mower duty 0.4" in fixture_log.read_text() and
                            status[-1].blade_feedback_valid and status[-1].blade_rpm == 2400.0)
@@ -136,7 +154,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
             assert status[-1].online and status[-1].drive_ready and telemetry[-1].bms.available
         else:
             assert not status[-1].online and not status[-1].drive_ready and not telemetry[-1].bms.available
-        print(f"{release}: verified released schema readiness, returned drive command and malformed ESC handling", flush=True)
+        print(f"{release}: verified calibrated turns in both directions and malformed ESC handling", flush=True)
 
 
 def main():

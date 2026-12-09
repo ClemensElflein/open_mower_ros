@@ -1,5 +1,6 @@
 #include "authority.hpp"
 #include "channels.hpp"
+#include "v2_firmware.hpp"
 #include "wire_peer.hpp"
 
 #include <arpa/inet.h>
@@ -354,6 +355,14 @@ class Supervisor final {
     if (config_.enable_gps && config_.profile == "v2") add("GNSS protocol", config_.gps_nmea ? "NMEA" : "UBX");
     add("firmware", sample.firmware.empty() ? "unknown" : sample.firmware);
     add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
+    if (config_.profile == "v2" && !sample.firmware.empty() && sample.robot_variant != "Simulation" &&
+        v2_firmware::wheel_yaw(sample.firmware, sample.robot_variant) == v2_firmware::WheelYaw::Unknown) {
+      add("wheel yaw", "Install a supported V2 firmware build with a verified wheel-rate convention");
+      if (status.fault_code.empty()) {
+        msg.level = msg.WARN;
+        msg.message = "V2 wheel yaw is unavailable for this firmware";
+      }
+    }
     add("emergency", status.emergency_reason);
     add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
     if (status.fault_code == "HARDWARE_BLADE_TIMING_UNVERIFIED") {

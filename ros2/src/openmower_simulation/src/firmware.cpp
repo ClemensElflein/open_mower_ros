@@ -41,7 +41,7 @@ class Meta : public MetaServiceBase {
     SendRpcResponse(id, RpcStatus::SUCCESS, value.data(), value.size());
   }
   void RPCGetFirmwareVersion(uint16_t id, char*, uint16_t*) override {
-    text(id, "1.0.0-simulation");
+    text(id, "1.1.0-simulation");
   }
   void RPCGetRobotVariant(uint16_t id, char*, uint16_t*) override {
     text(id, "Simulation");
@@ -82,7 +82,8 @@ class Drive : public DiffDriveServiceBase {
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
-    double v[6]{s.wheel_vx, 0, 0, 0, 0, s.wheel_wz};
+    // The V2 board reports half the right-minus-left linear wheel speed.
+    double v[6]{s.wheel_vx, 0, 0, 0, 0, s.wheel_wz * WheelDistance.value / 2.0};
     StartTransaction();
     SendLeftESCStatus(DriveEscStatus::OK);
     SendRightESCStatus(DriveEscStatus::OK);

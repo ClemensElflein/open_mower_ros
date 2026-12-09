@@ -54,6 +54,7 @@
 #include "v1_esc_service.hpp"
 #include "panel_actions.hpp"
 #include "released_v2.hpp"
+#include "v2_firmware.hpp"
 #include "wire_peer.hpp"
 
 namespace mower_comms {
@@ -202,7 +203,7 @@ class Meta final : public Channel<MetaServiceInterfaceBase> {
     const bool variant_ok = version_ok && !released && CallGetRobotVariant(variant, variant_len, 200);
     const std::string firmware(version, std::min<size_t>(version_len, strnlen(version, sizeof(version))));
     const bool is_bridge = firmware.starts_with("openmower-v1-bridge/");
-    const bool known_release = released && released_v2::supported_firmware(firmware);
+    const bool known_release = released && v2_firmware::released(firmware);
     const bool robot_configured = released_v2::configured_robot(config_.firmware_variant);
     const bool released_compatible = known_release && (robot_configured || !config_.commissioned);
     const auto selected_variant = variant_ok ? std::string(variant, strnlen(variant, sizeof(variant))) :
@@ -267,13 +268,36 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
     return CommitTransaction();
   }
   void OnActualTwistChanged(const double* value, uint32_t length) override {
-    if (length != 6 || !std::all_of(value, value + length, [](double v) { return std::isfinite(v); })) return;
+    if (length != 6 || !std::all_of(value, value + 5, [](double v) { return std::isfinite(v); })) return;
+    if (config_.profile == "v1" && !std::isfinite(value[5])) return;
     geometry_msgs::msg::TwistStamped msg;
     msg.header.stamp = sample_stamp(*node);
     msg.header.frame_id = config_.base_frame;
     msg.twist.linear.x = value[0]; msg.twist.linear.y = value[1]; msg.twist.linear.z = value[2];
-    msg.twist.angular.x = value[3]; msg.twist.angular.y = value[4]; msg.twist.angular.z = value[5];
+    msg.twist.angular.x = value[3]; msg.twist.angular.y = value[4]; msg.twist.angular.z = wheel_yaw_rate(value[5]);
     twist_->publish(msg);
+  }
+  double wheel_yaw_rate(double measured) const {
+    if (config_.profile == "v1") return measured;
+    if (!std::isfinite(measured)) return NAN;
+    const std::scoped_lock lock(state_.mutex);
+    const auto& sample = state_.samples;
+    if (!sample.compatible || !sample.peers_match || !sample.claimed[service_ids::DIFF_DRIVE]) return NAN;
+    switch (v2_firmware::wheel_yaw(sample.firmware, sample.robot_variant)) {
+      case v2_firmware::WheelYaw::RadiansPerSecond:
+        return measured;
+      case v2_firmware::WheelYaw::HalfWheelSpeedDifference:
+        // These builds send half the difference in signed wheel speeds in m/s.
+        // Divide the full difference by the configured wheel track for ROS yaw.
+        if (config_.commissioned || sample.robot_variant == "Simulation") {
+          const double yaw = 2 * measured / config_.wheel_distance;
+          if (std::isfinite(yaw)) return yaw;
+        }
+        break;
+      case v2_firmware::WheelYaw::Unknown:
+        break;
+    }
+    return NAN;
   }
   void OnTransactionStart(uint64_t) override {
     left_ = empty_esc();
