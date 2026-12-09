@@ -15,6 +15,7 @@
 #include "nav2_planner/planner_server.hpp"
 #include "nav2_ros_common/node_thread.hpp"
 #include "opennav_docking/docking_server.hpp"
+#include "rclcpp/parameter_client.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rcpputils/scope_exit.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -37,6 +38,21 @@ void stop_navigation()
     !active.get()->success)
   {
     return;
+  }
+  if (node->get_parameter("use_sim_time").as_bool()) {
+    // The simulator may stop publishing /clock before Nav2 joins the costmap threads.
+    for (const auto name : {"local_costmap/local_costmap", "global_costmap/global_costmap"}) {
+      const auto costmap = std::make_shared<rclcpp::AsyncParametersClient>(node, name);
+      if (!costmap->wait_for_service(250ms)) {
+        continue;
+      }
+      auto switched = costmap->set_parameters({rclcpp::Parameter("use_sim_time", false)});
+      if (rclcpp::spin_until_future_complete(node, switched, 250ms) != rclcpp::FutureReturnCode::SUCCESS ||
+        !switched.get().front().successful)
+      {
+        RCLCPP_WARN(node->get_logger(), "Could not release the simulation clock on %s.", name);
+      }
+    }
   }
   const auto manage = node->create_client<Manage>("lifecycle_manager_navigation/manage_nodes");
   if (!manage->wait_for_service(250ms)) {
