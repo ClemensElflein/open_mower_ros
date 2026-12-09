@@ -291,6 +291,26 @@ class Fixture(Node):
         until(future.done, command)
         return future.result()
 
+    def start_manual_mowing(self, request_id):
+        # The deadman and sensor data are rechecked when the command is processed.
+        # A previous allowed snapshot can race an ordinary freshness timeout.
+        attempt = 0
+
+        def request_when_ready():
+            nonlocal attempt
+            if "StartManualMowing" not in self.state.allowed_commands:
+                return None
+            attempt += 1
+            reply = self.send("StartManualMowing", f"{request_id}-{attempt}")
+            if reply.accepted:
+                return reply
+            assert reply.reason_code in ("MANUAL_INPUT_REQUIRED", "HARDWARE_STATUS_STALE",
+                                         "LOCALIZATION_NOT_READY", "BLADE_CONFIRMATION_UNAVAILABLE"), reply
+            time.sleep(0.05)
+            return None
+
+        return until(request_when_ready, "manual mowing confirmed by fresh interlocks", timeout=5)
+
     def await_state(self, predicate, description, timeout=15):
         try:
             return until(lambda: predicate(self.state) and self.state, description, timeout)
@@ -416,6 +436,9 @@ def scenario(fixture, executable, chart, directory):
         fixture.await_state(lambda value: value.state == "Emergency"
                             and value.reason_code == "HARDWARE_STATUS_UNKNOWN", "hardware loss stays latched")
         journal = f"follow_path:{lost_uuid}"
+        unknown = (lost_uuid, CancelGoal.Response.ERROR_UNKNOWN_GOAL_ID)
+        until(lambda: fixture.cancel_responses.count(unknown) >= 2 or journal not in Path(checkpoint).read_text(),
+              "targeted cancellation retried while acceptance was deferred", timeout=6)
         assert fixture.state.substate == "PreviousActionPending" and journal in Path(checkpoint).read_text(), (
             "the unknown result released ownership before the older request was accepted")
         reset_action = executable.with_name("reset_action")
@@ -462,8 +485,7 @@ def scenario(fixture, executable, chart, directory):
         fixture.manual_request = 0.0
         time.sleep(0.10)
         fixture.manual_request = 0.15
-        fixture.await_state(lambda value: "StartManualMowing" in value.allowed_commands, "fresh manual input")
-        assert fixture.send("StartManualMowing", "manual-start").accepted
+        fixture.start_manual_mowing("manual-start")
         fixture.await_state(lambda value: value.substate == "ManualMowing" and fixture.output.enable_blade,
                             "manual blade confirmed")
         fixture.manual_request = 0.0
@@ -473,7 +495,7 @@ def scenario(fixture, executable, chart, directory):
         fixture.manual_request = 0.15
         time.sleep(0.25)
         assert not fixture.output.enable_blade and fixture.enabled_blade_count == blades
-        assert fixture.send("StartManualMowing", "manual-restart").accepted
+        fixture.start_manual_mowing("manual-restart")
         until(lambda: fixture.output.enable_blade, "separately restarted blade")
         assert fixture.send("StopManualMowing", "manual-stop").accepted
         until(lambda: not fixture.output.enable_blade, "explicit blade stop")

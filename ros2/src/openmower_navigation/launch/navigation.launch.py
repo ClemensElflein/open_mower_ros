@@ -37,11 +37,13 @@ def generate_launch_description():
     actions.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                         name='lifecycle_manager_navigation', output='screen', parameters=[{
                             'autostart': ParameterValue(autostart, value_type=bool),
+                            'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
                             'node_names': [name for _, _, name in NAVIGATION_NODES],
                         }]))
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value=''),
         DeclareLaunchArgument('autostart', default_value='true'),
+        DeclareLaunchArgument('bond_timeout', default_value='4.0'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('cmd_vel_topic', default_value='cmd_vel'),
         DeclareLaunchArgument('odom_topic', default_value='odom'),

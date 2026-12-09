@@ -47,6 +47,17 @@ jobs:
           docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/mower-build:/work" \
             openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work test
+      - name: Check out the Home Assistant integration fixture
+        if: matrix.runner == 'ubuntu-24.04'
+        uses: actions/checkout@v4
+        with:
+          repository: vermut/ha_openmower
+          ref: b8765305dfdfe55b90916f5f9eb41f5ab78589b5
+          path: .ci/ha-integration
+          persist-credentials: false
+      - name: Check retained Home Assistant identities and a saved automation after restart
+        if: matrix.runner == 'ubuntu-24.04'
+        run: ros2/tools/test-home-assistant "$RUNNER_TEMP/mower-build" .ci/ha-integration openmower-ros2-ci:local
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

@@ -1,0 +1,7 @@
+config:
+automation: !include automations.yaml
+input_boolean:
+  run_openmower:
+    name: Run OpenMower
+logger:
+  default: warning

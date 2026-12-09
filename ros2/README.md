@@ -20,10 +20,12 @@ In that shell, build and run the test suite. It compiles the stand-alone V1 appl
 ```sh
 /repo/ros2/tools/test-workspace /work/build
 source /work/build/install/setup.bash
-ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation
+ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
 Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. For the V1 serial plant, use `simulation_firmware:=v1 v1_bridge_binary:=/work/build/native-build/openmower-v1-bridge` with the fast backend. The V1 plant models the board, wheel ESCs and GNSS receiver as serial devices. Both firmware paths run the production communications process. The default map contains a dock, a lawn and a raised bed. Tests use independent plant observations to check travel, stopping and contact. Separate sensor-replay tests inject GNSS noise, outliers, stale observations and loss of fixes.
+
+The optional simulation broker listens on loopback at port 1883 for MQTT and port 9001 for MQTT over WebSocket. Omit `start_sim_broker:=true` if an existing broker already serves that mower. The physical profile uses the installation's configured broker.
 
 In a second sourced shell in the same container, inspect state and control the simulator. Every motion request needs a new request ID. Replaying a request ID returns its recorded response.
 
@@ -38,6 +40,8 @@ ros2 service call /mission/command openmower_interfaces/srv/MissionCommand \
 ```
 
 The state message lists the commands the mower can accept and explains rejected commands. `StartNavigationTest` keeps the blade off and earns no mowing progress. `StartMowing` requires measured blade feedback. After an emergency, clear the cause, acknowledge it and issue a separate command. `Pause`, `Resume` and `Dock` all use the same service as the panel and MQTT gateway. To reproduce a failure, keep the test's `artifacts` directory, which contains launch logs and the synthetic mission checkpoint and event history.
+
+Each full mission test records a bounded MCAP trace in its artifact directory. Replay it in a separate ROS domain with `ros2 bag play <mission-trace-directory>`; `ros2 bag info <mission-trace-directory>` lists the recorded topics. The tests record only the synthetic CI mower. The normal mower launch leaves bag recording off.
 
 ## Import settings and make a backup
 

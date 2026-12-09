@@ -51,6 +51,15 @@ def start(context):
         migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
     common = {"use_sim_time": simulated and option("plant_backend") == "gazebo"}
     actions = []
+    if option("start_sim_broker") == "true":
+        if not simulated:
+            raise ConfigError("The test broker is available only in the simulation hardware profile.")
+        actions.append(
+            ExecuteProcess(
+                cmd=["mosquitto", "-c", str(share("openmower_bringup") / "config/simulation-mosquitto.conf")],
+                output="screen",
+            )
+        )
 
     def node(package, executable, values):
         return Node(package=package, executable=executable, output="screen", parameters=[values, common])
@@ -170,6 +179,10 @@ def start(context):
         actions.append(node("openmower_coverage", "legacy_provider", params["legacy_provider"]))
     nav_args = {str(k): str(v) for k, v in params["navigation"].items()}
     nav_args["use_sim_time"] = str(common["use_sim_time"]).lower()
+    if simulated:
+        # Discovery during simultaneous simulator startup can outlast Nav2's
+        # default bond handshake on a shared CI runner.
+        nav_args.setdefault("bond_timeout", "12.0")
     actions.append(include("openmower_navigation", "navigation.launch.py", nav_args))
     if params["ntrip"].get("host") and not simulated:
         actions.append(node("openmower_ntrip", "ntrip_node", params["ntrip"]))
@@ -189,6 +202,7 @@ def generate_launch_description():
             DeclareLaunchArgument("start_v1_bridge", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("start_mission", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("start_gateway", default_value="true", choices=["true", "false"]),
+            DeclareLaunchArgument("start_sim_broker", default_value="false", choices=["true", "false"]),
             DeclareLaunchArgument("start_diagnostics", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("v1_bridge_binary", default_value="openmower-v1-bridge"),
             OpaqueFunction(function=start),

@@ -44,6 +44,9 @@ for firmware in v2 v1; do
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
       --firmware "$firmware" --bridge "$work_dir/native-build/openmower-v1-bridge" --artifacts "$work_dir/artifacts/mission"
 done
+export GZ_PARTITION="openmower-mission-$$"
+python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
+  --backend gazebo --artifacts "$work_dir/artifacts/mission"
 python3 "$repo_dir/ros2/src/openmower_localization/test/comparison_replay.py" --artifacts "$work_dir/artifacts/localization"
 python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_heading.py" \
   --bridge "$work_dir/native-build/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"

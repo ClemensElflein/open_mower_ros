@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Qualify the installed ROS workspace against an isolated, disposable HACS installation.
+set -euo pipefail
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+workspace=$(realpath "${1:?Usage: test-home-assistant BUILT_WORKSPACE HA_INTEGRATION_CHECKOUT [ROS_IMAGE]}")
+integration=$(realpath "${2:?Supply the HACS OpenMower v0.6.3 checkout}")
+image=${3:-openmower-ros2:local}
+ha_image=ghcr.io/home-assistant/home-assistant:2026.11.3
+test -r "$workspace/install/setup.bash"
+test -r "$integration/custom_components/openmower/manifest.json"
+fixture=$(mktemp -d "$workspace/ha-contract.XXXXXXXX")
+name="om-ha-${fixture##*.}"
+test_container="${name}-ros"
+mkdir -p "$fixture/custom_components"
+cp -R "$integration/custom_components/openmower" "$fixture/custom_components/"
+cp "$repo_dir/ros2/src/openmower_gateway/test/ha/configuration.yaml" "$fixture/"
+echo '[]' > "$fixture/automations.yaml"
+# Keep credentials and registry in this private, synthetic data directory.
+echo "Home Assistant fixture: $fixture"
+containers=()
+cleanup() {
+    for container in "${containers[@]}"; do docker rm -f "$container" >/dev/null || true; done
+}
+trap cleanup EXIT
+docker run -d --name "$test_container" --network none \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$repo_dir:/repo:ro" -v "$workspace:/work:ro" \
+    "$image" sleep infinity >/dev/null
+containers+=("$test_container")
+docker run -d --name "$name" --restart unless-stopped --network "container:$test_container" \
+    -v "$fixture:/config" "$ha_image" >/dev/null
+containers=("$name" "$test_container")
+docker exec -e OPENMOWER_HA_CONTRACT=1 -e ROS_DOMAIN_ID=32 -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+    "$test_container" bash -c 'source /opt/ros/lyrical/setup.bash && source /work/install/setup.bash &&
+    python3 -m pytest -q -p no:cacheprovider /repo/ros2/src/openmower_gateway/test/test_ha_contract.py'

@@ -15,6 +15,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from std_msgs.msg import String
 from std_srvs.srv import SetBool
 import yaml
 
@@ -63,6 +64,7 @@ class Scenario:
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
         self.transitions = []
+        self.broker_connected = False
         snapshots = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for kind, topic, attr, qos in [
             (MissionState, "mission/state", "state", snapshots),
@@ -72,8 +74,12 @@ class Scenario:
         ]:
             self.node.create_subscription(kind, topic, lambda m, key=attr: setattr(self, key, m), qos)
         self.node.create_subscription(MissionState, "mission/transitions", self.transitions.append, 128)
+        self.node.create_subscription(String, "gateway/status", self.gateway_status, snapshots)
         self.command = self.node.create_client(MissionCommand, "mission/command")
         self.trip = self.node.create_client(SetBool, "simulation/stop")
+
+    def gateway_status(self, message):
+        self.broker_connected = json.loads(message.data).get("local_connected") is True
 
     def wait_for_navigation(self):
         for name in ("controller_server", "bt_navigator"):
@@ -172,6 +178,7 @@ class Scenario:
                 f"config:={source}",
                 f"data_dir:={data}",
                 "start_mission:=false",
+                "start_sim_broker:=true",
                 f"simulation_firmware:={self.firmware}",
                 f"plant_backend:={self.backend}",
                 f"v1_bridge_binary:={self.bridge}",
@@ -209,6 +216,7 @@ class Scenario:
         )
         assert self.output and not self.output.enable_drive and not self.output.enable_blade
         self.wait_for_navigation()
+        self.wait(lambda: self.broker_connected, "local app broker ready")
         self.send("StartMowing", "start")
         self.wait(
             lambda: self.state.state == "Cutting" and self.state.confirmed_index >= 2, "verified cut", 100

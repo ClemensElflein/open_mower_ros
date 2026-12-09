@@ -31,7 +31,7 @@ RUN cargo build --release --locked --manifest-path /src/ohttp/Cargo.toml \
 
 FROM ros-runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3-websockets && rm -rf /var/lib/apt/lists/*
+    python3-websockets ros-lyrical-joy-linux && rm -rf /var/lib/apt/lists/*
 COPY --from=telemetry-build /build/release/openmower-telemetry-codec /usr/local/bin/
 COPY --from=telemetry-build /build/release/openmower-low-telemetry /usr/local/bin/
 ENV OPENMOWER_TEST_OHTTP_CODEC=/usr/local/bin/openmower-telemetry-codec \
