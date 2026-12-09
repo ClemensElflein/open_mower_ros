@@ -2,7 +2,6 @@
 
 import fcntl
 import hashlib
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,29 +15,84 @@ from .wire import RpcError
 class Field:
     ros_name: str
     label: str
-    kind: type
-    low: float
-    high: float
-    default: int | float
+    description: str
+    default: bool | int | float
+    low: float | None = None
+    high: float | None = None
+    live: bool = True
 
     def validate(self, value):
-        allowed = (int,) if self.kind is int else (int, float)
-        if type(value) not in allowed or not self.low <= value <= self.high or not math.isfinite(value):
-            raise ValueError(f'{self.label} must be a {self.kind.__name__} from {self.low} to {self.high}')
-        return self.kind(value)
+        kind = type(self.default)
+        if kind is bool:
+            if type(value) is not bool:
+                raise ValueError(f'{self.label} must be a boolean')
+            return value
+        allowed = (int,) if kind is int else (int, float)
+        if type(value) not in allowed or not self.low <= value <= self.high:
+            raise ValueError(f'{self.label} must be a {kind.__name__} from {self.low} to {self.high}')
+        return kind(value)
 
     def metadata(self):
-        return {'title': self.label, 'type': 'integer' if self.kind is int else 'number',
-                'minimum': self.low, 'maximum': self.high, 'default': self.default,
-                'live_editable': True}
+        types = {bool: 'boolean', int: 'integer', float: 'number'}
+        metadata = {'title': self.label, 'description': self.description, 'type': types[type(self.default)],
+                    'default': self.default, 'live_editable': self.live,
+                    'apply_mode': 'idle' if self.live else 'restart'}
+        if self.low is not None:
+            metadata.update(minimum=self.low, maximum=self.high)
+        return metadata
 
 
 FIELDS = {
-    'outline_count': Field('outline_count', 'Outline count', int, 0, 32, 1),
-    'outline_overlap_count': Field('outline_overlap_count', 'Outline overlap count', int, 0, 32, 0),
-    'outline_offset': Field('outline_offset', 'Outline offset (m)', float, 0, 100, 0.0),
-    'mow_angle_offset': Field('mow_angle_degrees', 'Mowing angle offset (degrees)', float, -360, 360, 0.0),
-    'mow_angle_increment': Field('mow_angle_increment_degrees', 'Angle increment (degrees)', float, -360, 360, 0.0),
+    'outline_count': Field('outline_count', 'Outline count', 'Number of passes around each mowing area.', 1, 0, 255),
+    'outline_overlap_count': Field('outline_overlap_count', 'Outline overlap count',
+                                   'Number of outline passes that may overlap the fill.', 0, 0, 255),
+    'outline_offset': Field('outline_offset', 'Outline offset (m)',
+                            'Adjust the path offset from the perimeter before applying clearance.', 0.0, -1.0, 100.0),
+    'mow_angle_offset': Field('mow_angle_degrees', 'Mowing angle offset (degrees)',
+                              'Adjust the direction of the fill passes.', 0.0, -360, 360),
+    'mow_angle_increment': Field('mow_angle_increment_degrees', 'Angle increment (degrees)',
+                                 'Rotate the fill direction after completing a job.', 0.0, -360, 360),
+    'manual_pause_mowing': Field('manual_pause_mowing', 'Pause mowing',
+                                 'Hold mowing until the pause is released.', False),
+    'gps_timeout': Field('gps_timeout', 'GPS loss timeout (s)',
+                         'Set the time before pausing a job after localization becomes unavailable.', 0.0, 0.0, 60.0),
+    'max_position_accuracy': Field('max_position_accuracy', 'Position accuracy limit (m)',
+                                    'Require position uncertainty at or below this limit.', 0.2, 0.01, 1.0),
+    'docking_extra_time': Field('docking_extra_time', 'Extra docking contact time (s)',
+                                'Set the extra time for verifying a docking contact.', 0.0, 0.0, 1.0),
+    'add_fake_obstacle': Field('add_fake_obstacle', 'Approach obstacle',
+                               'Use a temporary obstacle to guide the approach to a pass.', False),
+    'randomize_mow_motor_direction': Field('randomize_mow_motor_direction', 'Alternate blade rotation',
+                                          'Select a blade direction per job on approved reversible hardware.', False),
+    'max_first_point_attempts': Field('max_first_point_attempts', 'Path approach attempts',
+                                      'Limit retries to reach the beginning of a pass.', 3, 1, 10),
+    'docking_distance': Field('dock_contact_search_distance', 'Dock search distance (m)',
+                              'Maximum contact search distance beyond the dock pose.', 0.12, 0.0, 100.0, live=False),
+    'docking_approach_distance': Field('dock_approach_distance', 'Dock approach distance (m)',
+                                       'Distance from the dock pose to the approach pose.', 1.0, 0.01, 5.0, live=False),
+    'docking_retry_count': Field('dock_retry_limit', 'Dock retries', 'Maximum retries after missing contact.',
+                                  2, 0, 10, live=False),
+    'docking_redock': Field('docking_redock', 'Redock after contact loss',
+                            'Retry docking if a docked mower loses contact.', False, live=False),
+    'docking_waiting_time': Field('docking_waiting_time', 'Dock wait (s)',
+                                   'Wait before beginning the docking maneuver.', 0.0, 0.0, 60.0, live=False),
+    'undocking_waiting_time': Field('undocking_waiting_time', 'Undock wait (s)',
+                                     'Wait before beginning the undocking maneuver.', 0.0, 0.0, 60.0, live=False),
+    'undock_angled_distance': Field('undock_angled_distance', 'Angled undock distance (m)',
+                                    'Distance to back out during the second stage of undocking.',
+                                    0.0, 0.0, 100.0, live=False),
+    'undock_angle': Field('undock_angle_degrees', 'Undock angle (degrees)',
+                          'Heading change during the second stage of undocking.', 0.0, -90.0, 90.0, live=False),
+    'undock_fixed_angle': Field('undock_fixed_angle', 'Fixed undock angle',
+                                'Use the configured angle for every undock.', True, live=False),
+    'undock_use_curve': Field('undock_use_curve', 'Curved undock',
+                              'Use a curve in the second stage of undocking.', True, live=False),
+    'gps_wait_time': Field('gps_wait_time', 'GPS settle time (s)',
+                           'Wait for a continuous valid fix before driving.', 0.0, 0.0, 60.0, live=False),
+    'rain_mode': Field('rain_mode', 'Rain response', '0 ignore, 1 dock, 2 dock until dry, 3 pause automatic mode.',
+                       0, 0, 3, live=False),
+    'mow_angle_offset_is_absolute': Field('mow_angle_offset_is_absolute', 'Angle relative to east',
+                                          'Measure the fill angle from east when enabled.', False, live=False),
 }
 PREFIX = '/mower_logic/'
 
@@ -74,6 +128,7 @@ class Settings:
             info = field.metadata()
             if field.ros_name in overrides:
                 info['readOnly'] = True
+                info['live_editable'] = False
                 info['reason_code'] = 'NODE_OVERRIDE'
             schema[PREFIX + name] = info
         return {'schema': 1, 'revision': revision, 'values': values, 'fields': schema}
@@ -127,7 +182,7 @@ class Settings:
         revision, config = self.read()
         if expected is not None and revision != expected:
             raise conflict(revision)
-        return self.normalize(config, edits)
+        return self.normalize(config, edits, live_only=True)
 
     def rollback(self, params):
         if not isinstance(params, dict) or set(params) != {'expected_revision'}:
@@ -140,16 +195,18 @@ class Settings:
         _, overrides = nested(config)
         values = self.values(config)
         return {PREFIX + name: values[PREFIX + name] for name, field in FIELDS.items()
-                if field.ros_name not in overrides}
+                if field.live and field.ros_name not in overrides}
 
     @staticmethod
-    def normalize(config, edits):
+    def normalize(config, edits, *, live_only=False):
         _, overrides = nested(config)
         updates = {}
         for full, value in edits.items():
             field = FIELDS.get(full.removeprefix(PREFIX)) if full.startswith(PREFIX) else None
             if field is None:
                 raise ValueError('A requested parameter is outside the editable settings')
+            if live_only and not field.live:
+                raise ValueError(f'{field.label} takes effect after restart. Save it using the local owner connection.')
             if field.ros_name in overrides:
                 raise ValueError(f'{field.label} is set by a node override')
             updates[full] = field.validate(value)

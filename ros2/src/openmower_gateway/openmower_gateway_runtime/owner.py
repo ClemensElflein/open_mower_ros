@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from openmower_diagnostics.privacy import Privacy
-from rcl_interfaces.srv import GetParameters, SetParametersAtomically
+from rcl_interfaces.srv import GetParameters, ListParameters, SetParametersAtomically
 from rclpy.parameter import Parameter, parameter_value_to_python
 
 from .settings import FIELDS, PREFIX, Settings
@@ -29,6 +29,7 @@ class OwnerConfig:
         self.poll_after = 0.0
         self.live = None
         self.epoch = 0
+        self.list_parameters = gateway.create_client(ListParameters, 'openmower_mission/list_parameters')
         self.get_parameters = gateway.create_client(GetParameters, 'openmower_mission/get_parameters')
         self.set_parameters = gateway.create_client(SetParametersAtomically,
                                                      'openmower_mission/set_parameters_atomically')
@@ -40,11 +41,19 @@ class OwnerConfig:
 
     def loaded(self, result):
         live_known = self.live is not None
-        updates = ({name: value for name, value in self.live.items() if value != result['values'].get(name)}
-                   if live_known else {})
+        differences = ({name: value for name, value in self.live.items() if value != result['values'].get(name)}
+                       if live_known else {})
+        updates = {name: value for name, value in differences.items() if FIELDS[name.removeprefix(PREFIX)].live}
+        fields = result.get('fields')
+        if fields is not None:
+            fields = {name: (field if name in (self.live or {}) or field['apply_mode'] == 'restart' else {
+                **field, 'live_editable': False, 'readOnly': True,
+                'reason_code': field.get('reason_code', 'LIVE_SETTINGS_UNAVAILABLE'),
+            }) for name, field in fields.items()}
+            result = {**result, 'fields': fields}
+        restart = bool(differences) if live_known else None
         return {**result, 'effective_values': self.live, 'session_overrides': updates,
-                'requires_restart': bool(updates) if live_known else None,
-                'restart_required': bool(updates) if live_known else None}
+                'requires_restart': restart, 'restart_required': restart}
 
     def describe_settings(self):
         if self.settings is None:
@@ -119,25 +128,46 @@ class OwnerConfig:
         self.polling = True
         epoch = self.epoch
 
-        def done(reply, error):
+        def update(values):
             self.polling = False
-            if epoch != self.epoch:
-                return
-            values = None
-            if error is None:
-                try:
-                    values = {PREFIX + key: field.validate(parameter_value_to_python(value))
-                              for (key, field), value in zip(FIELDS.items(), reply.values, strict=True)}
-                except ValueError:
-                    pass
-            if self.live != values:
+            if epoch == self.epoch and self.live != values:
                 self.live = values
                 self.gateway.publish_parameters()
 
-        request = GetParameters.Request(names=[field.ros_name for field in FIELDS.values()])
-        self.gateway.rpc.call(self.get_parameters, request, done)
+        def listed(reply, error):
+            if error is not None or epoch != self.epoch:
+                update(None)
+                return
+            names = set(reply.result.names)
+            fields = [(PREFIX + key, field) for key, field in FIELDS.items() if field.ros_name in names]
+            if not fields:
+                update(None)
+                return
+
+            def received(reply, error):
+                values = {}
+                if error is None:
+                    for (key, field), value in zip(fields, reply.values):
+                        try:
+                            values[key] = field.validate(parameter_value_to_python(value))
+                        except ValueError:
+                            continue
+                update(values or None)
+
+            request = GetParameters.Request(names=[field.ros_name for _, field in fields])
+            self.gateway.rpc.call(self.get_parameters, request, received)
+
+        self.gateway.rpc.call(self.list_parameters, ListParameters.Request(depth=1), listed)
 
     def apply_live(self, edits, respond, rollback):
+        if not self.live:
+            respond(error=RpcError(-32001, 'Live mission settings are unavailable'))
+            return
+        if rollback:
+            edits = {name: value for name, value in edits.items() if name in self.live}
+        elif edits.keys() - self.live.keys():
+            respond(error=RpcError(-32001, 'A requested mission setting is unavailable'))
+            return
         if not edits:
             respond({'applied': {}, 'effective_values': self.live} if rollback else {})
             return

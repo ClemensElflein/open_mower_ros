@@ -129,7 +129,8 @@ class TransitionMower(Mower):
                             charging=docked, dock_contact=docked, blade_feedback_valid=True)
         hw.header.stamp = stamp
         self.hw.publish(hw)
-        loc = LocalizationStatus(position_valid=True, heading_valid=True)
+        self.publish_telemetry(stamp)
+        loc = LocalizationStatus(position_valid=True, heading_valid=True, position_accuracy=0.024)
         loc.header.stamp = stamp
         self.loc.publish(loc)
         pose = PoseWithCovarianceStamped()
@@ -137,7 +138,7 @@ class TransitionMower(Mower):
         pose.pose.pose.position.x, pose.pose.pose.position.y = 2.0, 4.0
         pose.pose.pose.orientation.w = 1.0
         self.pose.publish(pose)
-        battery = BatteryState(percentage=0.75, voltage=26.0)
+        battery = BatteryState(percentage=0.75, voltage=26.0, current=0.5)
         battery.header.stamp = stamp
         self.battery.publish(battery)
 
@@ -228,6 +229,14 @@ def test_home_assistant_registry_automation_and_mower_state_survive_upgrade(tmp_
             'binary_sensor.wireyard_is_charging': 'on',
         }.items():
             wait(lambda: api.state(entity)['state'] == state, entity)
+        expected = {
+            'charge_voltage': 31.5, 'battery_voltage': 26.0, 'charge_current': 0.5, 'gps_accuracy': 0.024,
+            'left_esc_temperature': 41.0, 'right_esc_temperature': 42.0, 'mow_esc_temperature': 45.0,
+            'mow_motor_temperature': 50.0, 'mow_motor_current': 1.5,
+        }
+        for name, value in expected.items():
+            entity = f'sensor.wireyard_{name}'
+            wait(lambda: float(api.state(entity)['state']) == pytest.approx(value), entity)
         coordinates = api.state('device_tracker.wireyard_position')['attributes']
         assert coordinates['latitude'] == pytest.approx(48.000036, abs=1e-5)
         assert coordinates['longitude'] == pytest.approx(11.000027, abs=1e-5)

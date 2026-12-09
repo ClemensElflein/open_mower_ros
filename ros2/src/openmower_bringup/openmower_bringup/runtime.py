@@ -30,6 +30,33 @@ def _copy_params(source, specification):
     return result
 
 
+def sensor_limits(settings, comms, power, drive):
+    """Use configured limits rather than guesses for optional ESC and power channels."""
+    legacy_comms = settings.get("mower_comms", {})
+    left, right, blade = (merge(legacy_comms.get(key, {}), drive.get(key, {}))
+                          for key in ("left_xesc", "right_xesc", "mower_xesc"))
+    limits = {
+        "om_v_battery": dict(min_value=comms.get("battery_empty_voltage"),
+                             max_value=comms.get("battery_full_voltage"),
+                             lower_critical_value=comms.get("battery_critical_low_voltage"),
+                             upper_critical_value=comms.get("battery_critical_high_voltage")),
+        "om_v_charge": dict(upper_critical_value=power.get("charge_critical_high_voltage")),
+        "om_charge_current": dict(upper_critical_value=power.get("charge_critical_high_current")),
+        "om_left_esc_temp": dict(max_value=left.get("max_pcb_temp")),
+        "om_right_esc_temp": dict(max_value=right.get("max_pcb_temp")),
+        "om_mow_esc_temp": dict(max_value=blade.get("max_pcb_temp")),
+        "om_mow_motor_current": dict(upper_critical_value=blade.get("motor_current_limit")),
+        "om_mow_motor_rpm": dict(min_value=blade.get("min_motor_rpm", 2800),
+                                 max_value=blade.get("max_motor_rpm", 3800),
+                                 lower_critical_value=blade.get("min_motor_rpm_critical", 2300)),
+        "om_mow_motor_temp": dict(min_value=comms.get("motor_cold_temperature"),
+                                  max_value=comms.get("motor_hot_temperature")),
+    }
+    return json.dumps({sensor: {key: value for key, value in spec.items()
+                               if type(value) in (float, int) and math.isfinite(value) and value > 0}
+                       for sensor, spec in limits.items()})
+
+
 def runtime(config, data_dir):
     validate(config, strict_telemetry=False)
     data = Path(data_dir).absolute()
@@ -256,6 +283,7 @@ def runtime(config, data_dir):
         result["mower_comms"]["max_gps_accuracy"] = result["localization"]["max_gps_accuracy"]
     result["mission"].update(enable_mower=cut_enabled, checkpoint_path=mission["checkpoint_path"])
     result["gateway"]["simulation_enabled"] = simulated
+    result["gateway"].setdefault("sensor_limits_json", sensor_limits(settings, result["mower_comms"], power, drive))
     if footprint:
         result["navigation"]["footprint"] = json.dumps(footprint)
         result["mission"]["clearance_radius"] = max(
@@ -314,4 +342,6 @@ def runtime(config, data_dir):
         "max_drive_speed": float(result["mission"].get("max_drive_speed", 0.75)),
         "max_turn_speed": float(result["mission"].get("max_turn_speed", 1.5)),
     }
+    for key in ("max_drive_speed", "max_turn_speed"):
+        result["gateway"][key] = result["teleop"][key]
     return result

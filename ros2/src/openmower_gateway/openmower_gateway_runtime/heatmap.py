@@ -6,20 +6,19 @@ from collections import OrderedDict
 
 from sensor_msgs.msg import PointCloud2, PointField
 
+from .sensors import valid_id
 from .wire import RpcError
 
 RESOLUTION = 0.2
 MAX_CELLS = 4096
-MEASUREMENTS = ('om_v_battery', 'om_charge_current', 'om_mow_motor_rpm',
-                'om_gps_accuracy', 'battery_percentage')
 
 
 class Heatmaps:
     def __init__(self, gateway, sensors, qos):
         self.gateway = gateway
         identifiers = tuple(dict.fromkeys(name.strip() for name in sensors.split(',') if name.strip()))
-        if any(identifier not in MEASUREMENTS for identifier in identifiers):
-            raise ValueError('Heatmap sensor must name an installed numeric MQTT sensor')
+        if len(identifiers) > 128 or any(not valid_id(identifier) for identifier in identifiers):
+            raise ValueError('Heatmap configuration needs up to 128 valid sensor IDs')
         self.publishers = {name: gateway.create_publisher(PointCloud2, 'heatmap/' + name, qos)
                            for name in identifiers}
         self.cells = {name: OrderedDict() for name in identifiers}

@@ -84,6 +84,10 @@ void main() {
       expect(rpm!.unit, 'rpm');
       expect(rpm.hasMinMax, isFalse);
       expect(rpm.value, 100.0);
+      mqtt.parseSensorData('om_v_charge', sample('sensors/om_v_charge/bson'));
+      expect(sensors.sensorStates['om_v_charge']!.unit, 'V');
+      expect(sensors.sensorStates['om_v_charge']!.value, 31.5);
+      expect(sensors.sensorStates['om_left_esc_temp']!.unit, 'deg.C');
     });
 
     test('reads a fresh robot state', () {

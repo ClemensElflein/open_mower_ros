@@ -11,6 +11,7 @@ from openmower_gateway.msg import RpcRequest
 from openmower_interfaces.srv import SaveMap
 
 from .owner import OWNER_METHODS, PRIVATE_WRITES
+from .simulation import TWIST
 from .wire import MAX_PACKET, RpcError, decode, encode, parse_rpc
 
 LEASE = 15
@@ -53,7 +54,7 @@ class Rpc:
                           'position.history.delete'}
         if gateway.simulation is not None:
             self.methods['sim.state.get'] = gateway.simulation.get
-            for name in gateway.simulation.clients:
+            for name in gateway.simulation.methods:
                 self.methods[name] = partial(gateway.simulation.change, name)
                 self.mutations.add(name)
 
@@ -123,7 +124,9 @@ class Rpc:
                     raise RpcError(-32002, 'Broker connection is read-only')
                 if packet.retained or packet.duplicate:
                     raise RpcError(-32003, 'Retained or replayed commands are rejected')
-                if not self.gateway.history.reserve(request_id):
+                # Twist frames are ephemeral input with their own freshness and
+                # deadman checks. A held stick must not consume durable replay storage.
+                if method != TWIST and not self.gateway.history.reserve(request_id):
                     raise RpcError(-32003, 'Request ID was already used or replay storage is full')
             if provider is not None:
                 self.forward(provider, method, params, packet, request_id)

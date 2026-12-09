@@ -4,11 +4,14 @@ project(openmower_gateway)
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RpcRequest.msg"
   "msg/RpcResponse.msg"
+  "msg/SensorReading.msg"
   "srv/RegisterMethods.srv"
+  DEPENDENCIES std_msgs
 )
 ament_python_install_package(openmower_gateway_runtime)
 install(PROGRAMS scripts/mqtt_gateway DESTINATION lib/${PROJECT_NAME})

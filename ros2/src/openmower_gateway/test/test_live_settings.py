@@ -129,6 +129,12 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
                 return value
         raise AssertionError(f'No response for {method}')
 
+    def action(action_id, allowed):
+        until(lambda: ((current := gateway.mission.message) is not None
+                       and current.revision == fixture.state.revision and allowed in current.allowed_commands),
+              f'legacy action {allowed} ready')
+        owner.send('action', 'mower_logic:' + action_id)
+
     count = '/mower_logic/outline_count'
     overlap = '/mower_logic/outline_overlap_count'
     mission = launch()
@@ -138,6 +144,43 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         until(lambda: gateway.map_document and gateway.owner.live, 'live setting values')
         initial = request('params.get', private=True)['result']
         assert initial['values'][count] == initial['effective_values'][count] == 1
+
+        action('idle/start_area_recording', 'StartRecording')
+        fixture.await_state(lambda value: value.state == 'Recording' and not value.recording_collecting,
+                            'legacy recording opened without collecting')
+        action('area_recording/start_recording', 'BeginPolygon')
+        fixture.await_state(lambda value: value.recording_collecting, 'polygon starts')
+        action('area_recording/auto_point_collecting_disable', 'DisableAutomaticCollection')
+        fixture.await_state(lambda value: not value.recording_automatic, 'manual point collection selected')
+        initial_points = len(gateway.recording_overlay)
+        for index, (x, y) in enumerate(((0.1, 0.1), (0.8, 0.1), (0.8, 0.8)), start=initial_points + 1):
+            fixture.x, fixture.y = x, y
+            until(lambda: ((pose := gateway.pose.message) is not None and pose.pose.pose.position.x == x
+                           and pose.pose.pose.position.y == y), 'recording pose published')
+            if index > initial_points + 1:
+                time.sleep(0.26)
+            action('area_recording/collect_point', 'SampleRecording')
+            until(lambda: len(gateway.recording_overlay) == index,
+                  f'collected polygon point {index}')
+        action('area_recording/auto_point_collecting_enable', 'EnableAutomaticCollection')
+        fixture.await_state(lambda value: value.recording_automatic, 'automatic point collection selected')
+        action('area_recording/stop_recording', 'FinishPolygon')
+        fixture.await_state(lambda value: value.state == 'Recording' and not value.recording_collecting,
+                            'polygon collection stopped without leaving recording')
+        action('area_recording/finish_discard', 'DiscardRecordingDraft')
+        fixture.await_state(lambda value: value.reason_code == 'RECORDING_DRAFT_DISCARDED', 'draft discarded')
+        fixture.x, fixture.y = fixture.dock, 0.0
+        action('area_recording/exit_recording_mode', 'DiscardRecording')
+        fixture.await_state(lambda value: value.state in ('Ready', 'Docked'), 'recording exited')
+
+        tuning = '/mower_logic/add_fake_obstacle'
+        boot = '/mower_logic/docking_waiting_time'
+        assert request('params.set', {'params': {tuning: True}})['result'][tuning] is True
+        stored = request('params.get', private=True)['result']
+        assert stored['fields'][tuning]['type'] == 'boolean' and stored['effective_values'][tuning] is True
+        assert stored['fields'][boot]['apply_mode'] == 'restart'
+        assert request('params.set', {'params': {boot: 1.5}})['error']['code'] == -32602
+
 
         edits = {count: 3, overlap: 2}
         assert request('params.set', {'params': edits})['result'] == edits

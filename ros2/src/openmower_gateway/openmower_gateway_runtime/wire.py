@@ -170,7 +170,8 @@ class Action:
 
 ACTIONS = (
     Action(':idle/start_mowing', 'Start mowing', 'StartMowing'),
-    Action(':idle/start_area_recording', 'Start area recording', 'StartRecording'),
+    Action(':idle/start_area_recording', 'Start area recording', 'StartRecording', 'legacy'),
+    Action(':idle/start_navigation_test', 'Run blade-off navigation test', 'StartNavigationTest'),
     Action(':idle/reset_job', 'Reset mowing job', 'DiscardJob'),
     Action(':mowing/pause', 'Pause mowing', 'Pause'),
     Action(':mowing/continue', 'Continue mowing', 'Resume'),
@@ -180,20 +181,18 @@ ACTIONS = (
     Action(':undocking/abort_undocking', 'Pause undocking', 'Pause'),
     Action(':docking/abort_docking', 'Pause docking', 'Pause'),
     Action('/reset_emergency', 'Reset emergency', 'AcknowledgeEmergency'),
-    Action(':area_recording/start_recording', 'Start recording'),
-    Action(':area_recording/stop_recording', 'Stop recording'),
-    Action(':area_recording/finish_navigation_area', 'Save navigation area', 'SaveRecording', 'nav'),
-    Action(':area_recording/finish_mowing_area', 'Save mowing area', 'SaveRecording', 'mow'),
+    Action(':area_recording/start_recording', 'Start recording', 'BeginPolygon'),
+    Action(':area_recording/stop_recording', 'Stop recording', 'FinishPolygon'),
+    Action(':area_recording/finish_navigation_area', 'Save navigation area', 'SaveRecording', 'navigation_keep'),
+    Action(':area_recording/finish_mowing_area', 'Save mowing area', 'SaveRecording', 'mow_keep'),
     Action(':area_recording/exit_recording_mode', 'Exit recording mode', 'DiscardRecording'),
-    Action(':area_recording/finish_discard', 'Discard recording', 'DiscardRecording'),
-    Action(':area_recording/record_dock', 'Record dock', 'RecordDock'),
-    Action(':area_recording/auto_point_collecting_enable', 'Enable automatic point collection'),
-    Action(':area_recording/auto_point_collecting_disable', 'Disable automatic point collection'),
+    Action(':area_recording/finish_discard', 'Discard recording', 'DiscardRecordingDraft'),
+    Action(':area_recording/record_dock', 'Record dock', 'RecordDock', 'legacy'),
+    Action(':area_recording/auto_point_collecting_enable', 'Enable automatic point collection', 'EnableAutomaticCollection'),
+    Action(':area_recording/auto_point_collecting_disable', 'Disable automatic point collection', 'DisableAutomaticCollection'),
     Action(':area_recording/collect_point', 'Collect point', 'SampleRecording'),
     Action(':area_recording/start_manual_mowing', 'Start manual mowing', 'StartManualMowing'),
     Action(':area_recording/stop_manual_mowing', 'Stop manual mowing', 'StopManualMowing'),
-    Action(':area_recording/start_manual_mowing', 'Start manual mowing'),
-    Action(':area_recording/stop_manual_mowing', 'Stop manual mowing'),
 )
 ACTION_BY_ID = {action.id: action for action in ACTIONS}
 
@@ -201,10 +200,19 @@ LEGACY_STATE = {
     'Ready': 'IDLE', 'Docked': 'IDLE', 'Recording': 'AREA_RECORDING',
     'Undocking': 'UNDOCKING', 'Acquire': 'MOWING', 'Planning': 'MOWING',
     'Transit': 'MOWING', 'SpinUp': 'MOWING', 'Cutting': 'MOWING', 'Transfer': 'MOWING',
-    'NavigationTest': 'MOWING', 'DockTransit': 'DOCKING', 'DockApproach': 'DOCKING',
+    'NavigationTest': 'NAVIGATION_TEST', 'DockTransit': 'DOCKING', 'DockApproach': 'DOCKING',
     'DockSettle': 'DOCKING', 'DockReacquire': 'DOCKING', 'Paused': 'PAUSED',
     'Emergency': 'EMERGENCY',
 }
+
+
+def legacy_state(mission):
+    if mission is None:
+        return 'UNKNOWN'
+    state = LEGACY_STATE.get(mission.state, mission.state)
+    if mission.blade_off_test and state == 'MOWING':
+        return 'NAVIGATION_TEST'
+    return state
 
 
 def action_enabled(action, mission):
@@ -217,7 +225,7 @@ def action_enabled(action, mission):
             return mission.state != 'Recording'
         if action.command == 'Resume':
             return mission.state == 'Paused'
-        return LEGACY_STATE.get(mission.state) == 'MOWING'
+        return LEGACY_STATE.get(mission.state) in ('MOWING', 'NAVIGATION_TEST')
     if action.suffix.startswith(':docking/'):
         return LEGACY_STATE.get(mission.state) == 'DOCKING'
     if action.suffix.startswith(':undocking/'):

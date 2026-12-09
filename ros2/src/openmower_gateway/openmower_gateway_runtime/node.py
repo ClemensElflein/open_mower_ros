@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
 from nav_msgs.msg import Path
-from openmower_gateway.msg import RpcRequest, RpcResponse
+from openmower_gateway.msg import RpcRequest, RpcResponse, SensorReading
 from openmower_gateway.srv import RegisterMethods
-from openmower_interfaces.msg import HardwareStatus, LocalizationStatus, MissionState
+from openmower_interfaces.msg import HardwareStatus, HardwareTelemetry, LocalizationStatus, MissionState
 from openmower_interfaces.srv import GetMap, MissionCommand, SaveMap
 from rcl_interfaces.msg import Log
 from rclpy.clock import Clock, ClockType
@@ -31,11 +31,12 @@ from .owner import OwnerConfig
 from .owner_http import OwnerServer
 from .preview import Preview
 from .rpc import Rpc
+from .sensors import Sensors
 from .simulation import Simulation
 from .transport import Broker, RemoteSocket
 from .wire import (
-    ACTIONS, ACTION_BY_ID, LEGACY_STATE, RpcError, action_enabled, bson, decode, encode,
-    legacy_bson_map, legacy_flag_rows, legacy_float_fields, legacy_map, legacy_polygon_points, teleop,
+    ACTIONS, ACTION_BY_ID, RpcError, action_enabled, bson, decode, encode,
+    legacy_bson_map, legacy_flag_rows, legacy_float_fields, legacy_map, legacy_polygon_points, legacy_state, teleop,
 )
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -77,7 +78,14 @@ class Gateway(Node):
         self.location = Observation()
         self.pose = Observation()
         self.battery = Observation()
+        self.telemetry = Observation()
         self.motion = None
+        self.sim_twist = None
+        self.manual_linear_limit = param('max_drive_speed', 0.75)
+        self.manual_turn_limit = param('max_turn_speed', 1.5)
+        if not (math.isfinite(self.manual_linear_limit) and self.manual_linear_limit > 0
+                and math.isfinite(self.manual_turn_limit) and self.manual_turn_limit > 0):
+            raise ValueError('Manual drive and turn limits must be positive')
         self.manual_ready_at = 0.0
         self.neutral_generation = None
         self.legacy_edges = {}
@@ -87,6 +95,7 @@ class Gateway(Node):
         self.map_reading = False
         self.map_writing = False
         self.retained = {}
+        self.retained_pending = set()
         self.broker_generation = {}
         self.last_state_report = 0.0
         self.last_events = {}
@@ -132,7 +141,8 @@ class Gateway(Node):
         self.provider_pub = self.create_publisher(RpcRequest, 'xbot/rpc/request', 20)
         self.preview = Preview(self, param('preview_provider_action', 'coverage/providers/slic3r'))
         self.heatmaps = Heatmaps(self, param('heatmap_sensor_ids', ''), LATCHED)
-        self.simulation = Simulation(self) if param('simulation_enabled', False) else None
+        self.sensors = Sensors(self, param('sensor_limits_json', '{}'))
+        self.simulation = Simulation(self, LATCHED) if param('simulation_enabled', False) else None
         self.rpc = Rpc(self)
         self.create_service(RegisterMethods, 'xbot/rpc/register', self.rpc.register)
         self.create_subscription(RpcResponse, 'xbot/rpc/response', self.rpc.provider_response, 20)
@@ -144,6 +154,10 @@ class Gateway(Node):
         self.create_subscription(PoseWithCovarianceStamped, 'localization/pose',
                                  self.receive_pose, qos_profile_sensor_data)
         self.create_subscription(BatteryState, 'hardware/battery', self.receive_battery,
+                                 qos_profile_sensor_data)
+        self.create_subscription(HardwareTelemetry, 'hardware/telemetry',
+                                 lambda msg: self.observe(self.telemetry, msg), LATCHED)
+        self.create_subscription(SensorReading, 'sensors/readings', self.sensors.receive,
                                  qos_profile_sensor_data)
         self.create_subscription(String, 'map/json', self.map_changed, LATCHED)
         self.create_subscription(String, 'diagnostics/operator', self.receive_diagnostics, LATCHED)
@@ -166,7 +180,6 @@ class Gateway(Node):
             local_capabilities['telemetry:owner'] = 1
         self.publish('capabilities/json', encode(local_capabilities), retained=True, local_only=True)
         self.publish_parameters()
-        self.sensor_info()
         self.event('BOOTED')
         if param('legacy_remote_enabled', False):
             self.remote = RemoteSocket(socket_host, socket_port, self.enqueue)
@@ -226,7 +239,9 @@ class Gateway(Node):
                 if self.retained.get(key) == payload:
                     continue
                 self.retained[key] = payload
-            broker.publish(topic, payload, retained)
+                self.retained_pending.add(key)
+            else:
+                broker.publish(topic, payload)
 
     def publish_json(self, topic, value, retained=False):
         self.publish(topic, encode(value), retained)
@@ -234,22 +249,32 @@ class Gateway(Node):
     def legacy_bson(self, topic, value, retained=False):
         self.publish(topic + '/bson', bson({'d': value}), retained, local_only=True)
 
-    def observe(self, target, msg):
-        current = time.monotonic()
+    @staticmethod
+    def stamp_ns(msg):
         stamp = msg.header.stamp
-        stamp_ns = stamp.sec * 10**9 + stamp.nanosec
-        # A latched sample may predate gateway startup by an arbitrary amount.
-        age = (self.get_clock().now().nanoseconds - stamp_ns) / 10**9
-        if stamp_ns and -0.15 <= age <= FRESH_SECONDS:
+        return stamp.sec * 10**9 + stamp.nanosec
+
+    def received_stamp(self, msg):
+        now = time.monotonic()
+        return now if self.is_fresh(msg, now, now) else None
+
+    def observe(self, target, msg):
+        received = self.received_stamp(msg)
+        if received is not None and (not self.is_fresh(target.message, target.received, received)
+                                     or self.stamp_ns(msg) > self.stamp_ns(target.message)):
             target.message = msg
-            target.received = current
+            target.received = received
+
+    def is_fresh(self, msg, received, now):
+        if msg is None or now - received > FRESH_SECONDS:
+            return False
+        stamp = self.stamp_ns(msg)
+        # A latched sample may predate gateway startup by an arbitrary amount.
+        age = (self.get_clock().now().nanoseconds - stamp) / 10**9
+        return stamp != 0 and -0.15 <= age <= FRESH_SECONDS
 
     def fresh(self, target, now):
-        if target.message is None or now - target.received > FRESH_SECONDS:
-            return None
-        stamp = target.message.header.stamp
-        age = (self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 10**9
-        return target.message if -0.15 <= age <= FRESH_SECONDS else None
+        return target.message if self.is_fresh(target.message, target.received, now) else None
 
     def receive_mission(self, msg):
         prior = self.mission.message
@@ -370,32 +395,40 @@ class Gateway(Node):
     def stop_motion(self):
         if self.motion:
             self.motion = None
+            self.sim_twist = None
             self.velocity(0, 0)
 
     def teleoperate(self, packet, now):
-        if (packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
-                or not self.manual_permitted(now) or packet.received < self.manual_ready_at):
-            return
-        source = (packet.source, packet.generation)
-        if self.motion and self.motion[:2] != source:
-            return
         try:
             speed, turn = teleop(packet.payload)
         except ValueError:
             return
-        if not -1 <= speed <= 1 or not -1 <= turn <= 1:
-            return
+        if -1 <= speed <= 1 and -1.6 <= turn <= 1.6:
+            self.manual_input(packet, now, speed, turn)
+
+    def manual_input(self, packet, now, speed, turn, *, simulation=False):
+        if (packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
+                or not self.manual_permitted(now) or packet.received < self.manual_ready_at):
+            return False
+        source = (packet.source, packet.generation, simulation)
+        if self.motion and self.motion[:3] != source:
+            return False
         if speed == turn == 0:
             self.motion = None
+            self.sim_twist = None
             self.neutral_generation = source
             self.velocity(0, 0)
-            return
+            return True
         if self.neutral_generation != source:
             # A repeated held input cannot stand in for the operator releasing
             # the joystick after reconnect, expiry or a state transition.
-            return
+            return False
+        ratio = max(1.0, abs(speed) / self.manual_linear_limit, abs(turn) / self.manual_turn_limit)
+        speed, turn = speed / ratio, turn / ratio
         self.motion = (*source, packet.received + self.deadman_seconds)
+        self.sim_twist = (speed, turn) if simulation else None
         self.velocity(speed, turn)
+        return True
 
     def map_changed(self, msg):
         self.map_refresh = 0
@@ -464,41 +497,18 @@ class Gateway(Node):
         mission = self.fresh(self.mission, now)
         if not action or not action_enabled(action, mission):
             return
-        previous = self.legacy_edges.get(action.command)
-        if previous is not None and (now - previous[0] < 0.8 or previous[1] == mission.revision):
+        previous = self.legacy_edges.get(action.id)
+        # Picking another point does not change the mission revision.
+        repeatable = action.command == 'SampleRecording'
+        if previous is not None and (now - previous[0] < (0.25 if repeatable else 0.8)
+                                     or (not repeatable and previous[1] == mission.revision)):
             return
-        self.legacy_edges[action.command] = (now, mission.revision)
+        self.legacy_edges[action.id] = (now, mission.revision)
         try:
             self.mission_command(action.command, action.argument, 'mqtt-legacy:' + uuid.uuid4().hex,
                                  mission.revision, lambda reply, error: None)
         except RpcError:
             pass
-
-    def sensor_info(self):
-        sensors = []
-        for sensor, name, unit, desc, value_type in (
-            ('om_v_battery', 'V Battery', 'V', 'VOLTAGE', 'DOUBLE'),
-            ('om_charge_current', 'Charge Current', 'A', 'CURRENT', 'DOUBLE'),
-            ('om_charge_state', 'Charge State', '', 'UNKNOWN', 'STRING'),
-            ('om_mow_motor_rpm', 'Mow Motor Revolutions', 'rpm', 'REVOLUTIONS', 'DOUBLE'),
-            ('om_gps_accuracy', 'GPS Accuracy', 'm', 'UNKNOWN', 'DOUBLE'),
-            ('battery_percentage', 'Battery', '%', 'PERCENT', 'DOUBLE'),
-        ):
-            sensors.append({'sensor_id': sensor, 'sensor_name': name, 'value_type': value_type,
-                            'value_description': desc, 'unit': unit, 'has_min_max': False,
-                            'min_value': 0, 'max_value': 0, 'has_critical_low': False,
-                            'lower_critical_value': 0, 'has_critical_high': False,
-                            'upper_critical_value': 0})
-        self.publish_json('sensor_infos/json', sensors, retained=True)
-        legacy_sensors = legacy_flag_rows(sensors, 'has_min_max', 'has_critical_low', 'has_critical_high')
-        doubles = ('min_value', 'max_value', 'lower_critical_value', 'upper_critical_value')
-        self.legacy_bson('sensor_infos', [legacy_float_fields(sensor, *doubles) for sensor in legacy_sensors],
-                         retained=True)
-
-    def sensor(self, name, value):
-        if isinstance(value, str) or math.isfinite(value):
-            self.publish(f'sensors/{name}/data', str(value))
-            self.legacy_bson(f'sensors/{name}', value)
 
     def event(self, kind, **attributes):
         try:
@@ -520,7 +530,9 @@ class Gateway(Node):
         yaw_cov = max(covariance[35], 0)
         return {'x': p.x, 'y': p.y,
                 'heading': math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
-                'pos_accuracy': math.sqrt(xy_cov) if math.isfinite(xy_cov) else 0.0,
+                'pos_accuracy': localization.position_accuracy
+                if localization and math.isfinite(localization.position_accuracy)
+                else (math.sqrt(xy_cov) if math.isfinite(xy_cov) else 0.0),
                 'heading_accuracy': math.sqrt(yaw_cov) if math.isfinite(yaw_cov) else 0.0,
                 'heading_valid': int(bool(localization and localization.heading_valid))}
 
@@ -538,20 +550,18 @@ class Gateway(Node):
             availability = hardware.fault_code if hardware and hardware.fault_code else 'HARDWARE_STATUS_STALE'
         else:
             availability = 'ONLINE'
-        state = LEGACY_STATE.get(mission.state, mission.state) if mission else 'UNKNOWN'
+        state = legacy_state(mission)
         pose_view = self.pose_data(self.pose.message, localization if pose else None)
         estop = self.hardware.message
         blades = bool(hardware and hardware.blade_feedback_valid and abs(hardware.blade_rpm) > 1)
         attributes = {'job_id': mission.job_id if mission else '',
                       'session_id': mission.session_id if mission else '', 'blades': blades}
         percent = battery.percentage if battery and math.isfinite(battery.percentage) else -1
-        area_index = next((index for index, area in enumerate(
-            self.map_document['areas'] if self.map_document else [])
-            if mission and area['id'] == mission.area_id), -1)
+        area_index = mission.current_area if mission else -1
         progress = 0.0
         if mission and self.active_plan and mission.plan_id == self.active_plan.get('plan_id'):
             segments = self.active_plan['segments']
-            if mission.segment_index < len(segments):
+            if 0 <= mission.segment_index < len(segments):
                 samples = max(1, len(segments[mission.segment_index]['points']) - 1)
                 progress = min(1.0, (mission.segment_index + mission.confirmed_index / samples) / len(segments))
         legacy = {
@@ -565,6 +575,7 @@ class Gateway(Node):
             'is_charging': int(bool(hardware and hardware.charging)),
             'rain_detected': int(bool(hardware and hardware.rain)), 'pose': pose_view,
             'available': online, 'position_available': fresh_position,
+            'blade_off_test': int(bool(mission and mission.blade_off_test)),
         }
         snapshot = {
             'schema_version': 1, 'available': online, 'availability_reason': availability,
@@ -576,6 +587,8 @@ class Gateway(Node):
                 'session_id': mission.session_id, 'request_id': mission.request_id, 'area_id': mission.area_id,
                 'plan_id': mission.plan_id, 'segment_index': mission.segment_index,
                 'confirmed_index': mission.confirmed_index, 'blade_off_test': mission.blade_off_test,
+                'current_area': area_index, 'recording_collecting': mission.recording_collecting,
+                'recording_automatic': mission.recording_automatic,
             } if mission else None),
             'robot_state': legacy, 'map_revision': self.map_revision or None,
             'hardware': {'online': bool(hardware and hardware.online),
@@ -610,23 +623,9 @@ class Gateway(Node):
                 self.history.point(position['x'], position['y'], attributes)
             except sqlite3.Error:
                 self.get_logger().warning('Could not write position history', throttle_duration_sec=10)
-        numbers = {}
-        if battery:
-            numbers.update(om_v_battery=battery.voltage, om_charge_current=battery.current)
-            if percent >= 0:
-                numbers['battery_percentage'] = percent * 100
-        if hardware:
-            self.sensor('om_charge_state', 'Charging' if hardware.charging else 'Not charging')
-            if hardware.blade_feedback_valid:
-                numbers['om_mow_motor_rpm'] = hardware.blade_rpm
-        if fresh_position:
-            numbers['om_gps_accuracy'] = pose_view['pos_accuracy']
-        for name, value in numbers.items():
-            self.sensor(name, value)
-            if fresh_position:
-                self.heatmaps.update(name, pose_view['x'], pose_view['y'], value)
-        self.heatmaps.publish()
-        changes = {'STATE': {'state': state}, 'GPS': {'available': fresh_position},
+        self.sensors.report(now, hardware, self.fresh(self.telemetry, now), battery, localization,
+                            pose_view if fresh_position else None)
+        changes = {'STATE': {'state': state, 'blade_off_test': bool(legacy['blade_off_test'])}, 'GPS': {'available': fresh_position},
                    'EMERGENCY': {'active': bool(legacy['emergency']), 'known': legacy['emergency_known']},
                    'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
                    'mission_reason': mission.reason_code if mission else ''}}
@@ -653,7 +652,7 @@ class Gateway(Node):
         reconnected = [broker for broker in self.brokers if broker.connected and
                        self.broker_generation.get(broker) != broker.generation]
         if self.motion:
-            source, generation, deadline = self.motion
+            source, generation, _, deadline = self.motion
             if now >= deadline or not source.valid(generation) or not self.manual_permitted(now):
                 self.stop_motion()
                 self.neutral_generation = None
@@ -673,15 +672,19 @@ class Gateway(Node):
                 self.legacy_action(packet, now)
             elif now - packet.received <= COMMAND_SECONDS:
                 self.rpc.request(packet)
+        if self.simulation:
+            self.simulation.tick(now)
         self.refresh_map(now)
         if reconnected or now - self.last_state_report >= 0.5:
             self.report(now)
             self.last_state_report = now
         for broker in reconnected:
             self.broker_generation[broker] = broker.generation
-            for (target, topic), payload in self.retained.items():
-                if target is broker:
-                    broker.publish(topic, payload, True)
+            self.retained_pending.update(key for key in self.retained if key[0] is broker)
+        for key in tuple(self.retained_pending):
+            target, topic = key
+            if target.publish(topic, self.retained[key], True):
+                self.retained_pending.remove(key)
 
 
 def main(args=None):

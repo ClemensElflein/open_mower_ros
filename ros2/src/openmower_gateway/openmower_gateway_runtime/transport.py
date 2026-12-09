@@ -105,8 +105,9 @@ class Broker:
         return self.connected and generation == self.generation
 
     def publish(self, topic, payload, retained=False):
-        if self.connected:
-            self.client.publish(self.prefix + topic, payload, qos=int(retained), retain=retained)
+        return self.connected and self.client.publish(
+            self.prefix + topic, payload, qos=int(retained), retain=retained,
+        ).rc == mqtt.MQTT_ERR_SUCCESS
 
     def close(self):
         if self.connected:

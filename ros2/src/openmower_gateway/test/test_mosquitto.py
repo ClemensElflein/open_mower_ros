@@ -12,19 +12,21 @@ import paho.mqtt.client as mqtt
 import pytest
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamped
-from openmower_gateway.msg import RpcRequest, RpcResponse
+from openmower_gateway.msg import RpcRequest, RpcResponse, SensorReading
 from openmower_gateway.srv import RegisterMethods
 from openmower_interfaces.action import PlanCoverage
-from openmower_interfaces.msg import CoverageSegment, HardwareStatus, LocalizationStatus, MissionState
-from openmower_interfaces.srv import GetMap, MissionCommand, SaveMap
+from openmower_interfaces.msg import (
+    ChargerTelemetry, CoverageSegment, EscTelemetry, HardwareStatus, HardwareTelemetry, LocalizationStatus, MissionState,
+)
+from openmower_interfaces.srv import DisplaceSimulation, GetMap, MissionCommand, SaveMap, SetSimulationVoltage
 from rclpy.action import ActionServer
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import BatteryState
-from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool, Trigger
 
 from openmower_gateway_runtime.node import Gateway, LATCHED
 from openmower_gateway_runtime.wire import bson
@@ -115,6 +117,17 @@ class Mower(Node):
         ])
         self.preview_goals = []
         self.sim_requests = []
+        self.voltage = 26.0
+        self.blade_off = False
+        self.telemetry_online = True
+        self.supply_custom_sensor = False
+        self.movement = self.create_publisher(Bool, 'simulation/movement_allowed', LATCHED)
+        self.movement.publish(Bool(data=True))
+        self.telemetry = self.create_publisher(HardwareTelemetry, 'hardware/telemetry', LATCHED)
+        self.sensor = self.create_publisher(SensorReading, 'sensors/readings', qos_profile_sensor_data)
+        self.create_service(SetSimulationVoltage, 'simulation/set_battery_voltage', self.sim_voltage)
+        self.create_service(DisplaceSimulation, 'simulation/displace', self.sim_displace)
+        self.create_service(Trigger, 'simulation/move_to_dock', self.sim_dock)
         self.action = ActionServer(self, PlanCoverage, 'coverage/plan', self.plan)
         self.preview_action = ActionServer(self, PlanCoverage, 'coverage/providers/slic3r', self.plan)
         self.create_service(SetBool, 'simulation/stuck', self.sim_stuck)
@@ -134,8 +147,40 @@ class Mower(Node):
 
     def sim_stuck(self, request, response):
         self.sim_requests.append(request.data)
+        self.movement.publish(Bool(data=not request.data))
         response.success = True
         return response
+
+    def sim_voltage(self, request, response):
+        self.voltage = request.voltage
+        response.success = True
+        return response
+
+    def sim_displace(self, request, response):
+        self.sim_requests.append((request.dx, request.dy, request.dheading))
+        response.success = True
+        return response
+
+    def sim_dock(self, _request, response):
+        self.sim_requests.append('dock')
+        response.success = True
+        return response
+
+    def publish_telemetry(self, stamp):
+        if self.telemetry_online:
+            observation = HardwareTelemetry(
+                charger=ChargerTelemetry(available=True, status='Charging', charge_voltage=31.5, charge_current=0.5),
+                left_esc=EscTelemetry(temperature_pcb=41.0), right_esc=EscTelemetry(temperature_pcb=42.0),
+                mower_esc=EscTelemetry(temperature_pcb=45.0, temperature_motor=50.0, current=1.5),
+            )
+            observation.header.stamp = stamp
+            self.telemetry.publish(observation)
+        if self.supply_custom_sensor:
+            custom = SensorReading(sensor_id='soil_moisture', sensor_name='Soil moisture', unit='%',
+                                   value_type=SensorReading.DOUBLE, value_description='PERCENT',
+                                   numeric_value=46.5, has_min_max=True, min_value=0.0, max_value=100.0)
+            custom.header.stamp = stamp
+            self.sensor.publish(custom)
 
     def plan(self, handle):
         self.preview_goals.append(handle.request)
@@ -151,7 +196,7 @@ class Mower(Node):
         stamp = self.get_clock().now().to_msg()
         msg = MissionState(state=self.state, revision=self.revision, allowed_commands=self.allowed,
                            command_rejections=['AcknowledgeEmergency=EMERGENCY_CAUSE_NOT_CLEAR'],
-                           job_id='test-job', session_id='test-session')
+                           job_id='test-job', session_id='test-session', blade_off_test=self.blade_off, current_area=0)
         msg.header.stamp = stamp
         if hasattr(msg, 'angle_offset_radians'):
             msg.angle_offset_radians = 0.25
@@ -160,7 +205,8 @@ class Mower(Node):
                             charging=True, dock_contact=True, blade_feedback_valid=True, blade_rpm=100.0)
         hw.header.stamp = stamp
         self.hw.publish(hw)
-        loc = LocalizationStatus(position_valid=True, heading_valid=True)
+        self.publish_telemetry(stamp)
+        loc = LocalizationStatus(position_valid=True, heading_valid=True, position_accuracy=0.024)
         loc.header.stamp = stamp
         self.loc.publish(loc)
         pose = PoseWithCovarianceStamped()
@@ -170,7 +216,7 @@ class Mower(Node):
         pose.pose.pose.position.y = 4.0
         pose.pose.pose.orientation.w = 1.0
         self.pose.publish(pose)
-        battery = BatteryState(percentage=0.75, voltage=26.0)
+        battery = BatteryState(percentage=0.75, voltage=self.voltage, current=0.5)
         battery.header.stamp = stamp
         self.battery.publish(battery)
 
@@ -210,7 +256,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                      '-p', 'external_mqtt_enabled:=true', '-p', 'external_mqtt_host:=127.0.0.1',
                      '-p', f'external_mqtt_port:={owner_port}', '-p', 'external_mqtt_topic_prefix:=garden',
                      '-p', 'datum_set:=true', '-p', 'datum_lat:=48.0', '-p', 'datum_long:=11.0',
-                     '-p', 'simulation_enabled:=true', '-p', 'heatmap_sensor_ids:=om_v_battery'])
+                     '-p', 'simulation_enabled:=true', '-p', 'heatmap_sensor_ids:=om_v_battery,soil_moisture,missing_sensor'])
     executor = SingleThreadedExecutor()
     gateway, fixture = Gateway(), Mower()
     fixture.document['docking_stations'] = [
@@ -268,7 +314,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         actions = message(local, 'actions/bson', lambda msg: enabled_integer in msg.payload)
         assert b'\x08enabled\x00' not in actions.payload
         sensor_json = json.loads(message(local, 'sensor_infos/json').payload)
-        assert type(sensor_json[0]['min_value']) is int and sensor_json[0]['has_min_max'] is False
+        assert sensor_json[0]['min_value'] == 0 and sensor_json[0]['has_min_max'] is False
         sensor_infos = message(local, 'sensor_infos/bson').payload
         for flag in (b'has_min_max', b'has_critical_low', b'has_critical_high'):
             assert b'\x10' + flag + b'\x00' in sensor_infos
@@ -309,6 +355,8 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert float(message(owner, 'sensors/om_v_battery/data').payload) == 26.0
         rpm = message(local, 'sensors/om_mow_motor_rpm/bson').payload
         assert rpm == bson({'d': 100.0})
+        charge = message(local, 'sensors/om_v_charge/bson').payload
+        assert charge == bson({'d': 31.5})
         if fixture_path := os.environ.get('OPENMOWER_CLASSIC_BSON_FIXTURE'):
             # Capture only the broker's payloads. Dart loads the original app
             # parser and decoder in a separate, disposable source checkout.
@@ -319,6 +367,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                 'map/bson': message(local, 'map/bson', lambda msg: bool(msg.payload)).payload,
                 'sensor_infos/bson': sensor_infos,
                 'sensors/om_mow_motor_rpm/bson': rpm,
+                'sensors/om_v_charge/bson': charge,
                 'robot_state/bson': live.payload,
             }
             output = {topic: base64.b64encode(payload).decode('ascii') for topic, payload in captured.items()}
@@ -392,11 +441,45 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         owner.rpc('sim.movement.set', 'movement', {'allowed': False})
         assert reply(owner, 'movement')['result']['movement_allowed'] is False
         assert fixture.sim_requests == [True]
+        owner.rpc('sim.battery.set', 'exact-battery', {'volts': 24.5})
+        exact = reply(owner, 'exact-battery')['result']
+        assert exact['battery_volts'] == exact['battery_voltage'] == 24.5
+        if fixture_path := os.environ.get('OPENMOWER_MODERN_JSON_FIXTURE'):
+            Path(fixture_path).write_text(json.dumps({'robot_state': state, 'sim_state': exact,
+                                                       'map': saved_map, 'sensors': sensor_json}) + '\n')
+        owner.rpc('sim.displace', 'displace', {'dx': 1.0, 'dheading': 0.3})
+        assert not reply(owner, 'displace')['result']['twist_override']
+        owner.rpc('sim.dock.move', 'dock')
+        assert reply(owner, 'dock')['result']['charging']
+        assert fixture.sim_requests == [True, (1.0, 0.0, 0.3), 'dock']
+        owner.rpc('sim.twist.set', 'unsafe-twist', {'linear': 0.3})
+        assert reply(owner, 'unsafe-twist')['error']['data']['reason_code'] == 'MANUAL_CONTROL_GUARDED'
+        owner.rpc('sim.twist.set', 'neutral-twist', {'enabled': False})
+        assert not reply(owner, 'neutral-twist')['result']['twist_override']
+        owner.rpc('sim.twist.set', 'held-twist', {'linear': 0.2})
+        assert reply(owner, 'held-twist')['result']['override_linear'] == 0.2
+        spin_until(lambda: fixture.moves[-1].twist.linear.x == 0.0 and gateway.sim_twist is None)
+        owner.rpc('sim.joy_override.set', 'legacy-joy', {'enabled': True})
+        assert reply(owner, 'legacy-joy')['error']['data']['reason_code'] == 'MANUAL_CONTROL_GUARDED'
+        for name, value in {'om_v_charge': 31.5, 'om_left_esc_temp': 41, 'om_right_esc_temp': 42,
+                            'om_mow_esc_temp': 45, 'om_mow_motor_temp': 50, 'om_mow_motor_current': 1.5}.items():
+            assert float(message(local, f'sensors/{name}/data').payload) == value
+        fixture.supply_custom_sensor = True
+        message(local, 'sensor_infos/json', lambda msg: any(
+            row['sensor_id'] == 'soil_moisture' and row['available'] and row['has_min_max']
+            for row in json.loads(msg.payload)))
+        assert float(message(local, 'sensors/soil_moisture/data').payload) == 46.5
+        local.rpc('heatmap.get', 'custom-heat', {'sensor_id': 'soil_moisture'})
+        assert reply(local, 'custom-heat')['result']['points'][0][-1] == 46.5
+        fixture.supply_custom_sensor = fixture.telemetry_online = False
+        message(local, 'sensors/soil_moisture/availability', lambda msg: msg.payload == b'offline')
+        message(local, 'sensors/om_mow_motor_temp/availability', lambda msg: msg.payload == b'offline')
+        assert gateway.local.connected
 
         local.rpc('heatmap.get', 'heat', {'sensor_id': 'om_v_battery'})
         heat = reply(local, 'heat')['result']
         assert heat['frame'] == 'map' and heat['resolution'] == 0.2
-        assert heat['points'][0][-1] == 26.0
+        assert heat['points'][0][-1] == 24.5
         local.rpc('map.get', 'read-map')
         assert reply(local, 'read-map')['result']['revision'] == 'r1'
         local.rpc('map.replace', 'bad-map', {'map': fixture.document, 'expected_revision': 'old'})
@@ -591,7 +674,7 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
 
     try:
         index = urllib.request.urlopen(gateway.owner_ui.origin).read().decode()
-        assert 'Coverage settings' in index and 'Project telemetry' in index
+        assert 'Mower settings' in index and 'Project telemetry' in index
         assert browser('rpc', {'method': 'telemetry.get'}, origin='http://other.invalid')[0] == 403
         assert browser('rpc', {'method': 'telemetry.get'})[0] == 401
         assert browser('login', {'username': 'owner', 'password': 'wrong'})[0] == 401

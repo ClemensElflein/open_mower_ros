@@ -57,35 +57,42 @@ async function run(action) {
 
 function renderSettings(showSaved) {
   $('fields').replaceChildren();
-  const values = (showSaved ? settings.values : settings.effective_values) || settings.values;
   for (const [name, field] of Object.entries(settings.fields)) {
     const label = document.createElement('label');
     label.textContent = field.title;
     const input = document.createElement('input');
-    input.type = 'number';
     input.name = name;
-    input.min = field.minimum;
-    input.max = field.maximum;
-    input.step = field.type === 'integer' ? '1' : 'any';
-    input.required = true;
-    input.value = values[name];
-    input.disabled = Boolean(field.readOnly);
-    label.append(input);
     const live = settings.effective_values?.[name];
     const saved = settings.values[name];
-    if (field.readOnly || (live !== undefined && live !== saved)) {
-      const note = document.createElement('small');
-      note.textContent = field.readOnly ? 'Controlled by a node override' : `Live ${live} · Saved ${saved}`;
-      label.append(note);
+    const value = showSaved || field.apply_mode === 'restart' ? saved : (live ?? saved);
+    if (field.type === 'boolean') {
+      input.type = 'checkbox';
+      input.checked = value;
+    } else {
+      input.type = 'number';
+      input.min = field.minimum;
+      input.max = field.maximum;
+      input.step = field.type === 'integer' ? '1' : 'any';
+      input.required = true;
+      input.value = value;
     }
+    input.disabled = Boolean(field.readOnly);
+    label.append(input);
+    const note = document.createElement('small');
+    const status = field.reason_code === 'NODE_OVERRIDE' ? 'Controlled by a node override.'
+      : field.reason_code === 'LIVE_SETTINGS_UNAVAILABLE' ? 'Live value unavailable.'
+      : field.apply_mode === 'restart' ? 'Applies after restart.' : '';
+    const difference = live !== undefined && live !== saved ? `Live ${live} · Saved ${saved}` : '';
+    note.textContent = [field.description, status, difference].filter(Boolean).join(' ');
+    label.append(note);
     $('fields').append(label);
   }
   if (!settings.effective_values) {
     $('settings-state').textContent = 'Live mission values are unavailable. Saved values are shown.';
-  } else if (Object.keys(settings.session_overrides).length) {
+  } else if (settings.requires_restart) {
     $('settings-state').textContent = 'Live settings differ from saved settings. A restart reloads the saved values.';
   } else {
-    $('settings-state').textContent = 'Live and saved values match.';
+    $('settings-state').textContent = 'Available live values match saved settings.';
   }
 }
 
@@ -94,12 +101,14 @@ async function loadSettings(showSaved = false) {
   renderSettings(showSaved);
 }
 
-function edits() {
+function edits(live = false) {
   if (!$('coverage').reportValidity()) return null;
   const fields = [...$('fields').querySelectorAll('input:not(:disabled)')];
-  if (!fields.length) throw new Error('All coverage fields are controlled by node overrides.');
-  return {expected_revision: settings.revision,
-          params: Object.fromEntries(fields.map(input => [input.name, Number(input.value)]))};
+  const updates = fields.filter(input => !live || settings.fields[input.name].live_editable)
+    .map(input => [input.name, input.type === 'checkbox' ? input.checked : Number(input.value)])
+    .filter(([name, value]) => value !== (live ? settings.effective_values?.[name] : settings.values[name]));
+  if (!updates.length) throw new Error(live ? 'No live settings changed.' : 'No saved settings changed.');
+  return {expected_revision: settings.revision, params: Object.fromEntries(updates)};
 }
 
 function levelLabel(level) {
@@ -223,11 +232,11 @@ $('settings-preview').addEventListener('click', () => run(async () => {
 }));
 
 $('settings-apply').addEventListener('click', () => run(async () => {
-  const patch = edits();
+  const patch = edits(true);
   if (!patch) return;
   await rpc('params.set', patch);
   await loadSettings();
-  feedback('Coverage settings applied for this session.');
+  feedback('Settings applied for this session.');
 }));
 
 $('settings-save').addEventListener('click', () => run(async () => {
@@ -235,14 +244,14 @@ $('settings-save').addEventListener('click', () => run(async () => {
   if (!patch) return;
   const answer = await rpc('params.save', patch);
   await loadSettings(true);
-  feedback(answer.requires_restart === false ? 'Current coverage settings saved to the mower.'
-                                             : 'Settings saved. Apply them while idle or restart the mower.');
+  feedback(answer.requires_restart === false ? 'Settings saved to the mower.'
+                                             : 'Settings saved. Restart the mower to load saved values.');
 }));
 
 $('settings-rollback').addEventListener('click', () => run(async () => {
   await rpc('params.rollback', {expected_revision: settings.revision});
   await loadSettings();
-  feedback('Saved coverage settings restored for this session.');
+  feedback('Saved live settings restored for this session.');
 }));
 
 $('levels').addEventListener('change', clearReview);
