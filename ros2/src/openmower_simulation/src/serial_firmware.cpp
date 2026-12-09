@@ -146,7 +146,7 @@ class Board {
     imu.type = PACKET_ID_LL_IMU;
     imu.dt_millis = step_period.count();
     imu.acceleration_mss[2] = 9.81F;
-    imu.gyro_rads[2] = static_cast<float>(sample.wz);
+    imu.gyro_rads[2] = static_cast<float>(sample.motion.yaw_rate);
     tty_.send(encode_packet(imu));
   }
 
@@ -238,7 +238,6 @@ class BladeEsc {
         const double value = std::bit_cast<int32_t>(command) / 100000.0;
         if (std::abs(value) <= 1.0) {
           duty_ = value;
-          if (duty_ != 0) reverse_ = duty_ < 0;
           seen_ = now;
         }
       }
@@ -251,8 +250,8 @@ class BladeEsc {
   }
 
   void report(const Observation& sample, Clock::time_point now, double dt) {
-    const auto current = sample.rpm > 10 ? 1.0 : 0.0;
-    temperature_ += (25.0 + 8.0 * sample.rpm / 3300.0 - temperature_) * dt / 15.0;
+    const auto current = std::abs(sample.rpm) > 10 ? 1.0 : 0.0;
+    temperature_ += (25.0 + 8.0 * std::abs(sample.rpm) / 3300.0 - temperature_) * dt / 15.0;
     if (!requested_values_) return;
     requested_values_ = false;
     std::array<uint8_t, FAULT_CODE + 1> values{COMM_GET_VALUES};
@@ -267,7 +266,7 @@ class BladeEsc {
     put(TEMP_MOTOR, 2, std::lround(temperature_ * 10));
     put(CURRENT_IN, 4, std::lround(current * 100));
     put(DUTY_NOW, 2, std::lround(duty(now) * 1000));
-    put(ERPM, 4, std::lround(sample.rpm * pole_pairs * (reverse_ ? -1 : 1)));
+    put(ERPM, 4, std::lround(sample.rpm * pole_pairs));
     put(VOLTAGE_IN, 2, std::lround(sample.battery * 10));
     reply(values);
   }
@@ -293,7 +292,7 @@ class BladeEsc {
   std::vector<uint8_t> pending_;
   Clock::time_point seen_{};
   double duty_{}, temperature_{25.0};
-  bool reverse_{}, requested_values_{};
+  bool requested_values_{};
 };
 
 constexpr int32_t receiver_time_of_week(std::chrono::milliseconds elapsed) {
@@ -320,8 +319,8 @@ class Receiver {
 
     double lat, lon;
     GeographicLib::UTMUPS::Reverse(zone_, north_, east_ + sample.x, northing_ + sample.y, lat, lon);
-    const auto east = sample.vx * std::cos(sample.yaw);
-    const auto north = sample.vx * std::sin(sample.yaw);
+    const auto east = sample.motion.forward * std::cos(sample.yaw) - sample.motion.lateral * std::sin(sample.yaw);
+    const auto north = sample.motion.forward * std::sin(sample.yaw) + sample.motion.lateral * std::cos(sample.yaw);
     const auto course = std::atan2(east, north) * 180.0 / std::numbers::pi;
 
     // UBX-NAV-PVT reports GNSS position and course over ground for this single-antenna receiver.
@@ -428,14 +427,14 @@ class SerialFirmware {
     // The production bridge applies its stock right-motor reversal on this link.
     const auto r = -right_.duty(now);
     plant_.drive((l + r) * linear_scale_ / 2.0, (r - l) * angular_scale_ / separation_);
-    plant_.blade(std::abs(blade_.duty(now)) > 0.001);
+    plant_.blade(blade_.duty(now));
     const auto target = plant_.step(dt, now);
     const auto sample = plant_.snapshot();
     io_.publish(target, sample);
     if (!sample.live) return;
     board_.report(sample);
-    left_.report_wheel(sample, now, sample.vx - sample.wz * separation_ / 2.0, ticks_per_m_, dt);
-    right_.report_wheel(sample, now, -(sample.vx + sample.wz * separation_ / 2.0), ticks_per_m_, dt);
+    left_.report_wheel(sample, now, sample.wheel_vx - sample.wheel_wz * separation_ / 2.0, ticks_per_m_, dt);
+    right_.report_wheel(sample, now, -(sample.wheel_vx + sample.wheel_wz * separation_ / 2.0), ticks_per_m_, dt);
     blade_.report(sample, now, dt);
     receiver_.step(sample, now);
 

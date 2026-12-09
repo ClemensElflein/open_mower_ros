@@ -83,7 +83,7 @@ class Drive : public DiffDriveServiceBase {
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
-    double v[6]{s.vx, 0, 0, 0, 0, s.wz};
+    double v[6]{s.wheel_vx, 0, 0, 0, 0, s.wheel_wz};
     StartTransaction();
     SendLeftESCStatus(DriveEscStatus::OK);
     SendRightESCStatus(DriveEscStatus::OK);
@@ -100,10 +100,10 @@ class Blade : public MowerServiceBase {
 
  private:
   void OnMowerSpeedChanged(const float& v) override {
-    plant_.blade(std::abs(v) > 0.001f);
+    plant_.blade(v);
   }
   void OnStop() override {
-    plant_.blade(false);
+    plant_.blade(0.0);
   }
   void tick() {
     const auto s = plant_.snapshot();
@@ -115,7 +115,7 @@ class Blade : public MowerServiceBase {
     SendMowerMotorRPM(s.rpm);
     SendMowerMotorTemperature(25);
     SendMowerESCTemperature(30);
-    SendMowerMotorCurrent(s.rpm > 10 ? 1. : 0.);
+    SendMowerMotorCurrent(std::abs(s.rpm) > 10 ? 1. : 0.);
     CommitTransaction();
   }
   Plant& plant_;
@@ -163,7 +163,7 @@ class Gyro : public ImuServiceBase {
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
-    double axes[9]{0, 0, 9.81, 0, 0, s.wz, 0, 0, 0};
+    double axes[9]{0, 0, 9.81, 0, 0, s.motion.yaw_rate, 0, 0, 0};
     SendAxes(axes, 9);
   }
   Plant& plant_;
@@ -191,7 +191,10 @@ class Gps : public GpsServiceBase {
       return;
     }
     const std::string_view quality = s.gps ? "FIX" : "FLOAT";
-    double xyz[3]{s.x, s.y, 0.}, v[3]{s.vx * std::cos(s.yaw), s.vx * std::sin(s.yaw), 0.};
+    double xyz[3]{s.x, s.y, 0.};
+    const double cos_yaw = std::cos(s.yaw), sin_yaw = std::sin(s.yaw);
+    double v[3]{s.motion.forward * cos_yaw - s.motion.lateral * sin_yaw,
+                s.motion.forward * sin_yaw + s.motion.lateral * cos_yaw, 0.};
     // Simulates a receiver with an absolute heading measurement. Vehicle heading is wire-format ENU radians.
     double heading[3]{s.yaw, 0.03, s.gps ? 1. : 0.};
     StartTransaction();

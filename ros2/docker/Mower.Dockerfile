@@ -13,7 +13,8 @@ COPY --from=tools /opt/openmower/importer /opt/openmower/importer
 COPY --from=tools /usr/local/bin/openmower-telemetry-codec /usr/local/bin/openmower-low-telemetry /usr/local/bin/soundctl /usr/local/bin/
 RUN python3 -c "import site, pathlib; p=pathlib.Path(site.getsitepackages()[0]); p.mkdir(parents=True, exist_ok=True); p.joinpath('openmower-importer.pth').write_text(str(next(pathlib.Path('/opt/openmower/importer/lib').glob('python*/site-packages')))+'\n')" \
     && useradd --uid 10001 --create-home --home-dir /home/openmower --shell /bin/bash openmower \
-    && install -d -o openmower -g openmower /var/lib/openmower/data /var/lib/openmower/safety
+    && install -d -o openmower -g openmower /var/lib/openmower/data /var/lib/openmower/safety \
+       /home/openmower/.local/share/openmower
 
 FROM runtime
 ARG OPENMOWER_REVISION

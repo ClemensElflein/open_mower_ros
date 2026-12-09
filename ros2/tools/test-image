@@ -2,13 +2,19 @@
 # Boot the packaged program without a checkout, network or mower devices.
 set -euo pipefail
 tag="${1:?Usage: test-image LOCAL_IMAGE}"
-container="$(docker run --detach --init --network none "$tag" simulate)"
+volume="$(docker volume create)"
+container=
 cleanup() {
   result=$?
-  if (( result )); then docker logs --tail 120 "$container" >&2 || true; fi
-  docker rm -f "$container" >/dev/null || true
+  if [[ -n "$container" ]]; then
+    if (( result )); then docker logs --tail 120 "$container" >&2 || true; fi
+    docker rm -f "$container" >/dev/null || true
+  fi
+  docker volume rm "$volume" >/dev/null
 }
 trap cleanup EXIT
+container="$(docker run --detach --init --network none \
+  --mount "type=volume,source=$volume,target=/home/openmower/.local/share/openmower" "$tag" simulate)"
 docker exec "$container" mower-entrypoint openmower --help >/dev/null
 docker exec -i "$container" mower-entrypoint python3 - <<'PY'
 import os
@@ -45,3 +51,9 @@ else:
 node.destroy_node()
 rclpy.shutdown()
 PY
+docker exec "$container" test -s /home/openmower/.local/share/openmower/simulation/map.json
+docker stop --time 15 "$container" >/dev/null
+# A fresh process with the same volume must see the previous simulation map.
+docker run --rm --network none \
+  --mount "type=volume,source=$volume,target=/home/openmower/.local/share/openmower,readonly" \
+  "$tag" python3 -c 'import json, pathlib; assert json.loads((pathlib.Path.home() / ".local/share/openmower/simulation/map.json").read_text())["areas"]'

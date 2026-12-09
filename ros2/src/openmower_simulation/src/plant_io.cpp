@@ -81,7 +81,8 @@ class PlantIO::Impl {
       const auto& q = p.orientation;
       plant_.observe_pose(p.position.x, p.position.y,
                           std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
-                          stamp(m.header.stamp));
+                          stamp(m.header.stamp), Clock::now(),
+                          {m.twist.twist.linear.x, m.twist.twist.linear.y, m.twist.twist.angular.z});
     });
     wheels_ = node_.create_subscription<Odometry>("simulation/odom", 10, [this](const Odometry& m) {
       plant_.observe_wheels(m.twist.twist.linear.x, m.twist.twist.angular.z, stamp(m.header.stamp));
@@ -112,8 +113,9 @@ class PlantIO::Impl {
     m.pose.pose.position.y = sample.y;
     m.pose.pose.orientation.z = std::sin(sample.yaw / 2);
     m.pose.pose.orientation.w = std::cos(sample.yaw / 2);
-    m.twist.twist.linear.x = sample.vx;
-    m.twist.twist.angular.z = sample.wz;
+    m.twist.twist.linear.x = sample.motion.forward;
+    m.twist.twist.linear.y = sample.motion.lateral;
+    m.twist.twist.angular.z = sample.motion.yaw_rate;
     truth_->publish(m);
   }
 

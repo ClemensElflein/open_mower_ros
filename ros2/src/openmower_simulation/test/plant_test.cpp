@@ -9,7 +9,7 @@ TEST(Plant, FeedbackRequiresMotionAndSpindownIsObservable) {
   Plant plant(false, 0, 0, 0);
   plant.heartbeat(0, 0);
   plant.drive(.3, 0);
-  plant.blade(true);
+  plant.blade(0.65);
   auto t = Clock::now();
   for (int i = 0; i < 20; i++) plant.step(.02, t + i * 20ms);
   ASSERT_GT(plant.snapshot().x, .05);
@@ -23,7 +23,7 @@ TEST(Plant, FeedbackRequiresMotionAndSpindownIsObservable) {
   EXPECT_EQ(plant.snapshot().reasons & 5, 1);
   plant.heartbeat(0, 1);
   for (int i = 23; i < 75; i++) plant.step(.02, t + i * 20ms);
-  EXPECT_EQ(plant.snapshot().vx, 0);
+  EXPECT_EQ(plant.snapshot().wheel_vx, 0);
   EXPECT_EQ(plant.snapshot().rpm, 0);
 }
 TEST(Plant, ExternalSensorsAndContactExpireIndependently) {
@@ -40,6 +40,38 @@ TEST(Plant, ExternalSensorsAndContactExpireIndependently) {
   EXPECT_EQ(plant.step(.02, now + 700ms).vx, 0);
   EXPECT_FALSE(plant.snapshot().live);
   EXPECT_FALSE(plant.snapshot().charging);
+}
+
+TEST(Plant, ReversalMeasuresCoastingDirectionAndRestBeforeNegativeRPM) {
+  Plant plant(false, 0, 0, 0);
+  plant.heartbeat(0, 0);
+  plant.blade(.65);
+  const auto now = Clock::now();
+  for (int i = 0; i < 10; ++i) plant.step(.02, now + i * 20ms);
+  ASSERT_GT(plant.snapshot().rpm, 500.);
+  plant.blade(-.65);
+  plant.step(.02, now + 200ms);
+  EXPECT_GT(plant.snapshot().rpm, 0.);
+  bool measured_rest = false;
+  for (int i = 11; i < 30; ++i) {
+    plant.step(.02, now + i * 20ms);
+    if (plant.snapshot().rpm == 0.) measured_rest = true;
+    if (plant.snapshot().rpm < 0.) EXPECT_TRUE(measured_rest);
+  }
+  EXPECT_LT(plant.snapshot().rpm, -500.);
+}
+
+TEST(Plant, SpinningWheelsCannotSupplyChassisOrGNSSMotion) {
+  Plant plant(false, 0, 0, 0);
+  plant.heartbeat(0, 0);
+  plant.wheels_stuck(true);
+  plant.drive(.3, .1);
+  plant.step(.02, Clock::now());
+  const auto sample = plant.snapshot();
+  EXPECT_GT(sample.wheel_vx, 0.);
+  EXPECT_DOUBLE_EQ(sample.x, 0.);
+  EXPECT_DOUBLE_EQ(sample.motion.forward, 0.);
+  EXPECT_DOUBLE_EQ(sample.motion.yaw_rate, 0.);
 }
 
 TEST(Plant, ExternalStartupRequiresRealClockPoseAndWheelObservations) {
@@ -100,7 +132,7 @@ TEST(Plant, RewindToZeroStopsImmediatelyAndDropsBufferedPhysics) {
   Plant plant(true, 0, 0, 0);
   plant.heartbeat(0, 0);
   plant.drive(.3, 0);
-  plant.blade(true);
+  plant.blade(0.65);
   const auto now = Clock::now();
   constexpr int64_t old_stamp = 2'000'000'000;
   constexpr int64_t new_stamp = 20'000'000;
@@ -141,5 +173,5 @@ TEST(Plant, RewindToZeroStopsImmediatelyAndDropsBufferedPhysics) {
   EXPECT_TRUE(plant.snapshot().charging);
   EXPECT_EQ(plant.snapshot().physics_stamp, new_stamp);
   EXPECT_DOUBLE_EQ(plant.snapshot().x, 0);
-  EXPECT_DOUBLE_EQ(plant.snapshot().vx, .1);
+  EXPECT_DOUBLE_EQ(plant.snapshot().wheel_vx, .1);
 }

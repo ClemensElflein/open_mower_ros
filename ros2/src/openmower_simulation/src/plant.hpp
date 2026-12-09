@@ -8,8 +8,12 @@
 
 namespace openmower::sim {
 using Clock = std::chrono::steady_clock;
+struct ChassisVelocity {
+  double forward{}, lateral{}, yaw_rate{};
+};
 struct Observation {
-  double x{}, y{}, yaw{}, vx{}, wz{}, rpm{};
+  double x{}, y{}, yaw{}, wheel_vx{}, wheel_wz{}, rpm{};
+  ChassisVelocity motion;
   double battery{28.4};
   bool contact{}, charging{}, rain{}, gps{true}, live{};
   uint16_t reasons{};
@@ -43,7 +47,7 @@ class Plant {
     if (active) {
       latched_ |= latch;
       requested_ = {};
-      blade_ = false;
+      blade_duty_ = 0.;
     }
   }
   void drive(double vx, double wz) {
@@ -52,9 +56,10 @@ class Plant {
     requested_ = {std::clamp(vx, -1., 1.), std::clamp(wz, -2., 2.)};
     drive_time_ = Clock::now();
   }
-  void blade(bool enabled) {
+  void blade(double duty) {
     std::lock_guard lock(mutex_);
-    blade_ = enabled;
+    if (!std::isfinite(duty)) return;
+    blade_duty_ = std::clamp(duty, -1.0, 1.0);
     blade_time_ = Clock::now();
   }
   void charging_allowed(bool enabled) {
@@ -106,7 +111,7 @@ class Plant {
       sample_.charging = false;
       sample_.physics_stamp = 0;
       requested_ = {};
-      blade_ = false;
+      blade_duty_ = 0.;
       waiting_for_clock_after_reset_ = true;
     }
     if (physics_clock_.advance(stamp, received)) waiting_for_clock_after_reset_ = false;
@@ -115,20 +120,23 @@ class Plant {
     std::lock_guard lock(mutex_);
     if (external_ && observe(contact_sample_, stamp, received)) contact_ = touching;
   }
-  void observe_pose(double x, double y, double yaw, int64_t stamp, Clock::time_point received = Clock::now()) {
+  void observe_pose(double x, double y, double yaw, int64_t stamp, Clock::time_point received = Clock::now(),
+                    ChassisVelocity motion = {}) {
     std::lock_guard lock(mutex_);
     if (!external_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) ||
+        !std::isfinite(motion.forward) || !std::isfinite(motion.lateral) || !std::isfinite(motion.yaw_rate) ||
         !observe(pose_, stamp, received)) return;
     sample_.x = x;
     sample_.y = y;
     sample_.yaw = yaw;
+    sample_.motion = motion;
     sample_.physics_stamp = stamp;
   }
   void observe_wheels(double vx, double wz, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
     if (!external_ || !std::isfinite(vx) || !std::isfinite(wz) || !observe(wheels_, stamp, received)) return;
-    sample_.vx = vx;
-    sample_.wz = wz;
+    sample_.wheel_vx = vx;
+    sample_.wheel_wz = wz;
   }
   Observation snapshot() const {
     std::lock_guard lock(mutex_);
@@ -142,18 +150,22 @@ class Plant {
                                   wheels_.matches(physics_clock_, now));
     if (sample_.reasons || !sample_.live) {
       requested_ = {};
-      blade_ = false;
+      blade_duty_ = 0.;
     }
     Target target = now - drive_time_ > 500ms ? Target{} : requested_;
-    const double rpm_target = blade_ && !stalled_ && now - blade_time_ < 10s ? 3300. : 0.;
-    sample_.rpm += std::clamp(rpm_target - sample_.rpm, -6500. * dt, 3500. * dt);
+    double rpm_target = !stalled_ && now - blade_time_ < 10s ? 5000. * blade_duty_ : 0.;
+    // Pass through measured rest before accelerating the rotor in the opposite direction.
+    if (sample_.rpm * rpm_target < 0) rpm_target = 0.;
+    const double limit = (std::abs(rpm_target) < std::abs(sample_.rpm) ? 6500. : 3500.) * dt;
+    sample_.rpm += std::clamp(rpm_target - sample_.rpm, -limit, limit);
     if (!external_) {
-      sample_.vx += std::clamp(target.vx - sample_.vx, -1.5 * dt, 1.5 * dt);
-      sample_.wz += std::clamp(target.wz - sample_.wz, -4. * dt, 4. * dt);
+      sample_.wheel_vx += std::clamp(target.vx - sample_.wheel_vx, -1.5 * dt, 1.5 * dt);
+      sample_.wheel_wz += std::clamp(target.wz - sample_.wheel_wz, -4. * dt, 4. * dt);
+      sample_.motion = stuck_ ? ChassisVelocity{} : ChassisVelocity{sample_.wheel_vx, 0., sample_.wheel_wz};
       if (!stuck_) {
-        sample_.x += sample_.vx * dt * std::cos(sample_.yaw + sample_.wz * dt / 2);
-        sample_.y += sample_.vx * dt * std::sin(sample_.yaw + sample_.wz * dt / 2);
-        sample_.yaw = std::remainder(sample_.yaw + sample_.wz * dt, 2 * std::acos(-1.));
+        sample_.x += sample_.wheel_vx * dt * std::cos(sample_.yaw + sample_.wheel_wz * dt / 2);
+        sample_.y += sample_.wheel_vx * dt * std::sin(sample_.yaw + sample_.wheel_wz * dt / 2);
+        sample_.yaw = std::remainder(sample_.yaw + sample_.wheel_wz * dt, 2 * std::acos(-1.));
       }
       sample_.contact = std::hypot(sample_.x - dock_x_, sample_.y - dock_y_) < 0.09 &&
                         std::abs(std::remainder(sample_.yaw - dock_yaw_, 2 * std::acos(-1.))) < 0.22;
@@ -196,7 +208,8 @@ class Plant {
   // Wire bit positions are defined by services/emergency_service.json.
   static constexpr uint16_t latch = 1u, stop_bit = 1u << 2, heartbeat_bit = 1u << 6;
   mutable std::mutex mutex_;
-  bool external_, stop_{}, charger_{true}, blade_{}, stalled_{}, stuck_{}, contact_{};
+  bool external_, stop_{}, charger_{true}, stalled_{}, stuck_{}, contact_{};
+  double blade_duty_{};
   bool waiting_for_clock_after_reset_{};
   double dock_x_, dock_y_, dock_yaw_;
   uint16_t latched_{};
