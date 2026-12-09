@@ -20,6 +20,7 @@ const {OpenMowerRpc} = await loadSource('src/lib/rpc.ts');
 const {stateSchema, simStateSchema, mapSchema} = await loadSource('src/stores/schemas.ts');
 const samples = JSON.parse(readFileSync(fixture, 'utf8'));
 assert.equal(stateSchema.parse(samples.robot_state).battery_percentage, 75);
+assert.equal(stateSchema.parse(samples.robot_state).gps_percentage, 50);
 assert.equal(mapSchema.parse(samples.map).docking_stations[0].id, 'dock');
 assert.equal(simStateSchema.parse(samples.sim_state).battery_volts, 24.5);
 assert.equal(samples.sensors.find(sensor => sensor.sensor_id === 'om_v_charge').unit, 'V');

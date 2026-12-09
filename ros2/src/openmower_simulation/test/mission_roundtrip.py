@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a durable mowing job using the production graph and closed-loop fast plant."""
+"""Exercise a durable mowing job through either firmware wire and either closed-loop plant."""
 
 import argparse
 import json
