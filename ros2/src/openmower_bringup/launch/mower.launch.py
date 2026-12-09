@@ -207,6 +207,7 @@ def start(context):
         actions.append(node("openmower_coverage", "legacy_provider", params["legacy_provider"]))
     nav_args = {str(k): str(v) for k, v in params["navigation"].items()}
     nav_args["use_sim_time"] = str(common["use_sim_time"]).lower()
+    nav_args["standalone"] = "false"
     if simulated:
         # Discovery during simultaneous simulator startup can outlast Nav2's
         # default bond handshake on a shared CI runner.

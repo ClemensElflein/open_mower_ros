@@ -1,7 +1,8 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, GroupAction
+from launch.actions import DeclareLaunchArgument, EmitEvent, GroupAction, OpaqueFunction
 from launch.conditions import IfCondition
-from launch.events import Shutdown
+from launch.events import Shutdown, matches_action
+from launch.events.process import ShutdownProcess
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, PushRosNamespace, SetParameter
 from launch_ros.descriptions import ParameterFile
@@ -14,50 +15,57 @@ NAVIGATION_NODES = ('planner_server', 'controller_server', 'behavior_server', 'b
 SIM_FOOTPRINT = '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
 
 
-def startup_exited(event, context):
-    if event.returncode != 0 and not context.is_shutdown:
-        raise RuntimeError(f'Navigation startup exited with status {event.returncode}. Inspect the Nav2 logs.')
+def start_navigation(context):
+    standalone = IfCondition(LaunchConfiguration('standalone')).evaluate(context)
 
+    def startup_exited(event, launch_context):
+        if event.returncode == 0 or launch_context.is_shutdown:
+            return
+        if standalone:
+            raise RuntimeError(f'Navigation startup exited with status {event.returncode}. Inspect the Nav2 logs.')
+        return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(host)))]
 
-def host_exited(event, context):
-    if context.is_shutdown:
-        return
-    if event.returncode != 0:
-        raise RuntimeError(f'Navigation host exited with status {event.returncode}. Inspect the Nav2 logs.')
-    return [EmitEvent(event=Shutdown(reason='Navigation host exited.'))]
+    def host_exited(event, launch_context):
+        if launch_context.is_shutdown:
+            return
+        if not standalone:
+            return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(startup)))]
+        if event.returncode != 0:
+            raise RuntimeError(f'Navigation host exited with status {event.returncode}. Inspect the Nav2 logs.')
+        return [EmitEvent(event=Shutdown(reason='Navigation host exited.'))]
 
-
-def generate_launch_description():
     share = FindPackageShare('openmower_navigation')
     namespace = LaunchConfiguration('namespace')
     autostart = LaunchConfiguration('autostart')
-    use_sim_time = LaunchConfiguration('use_sim_time')
     cmd_vel = LaunchConfiguration('cmd_vel_topic')
     parameters = ParameterFile(RewrittenYaml(
         source_file=LaunchConfiguration('params_file'), root_key=namespace, convert_types=False,
         param_rewrites={'footprint': LaunchConfiguration('footprint'),
                         'odom_topic': LaunchConfiguration('odom_topic')}), allow_substs=True)
     transit = PathJoinSubstitution([share, 'config', 'transit.xml'])
-    actions = [
-        PushRosNamespace(namespace),
-        SetParameter(name='use_sim_time', value=use_sim_time),
-        Node(
-            package='openmower_navigation', executable='navigation_host', output='screen', on_exit=host_exited,
-            parameters=[parameters, {
-                'node_names': list(NAVIGATION_NODES),
-                'autostart': False,
-                'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
-                'default_nav_to_pose_bt_xml': transit,
-            }], remappings=[('cmd_vel', cmd_vel)]),
-    ]
-    actions.append(Node(package='openmower_navigation', executable='activate_navigation',
-                        condition=IfCondition(autostart), output='screen', on_exit=startup_exited, parameters=[{
-                            'managed_nodes': list(NAVIGATION_NODES),
-                            'odom_topic': LaunchConfiguration('odom_topic'),
-                        }]))
+    host = Node(
+        package='openmower_navigation', executable='navigation_host', output='screen', on_exit=host_exited,
+        parameters=[parameters, {
+            'node_names': list(NAVIGATION_NODES),
+            'autostart': False,
+            'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
+            'default_nav_to_pose_bt_xml': transit,
+        }], remappings=[('cmd_vel', cmd_vel)])
+    startup = Node(
+        package='openmower_navigation', executable='activate_navigation', output='screen',
+        condition=IfCondition(autostart), on_exit=startup_exited, parameters=[{
+            'managed_nodes': list(NAVIGATION_NODES),
+            'odom_topic': LaunchConfiguration('odom_topic'),
+        }])
+    return [host, startup]
+
+
+def generate_launch_description():
+    share = FindPackageShare('openmower_navigation')
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value=''),
         DeclareLaunchArgument('autostart', default_value='true'),
+        DeclareLaunchArgument('standalone', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('bond_timeout', default_value='4.0'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('cmd_vel_topic', default_value='cmd_vel'),
@@ -65,5 +73,9 @@ def generate_launch_description():
         DeclareLaunchArgument('footprint', default_value=SIM_FOOTPRINT,
                               description='Polygon measured around base_link in meters'),
         DeclareLaunchArgument('params_file', default_value=PathJoinSubstitution([share, 'config', 'nav2.yaml'])),
-        GroupAction(actions),
+        GroupAction([
+            PushRosNamespace(LaunchConfiguration('namespace')),
+            SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
+            OpaqueFunction(function=start_navigation),
+        ]),
     ])
