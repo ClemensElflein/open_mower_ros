@@ -51,6 +51,12 @@ else:
 node.destroy_node()
 rclpy.shutdown()
 PY
+# doctor reads the same local diagnostic journal and map the simulator just wrote.
+docker exec "$container" mower-entrypoint sim-doctor --json | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["mainboard_ready"] and status["map_revision"] and status["state"] != "Unknown", status
+'
 docker exec "$container" test -s /home/openmower/.local/share/openmower/simulation/map.json
 docker exec "$container" test -w /home/openmower/.local/share/openmower/simulation-config/mower_params.yaml
 docker stop --time 15 "$container" >/dev/null

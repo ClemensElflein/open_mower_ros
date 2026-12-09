@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # Package the native and ROS 2 install already built and tested on this architecture.
 set -euo pipefail
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 install_dir="$(realpath "${1:?Usage: package-image COLCON_INSTALL IMAGE_TAG [TOOLCHAIN_IMAGE]}")"
 tag="${2:?Give the local image a tag}"
 toolchain="${3:-openmower-ros2-toolchain:local}"
-if [[ ! -r "$install_dir/.openmower-revision" || ! -r "$install_dir/setup.bash" || ! -x "$install_dir/openmower_bringup/bin/openmower-v1-bridge" ]]; then
+recipe="$install_dir/.openmower-package"
+if [[ ! -r "$recipe/Mower.Dockerfile" || ! -x "$recipe/mower-entrypoint" || ! -r "$recipe/companions.sha256" ||
+      ! -r "$install_dir/.openmower-revision" || ! -r "$install_dir/setup.bash" || ! -x "$install_dir/openmower_bringup/bin/openmower-v1-bridge" ]]; then
   echo "Expected the install directory produced by ros2/tools/test-workspace. Build the workspace first." >&2
   exit 2
 fi
-docker build --file "$root/ros2/docker/Mower.Dockerfile" \
+for helper in soundctl openmower-low-telemetry openmower-telemetry-codec; do
+  if ! awk -v file="/usr/local/bin/$helper" '$2 == file {found=1} END {exit !found}' "$recipe/companions.sha256"; then
+    echo "The tested install lacks the checksum for $helper. Build it inside the mower toolchain image." >&2
+    exit 2
+  fi
+done
+docker build --file "$recipe/Mower.Dockerfile" \
   --build-context "installed=$install_dir" --build-arg "OPENMOWER_TOOLCHAIN=$toolchain" \
   --build-arg "OPENMOWER_REVISION=$(cat "$install_dir/.openmower-revision")" \
-  --tag "$tag" "$root/ros2/docker"
+  --tag "$tag" "$recipe"

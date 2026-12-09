@@ -23,6 +23,7 @@ LABEL org.opencontainers.image.title="OpenMower ROS 2" \
       org.opencontainers.image.revision="${OPENMOWER_REVISION}"
 # The named build context is the exact colcon install exercised on this architecture.
 COPY --from=installed / /opt/openmower/install/
+RUN sha256sum --check /opt/openmower/install/.openmower-package/companions.sha256
 COPY --chmod=755 mower-entrypoint /usr/local/bin/mower-entrypoint
 ENV HOME=/home/openmower \
     OPENMOWER_CONFIG=/etc/openmower/mower_params.yaml \

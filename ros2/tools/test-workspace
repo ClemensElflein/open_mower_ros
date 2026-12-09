@@ -24,14 +24,31 @@ if [[ "$mode" != test ]]; then
     cmake --build native-build
     colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
     cmake --install native-build --prefix "$work_dir/install/openmower_bringup"
-    revision="${OPENMOWER_SOURCE_REVISION:-}"
-    if [[ -z "$revision" ]]; then
-        revision="$(git -C "$repo_dir" rev-parse --verify HEAD 2>/dev/null || echo unversioned)"
-        if [[ "$revision" != unversioned && -n "$(git -C "$repo_dir" status --porcelain -- ros2 native services src)" ]]; then
+    revision="$(git -C "$repo_dir" rev-parse --verify HEAD 2>/dev/null || true)"
+    if [[ -n "$revision" ]]; then
+        if [[ -n "${OPENMOWER_SOURCE_REVISION:-}" && "$revision" != "$OPENMOWER_SOURCE_REVISION" ]]; then
+            echo "Requested source revision differs from the checked-out revision." >&2
+            exit 2
+        fi
+        if [[ -n "$(git -C "$repo_dir" status --porcelain -- ros2 native services src sounds utils/soundctl)" ]]; then
             revision="$revision-dirty"
         fi
+    else
+        revision="${OPENMOWER_SOURCE_REVISION:-unversioned}"
     fi
     printf '%s\n' "$revision" > "$work_dir/install/.openmower-revision"
+    # Freeze the runtime recipe and gate the companion tools taken from the
+    # build image. Packaging an older install must use its own entry point.
+    recipe="$work_dir/install/.openmower-package"
+    install -d "$recipe"
+    install -m 0644 "$repo_dir/ros2/docker/Mower.Dockerfile" "$recipe/Mower.Dockerfile"
+    install -m 0755 "$repo_dir/ros2/docker/mower-entrypoint" "$recipe/mower-entrypoint"
+    : > "$recipe/companions.sha256"
+    for helper in soundctl openmower-low-telemetry openmower-telemetry-codec; do
+        if [[ -x "/usr/local/bin/$helper" ]]; then
+            sha256sum "/usr/local/bin/$helper" >> "$recipe/companions.sha256"
+        fi
+    done
 fi
 if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
@@ -50,7 +67,7 @@ for provider in "${providers[@]}"; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
     bash "$repo_dir/ros2/src/openmower_navigation/test/run_smoke.sh" "$provider" "$work_dir/artifacts/navigation"
 done
-for failure in frozen-clock manual-frozen-clock invalid-planner; do
+for failure in frozen-clock manual-frozen-clock invalid-planner host-recovery; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
     PYTHONPATH="$repo_dir/ros2/src/openmower_simulation/test${PYTHONPATH:+:$PYTHONPATH}" \
       timeout --kill-after=5s 90s python3 "$repo_dir/ros2/src/openmower_navigation/test/navigation_regressions.py" \

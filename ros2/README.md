@@ -51,12 +51,12 @@ After building and testing as above, leave the build container. Package its inst
 ros2/tools/package-image .ros2-work/build/install openmower-mower:local openmower-ros2:local
 ros2/tools/test-image openmower-mower:local
 docker volume create openmower-simulation
-docker run --rm --init --network none \
+docker run --rm --init --network none --name openmower-sim \
   -v openmower-simulation:/home/openmower/.local/share/openmower \
   openmower-mower:local simulate
 ```
 
-The image starts as user 10001. Mount the physical installation's writable configuration directory at `/etc/openmower`. It must contain `mower_params.yaml`; saving settings replaces this file atomically. Use separate writable persistent volumes at `/var/lib/openmower/data` and `/var/lib/openmower/safety`. The latter holds the physical emergency latch across backups and rollbacks. Supply the board network interface or the V1 serial devices and their group permissions for the commissioned mower. The packaged CLI uses the same physical configuration and data paths as bringup. The `simulate` command creates a writable `simulation-config/mower_params.yaml` and a separate `simulation` data directory in the simulation volume. See the [production qualification plan and field gates](PRODUCTION_READINESS.md).
+The image starts as user 10001. Mount the physical installation's writable configuration directory at `/etc/openmower`. It must contain `mower_params.yaml`; saving settings replaces this file atomically. Use separate writable persistent volumes at `/var/lib/openmower/data` and `/var/lib/openmower/safety`. The latter holds the physical emergency latch across backups and rollbacks. Supply the board network interface or the V1 serial devices and their group permissions for the commissioned mower. The packaged CLI uses the same physical configuration and data paths as bringup. The `simulate` command creates a writable `simulation-config/mower_params.yaml` and a separate `simulation` data directory in the simulation volume. Run `docker exec openmower-sim mower-entrypoint sim-doctor` from another terminal to read that simulator’s live status and map. [Production qualification plan and field gates](PRODUCTION_READINESS.md)
 
 ## Record a fault and replay it locally
 

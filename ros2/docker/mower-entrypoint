@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -eo pipefail
 source /opt/openmower/install/setup.bash
+sim_config="${OPENMOWER_SIM_CONFIG_DIR:-$HOME/.local/share/openmower/simulation-config}/mower_params.yaml"
+sim_data="${OPENMOWER_SIM_DATA_DIR:-$HOME/.local/share/openmower/simulation}"
 case "${1:-mower}" in
   mower)
     if [[ $# -gt 0 ]]; then shift; fi
@@ -20,7 +22,6 @@ case "${1:-mower}" in
         exit 64
       fi
     done
-    sim_config="${OPENMOWER_SIM_CONFIG_DIR:-$HOME/.local/share/openmower/simulation-config}/mower_params.yaml"
     python3 - "$sim_config" <<'PY'
 from pathlib import Path
 import sys
@@ -40,7 +41,11 @@ except (ConfigError, OSError) as exc:
     sys.exit(f"Cannot start the virtual mower. {exc}")
 PY
     exec ros2 launch openmower_bringup mower.launch.py "config:=$sim_config" \
-      "data_dir:=${OPENMOWER_SIM_DATA_DIR:-$HOME/.local/share/openmower/simulation}" start_sim_broker:=true "$@"
+      "data_dir:=$sim_data" start_sim_broker:=true "$@"
+    ;;
+  sim-doctor)
+    shift
+    exec openmower --config "$sim_config" --data-dir "$sim_data" doctor "$@"
     ;;
   *) exec "$@" ;;
 esac

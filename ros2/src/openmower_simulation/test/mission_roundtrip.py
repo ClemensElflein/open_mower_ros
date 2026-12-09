@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import Odometry
+from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from std_msgs.msg import Bool, String
@@ -82,6 +84,11 @@ def child_pid(launch_pid, executable):
     return matches[0]
 
 
+def saved_progress(data):
+    fields = shlex.split((data / "mission.checkpoint").read_text().splitlines()[1])
+    return fields[0], fields[5], int(fields[10]), int(fields[11])
+
+
 class Scenario:
     def __init__(self, work, firmware, bridge, backend, outlines=False):
         self.work = work
@@ -145,14 +152,24 @@ class Scenario:
         )
         self.physical_trace.append((p.position.x, p.position.y, angle, spinning))
 
-    def actuators_stopped(self):
+    def measured_rest(self):
         return (
-            self.output and not self.output.enable_drive and not self.output.enable_blade
-            and self.hardware and self.hardware.online and self.hardware.blade_feedback_valid
+            self.hardware and self.hardware.online and self.hardware.blade_feedback_valid
             and abs(self.hardware.blade_rpm) < 1
             and self.motion and time.monotonic() - self.motion[0] < 1.0
             and self.motion[1] < 0.01 and self.motion[2] < 0.03
         )
+
+    def actuators_stopped(self):
+        return self.output and not self.output.enable_drive and not self.output.enable_blade and self.measured_rest()
+
+    def check_navigation_clock(self):
+        client = self.node.create_client(GetParameters, "controller_server/get_parameters")
+        self.wait(client.service_is_ready, "navigation clock parameter service")
+        reply = client.call_async(GetParameters.Request(names=["use_sim_time"]))
+        self.wait(reply.done, "navigation clock parameter")
+        assert reply.result().values[0].bool_value == (self.backend == "gazebo")
+        self.node.destroy_client(client)
 
     def wait_for_navigation(self):
         for name in ("controller_server", "bt_navigator"):
@@ -256,6 +273,7 @@ class Scenario:
                 "-o",
                 str(bag),
                 "--disable-keyboard-controls",
+                *(["--use-sim-time"] if self.backend == "gazebo" else []),
                 "-b",
                 "16777216",
                 "--max-bag-files",
@@ -315,22 +333,39 @@ class Scenario:
         )
         assert self.output and not self.output.enable_drive and not self.output.enable_blade
         self.wait_for_navigation()
+        self.check_navigation_clock()
         self.wait(lambda: self.broker_connected, "local app broker ready")
         self.send("StartMowing", "start")
         self.wait(
             lambda: self.state.state == "Cutting" and self.state.confirmed_index >= 2, "verified cut", 100
         )
         assert self.hardware.blade_feedback_valid and abs(self.hardware.blade_rpm) > 1200
-        self.send("Pause", "pause")
-        self.wait(
-            lambda: self.state.state == "Paused"
-            and "Resume" in self.state.allowed_commands
-            and self.actuators_stopped(),
-            "stopped wheels and blade, terminal goal",
-        )
+        energized = not self.outlines and (self.firmware, self.backend) in {("v2", "fast"), ("v1", "gazebo")}
+        if energized:
+            self.wait(lambda: self.state.state == "Cutting" and self.output.enable_drive and self.output.enable_blade
+                      and self.hardware.blade_feedback_valid and abs(self.hardware.blade_rpm) > 1200
+                      and self.motion[1] > 0.05 and saved_progress(data)[3] >= 2,
+                      "moving chassis, powered blade and durable confirmed sample", 70)
+        else:
+            self.send("Pause", "pause")
+            self.wait(lambda: self.state.state == "Paused" and "Resume" in self.state.allowed_commands
+                      and self.actuators_stopped(), "stopped wheels and blade, terminal goal")
         saved = self.state
+        crash = {"during_cut": energized, "chassis_speed_mps": self.motion[1], "measured_rpm": self.hardware.blade_rpm}
+        old_pid = child_pid(bringup.pid, "mission_node")
+        killed_at = time.monotonic()
+        observed_hardware = self.observed_counts["hardware"]
+        os.kill(old_pid, signal.SIGKILL)
+        # Comms must stop the plant on permit expiry, while mission is still dead.
+        self.wait(lambda: not Path(f"/proc/{old_pid}").exists() and self.measured_rest()
+                  and self.observed_counts["hardware"] >= observed_hardware + 2,
+                  "new measured standstill before the two-second supervisor respawn", 1.95)
+        assert self.state.session_id == saved.session_id
+        crash["time_to_observed_rest_s"] = time.monotonic() - killed_at
+        progress = saved_progress(data)
+        assert progress[:2] == (saved.job_id, saved.plan_id) and progress[3] >= 2, progress
+        crash["durable_confirmed_sample"] = progress[3]
         permits_before_restart = self.motion_permits
-        os.kill(child_pid(bringup.pid, "mission_node"), signal.SIGKILL)
         self.wait(
             lambda: self.state.session_id != saved.session_id
             and (self.state.state == "Emergency"
@@ -351,18 +386,16 @@ class Scenario:
             and not self.hardware.emergency_latched and self.actuators_stopped(),
             "restored checkpoint and stopped actuators before explicit Resume",
         )
-        assert (self.state.job_id, self.state.plan_id, self.state.confirmed_index) == (
-            saved.job_id,
-            saved.plan_id,
-            saved.confirmed_index,
-        )
+        assert (self.state.job_id, self.state.plan_id, self.state.segment_index, self.state.confirmed_index) == progress
         assert self.motion_permits == permits_before_restart
-        if self.firmware == "v2" and self.backend == "fast" and not self.outlines:
+        if self.firmware == "v2" and not self.outlines:
             os.kill(child_pid(bringup.pid, "navigation_host"), signal.SIGKILL)
             self.wait(lambda: not self.state.navigation_ready, "navigation host loss")
             self.wait(lambda: self.state.navigation_ready and "Resume" in self.state.allowed_commands,
                       "supervised Nav2 lifecycle restart", 50)
+            self.check_navigation_clock()
             assert self.actuators_stopped() and self.motion_permits == permits_before_restart
+        restored_revision = self.state.revision
         self.send("Resume", "resume")
         def completed():
             if self.state.session_id != saved.session_id and self.state.revision > restored_revision:
@@ -372,7 +405,6 @@ class Scenario:
             return any(t.reason_code == "JOB_VERIFIED_COMPLETE" and t.job_id == saved.job_id
                        for t in self.transitions)
 
-        restored_revision = self.state.revision
         self.wait(completed, "verified whole job", 400 if self.outlines else 120)
         self.wait(
             lambda: self.state.state == "Docked"
@@ -388,6 +420,7 @@ class Scenario:
         metrics = verify_travel(
             self.physical_trace, field, SIM_FOOTPRINT, profile["parameters"]["mower_logic"]["tool_width"] / 2
         )
+        metrics["mission_process_loss"] = crash
         if self.outlines:
             assert self.active_plan and self.active_plan["plan_id"] == saved.plan_id
             planned = {i for i, segment in enumerate(self.active_plan["segments"]) if segment["kind"] == "cut"}
@@ -405,7 +438,7 @@ class Scenario:
         }
         assert counts.get("/mission/transitions", 0) > 0 and counts.get("/hardware/status", 0) > 0, counts
         print(
-            f"Job completed after mission restart at confirmed sample {saved.confirmed_index}. Dock charge verified."
+            f"Job completed after mission restart at confirmed sample {progress[3]}. Dock charge verified."
         )
 
 

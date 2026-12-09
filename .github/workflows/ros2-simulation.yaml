@@ -141,13 +141,16 @@ jobs:
           name: ros2-release-${{ matrix.runner }}
           path: ${{ runner.temp }}/release-digest
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: always() && (failure() || startsWith(github.ref, 'refs/tags/ros2-v') || github.event_name == 'workflow_dispatch')
         with:
-          name: simulation-${{ matrix.runner }}
+          name: qualification-${{ matrix.runner }}
+          retention-days: 30
           path: |
             ${{ runner.temp }}/mower-build/artifacts
             ${{ runner.temp }}/mower-build/log
             ${{ runner.temp }}/mower-build/build/**/test_results
+            ${{ runner.temp }}/mower-build/build/**/Testing/*/Test.xml
+            ${{ runner.temp }}/mower-build/native-build/Testing
   release:
     needs: [standalone-v1, simulation]
     if: startsWith(github.ref, 'refs/tags/ros2-v')
