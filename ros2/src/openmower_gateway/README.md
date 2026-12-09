@@ -56,4 +56,6 @@ input_boolean:
     name: Run OpenMower
 ```
 
-Initialize `automations.yaml` to an empty list. Keep the fixture instance disposable because the test writes an integration entry, registry and automation. For browser tests, serve the unmodified app builds separately. The bundled Flutter app uses the CanvasKit revision declared in `web/flutter_bootstrap.js`; supply those renderer files from the corresponding Flutter web SDK for an offline browser run.
+Initialize `automations.yaml` to an empty list. Keep the fixture instance disposable because the test writes an integration entry, registry and automation.
+
+For browser tests, build each app in its own source checkout and serve its output against the simulation broker. The classic Flutter decoder reads action, sensor and overlay flags as integers on BSON topics. The broker tests exercise those wire types and the JSON used by newer clients. [Classic Flutter decoder](https://github.com/ClemensElflein/OpenMowerApp/blob/5333e435b8d4943b0c096239c6768e06068fedea/lib/io/mqtt_connection.dart) · [Modern app source](https://github.com/xtech/openmower-app)

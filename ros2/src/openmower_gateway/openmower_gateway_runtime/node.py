@@ -289,9 +289,13 @@ class Gateway(Node):
     def receive_overlay(self, msg):
         try:
             overlay = decode(msg.data)
-            if isinstance(overlay, dict) and isinstance(overlay.get('polygons'), list):
-                self.external_overlay = overlay['polygons']
-                self.publish_overlay()
+            polygons = overlay.get('polygons') if isinstance(overlay, dict) else None
+            if not isinstance(polygons, list) or not all(
+                isinstance(row, dict) and isinstance(row.get('is_closed'), (bool, int)) for row in polygons
+            ):
+                raise ValueError('Expected polygons with a closure flag')
+            self.external_overlay = polygons
+            self.publish_overlay()
         except (ValueError, RecursionError):
             self.get_logger().warning('Invalid map overlay JSON')
 
@@ -341,7 +345,7 @@ class Gateway(Node):
             polygons.append(polygon(self.recording_overlay, 'green'))
         overlay = {'polygons': polygons}
         self.publish_json('map_overlay/json', overlay, retained=True)
-        self.legacy_bson('map_overlay', overlay, retained=True)
+        self.legacy_bson('map_overlay', {'polygons': legacy_flag_rows(polygons, 'is_closed')}, retained=True)
 
     def manual_permitted(self, now):
         mission = self.fresh(self.mission, now)

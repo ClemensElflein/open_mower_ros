@@ -263,6 +263,16 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         sensor_infos = message(local, 'sensor_infos/bson').payload
         for flag in (b'has_min_max', b'has_critical_low', b'has_critical_high'):
             assert b'\x10' + flag + b'\x00' in sensor_infos
+        overlay_pub = fixture.create_publisher(String, 'map/overlay/json', LATCHED)
+        points = [{'x': 1.0, 'y': 2.0}, {'x': 2.0, 'y': 3.0}, {'x': 3.0, 'y': 2.0}]
+        polygons = [{'poly': points, 'line_width': 0.06, 'color': 'green', 'is_closed': closed}
+                    for closed in (False, True)]
+        overlay_pub.publish(String(data=json.dumps({'polygons': polygons})))
+        overlay = message(local, 'map_overlay/json', lambda msg: len(json.loads(msg.payload)['polygons']) == 2)
+        published = json.loads(overlay.payload)['polygons']
+        assert published[0]['is_closed'] is False and published[1]['is_closed'] is True
+        legacy = message(local, 'map_overlay/bson', lambda msg: b'is_closed\x00' in msg.payload)
+        assert legacy.payload == bson({'d': {'polygons': [dict(row, is_closed=i) for i, row in enumerate(polygons)]}})
         message(owner, 'map/json', lambda msg: bool(msg.payload))
         late = Mqtt(owner_port, 'garden/')
         try:
