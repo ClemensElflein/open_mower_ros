@@ -35,7 +35,7 @@ from .simulation import Simulation
 from .transport import Broker, RemoteSocket
 from .wire import (
     ACTIONS, ACTION_BY_ID, LEGACY_STATE, RpcError, action_enabled, bson, decode, encode,
-    legacy_flag_rows, legacy_map, teleop,
+    legacy_bson_map, legacy_flag_rows, legacy_float_fields, legacy_map, legacy_polygon_points, teleop,
 )
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -345,7 +345,13 @@ class Gateway(Node):
             polygons.append(polygon(self.recording_overlay, 'green'))
         overlay = {'polygons': polygons}
         self.publish_json('map_overlay/json', overlay, retained=True)
-        self.legacy_bson('map_overlay', {'polygons': legacy_flag_rows(polygons, 'is_closed')}, retained=True)
+        legacy_polygons = []
+        for row in legacy_flag_rows(polygons, 'is_closed'):
+            polygon_view = legacy_float_fields(row, 'line_width')
+            if 'poly' in row:
+                polygon_view['poly'] = legacy_polygon_points(row['poly'])
+            legacy_polygons.append(polygon_view)
+        self.legacy_bson('map_overlay', {'polygons': legacy_polygons}, retained=True)
 
     def manual_permitted(self, now):
         mission = self.fresh(self.mission, now)
@@ -422,7 +428,7 @@ class Gateway(Node):
                 if self.datum and 'datum' not in shown:
                     shown['datum'] = self.datum
                 self.publish_json('map/json', shown, retained=True)
-                self.legacy_bson('map', shown, retained=True)
+                self.legacy_bson('map', legacy_bson_map(shown), retained=True)
                 self.heatmaps.set_map(doc, reply.revision)
                 self.map_document, self.map_revision = doc, reply.revision
             except (ValueError, KeyError, TypeError, RecursionError):
@@ -485,7 +491,9 @@ class Gateway(Node):
                             'upper_critical_value': 0})
         self.publish_json('sensor_infos/json', sensors, retained=True)
         legacy_sensors = legacy_flag_rows(sensors, 'has_min_max', 'has_critical_low', 'has_critical_high')
-        self.legacy_bson('sensor_infos', legacy_sensors, retained=True)
+        doubles = ('min_value', 'max_value', 'lower_critical_value', 'upper_critical_value')
+        self.legacy_bson('sensor_infos', [legacy_float_fields(sensor, *doubles) for sensor in legacy_sensors],
+                         retained=True)
 
     def sensor(self, name, value):
         if isinstance(value, str) or math.isfinite(value):
@@ -586,7 +594,7 @@ class Gateway(Node):
         self.publish_json('robot_state/json', legacy)
         if self.simulation:
             self.simulation.report()
-        self.legacy_bson('robot_state', legacy)
+        self.legacy_bson('robot_state', legacy_float_fields(legacy, 'gps_percentage'))
         actions = [{'action_id': action.id, 'action_name': action.label,
                     'enabled': action_enabled(action, mission)} for action in ACTIONS]
         self.publish('actions/json', encode(actions), retained=True, local_only=True)

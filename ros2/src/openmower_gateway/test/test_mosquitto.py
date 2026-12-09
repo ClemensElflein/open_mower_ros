@@ -1,5 +1,7 @@
+import base64
 import json
 import os
+from pathlib import Path
 import queue
 import shutil
 import socket
@@ -211,6 +213,10 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                      '-p', 'simulation_enabled:=true', '-p', 'heatmap_sensor_ids:=om_v_battery'])
     executor = SingleThreadedExecutor()
     gateway, fixture = Gateway(), Mower()
+    fixture.document['docking_stations'] = [
+        {'id': 'dock', 'position': {'x': 1, 'y': 2}, 'heading': 0, 'properties': {'serial': 42}},
+    ]
+    fixture.document['areas'][0]['properties']['custom'] = {'x': 7, 'extra': True}
     executor.add_node(gateway)
     executor.add_node(fixture)
 
@@ -249,6 +255,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert state['current_state'] == 'IDLE'
         assert (state['battery_percentage'], state['rain_detected'], state['is_charging']) == (0.75, 1, 1)
         assert state['pose']['x'] == 2 and state['pose']['y'] == 4
+        assert type(state['gps_percentage']) is int
         assert not started.retain
         assert not fixture.commands
         def has_start(msg):
@@ -256,24 +263,38 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                        for row in json.loads(msg.payload))
 
         message(owner, 'actions/json', has_start)
-        # The bundled Flutter app compares enabled > 0 and sensor flags == 1.
+        # The classic Flutter parser compares enabled > 0 and sensor flags == 1.
         enabled_integer = b'\x10enabled\x00\x01\x00\x00\x00'
         actions = message(local, 'actions/bson', lambda msg: enabled_integer in msg.payload)
         assert b'\x08enabled\x00' not in actions.payload
+        sensor_json = json.loads(message(local, 'sensor_infos/json').payload)
+        assert type(sensor_json[0]['min_value']) is int and sensor_json[0]['has_min_max'] is False
         sensor_infos = message(local, 'sensor_infos/bson').payload
         for flag in (b'has_min_max', b'has_critical_low', b'has_critical_high'):
             assert b'\x10' + flag + b'\x00' in sensor_infos
         overlay_pub = fixture.create_publisher(String, 'map/overlay/json', LATCHED)
         points = [{'x': 1.0, 'y': 2.0}, {'x': 2.0, 'y': 3.0}, {'x': 3.0, 'y': 2.0}]
-        polygons = [{'poly': points, 'line_width': 0.06, 'color': 'green', 'is_closed': closed}
-                    for closed in (False, True)]
+        integer_points = [{axis: int(value) for axis, value in point.items()} for point in reversed(points)]
+        polygons = [
+            {'poly': points, 'line_width': 0.06, 'color': 'green', 'is_closed': False},
+            {'poly': integer_points, 'line_width': 1, 'color': 'green', 'is_closed': True},
+        ]
         overlay_pub.publish(String(data=json.dumps({'polygons': polygons})))
         overlay = message(local, 'map_overlay/json', lambda msg: len(json.loads(msg.payload)['polygons']) == 2)
         published = json.loads(overlay.payload)['polygons']
         assert published[0]['is_closed'] is False and published[1]['is_closed'] is True
+        assert type(published[1]['line_width']) is int and type(published[1]['poly'][0]['x']) is int
         legacy = message(local, 'map_overlay/bson', lambda msg: b'is_closed\x00' in msg.payload)
-        assert legacy.payload == bson({'d': {'polygons': [dict(row, is_closed=i) for i, row in enumerate(polygons)]}})
-        message(owner, 'map/json', lambda msg: bool(msg.payload))
+        assert legacy.payload == bson({'d': {'polygons': [
+            dict(polygons[0], is_closed=0),
+            dict(polygons[1], is_closed=1, line_width=1.0, poly=list(reversed(points))),
+        ]}})
+        saved_map = json.loads(message(owner, 'map/json', lambda msg: bool(msg.payload)).payload)
+        assert type(saved_map['areas'][0]['outline'][0]['x']) is int
+        assert type(saved_map['docking_stations'][0]['position']['y']) is int
+        assert type(saved_map['docking_stations'][0]['heading']) is int
+        assert saved_map['areas'][0]['properties']['custom'] == {'x': 7, 'extra': True}
+        assert saved_map['docking_stations'][0]['properties']['serial'] == 42
         late = Mqtt(owner_port, 'garden/')
         try:
             assert message(late, 'actions/json', has_start).retain
@@ -286,7 +307,24 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
             late.close()
         assert message(local, 'version').payload == bson({'version': 'ros2'})
         assert float(message(owner, 'sensors/om_v_battery/data').payload) == 26.0
-        assert message(local, 'sensors/om_mow_motor_rpm/bson').payload == bson({'d': 100.0})
+        rpm = message(local, 'sensors/om_mow_motor_rpm/bson').payload
+        assert rpm == bson({'d': 100.0})
+        if fixture_path := os.environ.get('OPENMOWER_CLASSIC_BSON_FIXTURE'):
+            # Capture only the broker's payloads. Dart loads the original app
+            # parser and decoder in a separate, disposable source checkout.
+            live = message(local, 'robot_state/bson', lambda msg: msg.timestamp > started.timestamp)
+            captured = {
+                'actions/bson': actions.payload,
+                'map_overlay/bson': legacy.payload,
+                'map/bson': message(local, 'map/bson', lambda msg: bool(msg.payload)).payload,
+                'sensor_infos/bson': sensor_infos,
+                'sensors/om_mow_motor_rpm/bson': rpm,
+                'robot_state/bson': live.payload,
+            }
+            output = {topic: base64.b64encode(payload).decode('ascii') for topic, payload in captured.items()}
+            path = Path(fixture_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(output, indent=2) + '\n')
         owner.rpc('mission.command', 'blocked-retain', {'command': 'StartMowing'}, retain=True)
         assert reply(owner, 'blocked-retain')['error']['code'] == -32003
         owner.rpc('mission.command', 'bad-action', {'command': 'AcknowledgeEmergency'})

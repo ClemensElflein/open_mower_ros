@@ -62,6 +62,42 @@ def legacy_flag_rows(rows, *flags):
     return [{**row, **{name: int(row[name]) for name in flags}} for row in rows]
 
 
+def legacy_float_fields(record, *fields):
+    """Dart's native BSON decoder distinguishes doubles from integers."""
+    return {**record, **{name: float(record[name]) for name in fields
+                        if type(record.get(name)) in (int, float)}}
+
+
+def legacy_polygon_points(points):
+    if not isinstance(points, list):
+        return points
+    return [legacy_float_fields(point, 'x', 'y') if isinstance(point, dict) else point
+            for point in points]
+
+
+def legacy_bson_map(document):
+    """Convert only geometry fields read as doubles by classic clients."""
+    result = {
+        **document,
+        'areas': [{**area, 'outline': legacy_polygon_points(area['outline'])}
+                  for area in document['areas']],
+        'docking_stations': [
+            {**legacy_float_fields(dock, 'heading'),
+             'position': legacy_float_fields(dock['position'], 'x', 'y')}
+            for dock in document['docking_stations']
+        ],
+        'docking_pose': legacy_float_fields(document['docking_pose'], 'x', 'y', 'heading'),
+        'meta': legacy_float_fields(document['meta'], 'mapCenterX', 'mapCenterY', 'mapWidth', 'mapHeight'),
+    }
+    for key in ('working_areas', 'navigation_areas'):
+        result[key] = [
+            {**area, 'outline': legacy_polygon_points(area['outline']),
+             'obstacles': [legacy_polygon_points(hole) for hole in area['obstacles'] or []]}
+            for area in document[key]
+        ]
+    return result
+
+
 def bson(document):
     """Encode the JSON value types used in legacy messages."""
     fields = bytearray()

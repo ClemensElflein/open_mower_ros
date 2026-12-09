@@ -46,6 +46,19 @@ Set `heatmap_sensor_ids` to a comma-separated list such as `om_v_battery,om_gps_
 
 ## Local client acceptance
 
+The amd64 CI check captures live BSON using the gateway’s Mosquitto fixture and passes it to the original Dart parsers from OpenMowerApp commit `5333e435b8d4943b0c096239c6768e06068fedea` with Flutter 3.38.3. It checks action availability, saved map geometry and dock pose, open and closed overlays, sensor metadata and values, and robot state. Only the editable client files needed by the test are copied into a temporary directory. Flutter runs with networking disabled after package bootstrap.
+
+To reproduce it with a sourced ROS 2 workspace and a local checkout of the pinned client, run:
+
+```sh
+export OPENMOWER_CLASSIC_BSON_FIXTURE=/tmp/openmower-mqtt-bson.json
+python3 -m pytest -q \
+  ros2/src/openmower_gateway/test/test_mosquitto.py::test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands
+ros2/tools/test-classic-flutter /path/to/OpenMowerApp "$OPENMOWER_CLASSIC_BSON_FIXTURE"
+```
+
+Set `FLUTTER` to the Flutter 3.38.3 executable if needed. Set `OPENMOWER_FLUTTER_CACHE_ONLY=1` to use an already populated Flutter and Dart cache. On Linux, `OPENMOWER_FLUTTER_ISOLATE=1` runs the Flutter test in a loopback-only network namespace using passwordless sudo, as in CI.
+
 The opt-in `test/test_ha_contract.py` target uses a fresh Home Assistant 2026.11.3 config with the installed HACS OpenMower integration pinned to 0.6.3. Give the fixture Home Assistant and the ROS 2 test process one isolated loopback network, using a fresh Home Assistant config. The test starts its own MQTT broker, creates the fixture user and registry, saves an automation, restarts Home Assistant, and verifies the unchanged registry entries, the saved automation and the typed mower commands. Enable the test with `OPENMOWER_HA_CONTRACT=1`; `OPENMOWER_HA_URL` defaults to `http://127.0.0.1:8123` and `OPENMOWER_HA_MQTT_PORT` defaults to `11883`. The Home Assistant config needs these entries alongside the pinned integration:
 
 ```yaml

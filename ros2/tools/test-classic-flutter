@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Run the editable client's own parsers on production gateway broker payloads.
+set -euo pipefail
+
+source_checkout="${1:?Usage: test-classic-flutter CLIENT_CHECKOUT BSON_FIXTURE}"
+samples="$(realpath "${2:?Expected a captured gateway BSON fixture}")"
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+flutter="$(command -v "${FLUTTER:-flutter}")"
+classic_sha=5333e435b8d4943b0c096239c6768e06068fedea
+
+if [[ "$(git -C "$source_checkout" rev-parse HEAD)" != "$classic_sha" ]]; then
+    echo "Expected classic OpenMowerApp source at $classic_sha" >&2
+    exit 1
+fi
+export CI=true FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+"$flutter" --no-version-check --version --machine | python3 -c \
+    'import json, sys; sys.exit(0 if json.load(sys.stdin)["frameworkVersion"] == "3.38.3" else "Expected Flutter 3.38.3")'
+
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+git -C "$source_checkout" archive "$classic_sha" lib assets pubspec.yaml pubspec.lock analysis_options.yaml |
+    tar -xf - -C "$scratch"
+mkdir -p "$scratch/test"
+cp "$repo_dir/ros2/src/openmower_gateway/test/classic_flutter_wire_test.dart" "$scratch/test/"
+python3 - "$samples" "$scratch/test/classic_flutter_samples.dart" <<'PY'
+import base64
+import json
+from pathlib import Path
+import sys
+
+samples = json.loads(Path(sys.argv[1]).read_text())
+for topic, payload in samples.items():
+    if not base64.b64decode(payload, validate=True):
+        raise SystemExit(f'Empty MQTT payload for {topic}')
+Path(sys.argv[2]).write_text('const mqttSamples = <String, String>' +
+                            json.dumps(samples, indent=2) + ';\n')
+PY
+
+cd "$scratch"
+if [[ "${OPENMOWER_FLUTTER_CACHE_ONLY:-0}" == 1 ]]; then
+    "$flutter" --no-version-check pub get --offline
+else
+    "$flutter" --no-version-check precache --linux
+    "$flutter" --no-version-check pub get
+fi
+
+run=("$flutter" --no-version-check test --no-pub test/classic_flutter_wire_test.dart)
+if [[ "${OPENMOWER_FLUTTER_ISOLATE:-0}" == 1 ]]; then
+    sudo -n unshare --net bash -c '
+        ip link set lo up
+        export HOME="$1" CI=true FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+        export PUB_CACHE="$2"
+        operator="$3"
+        shift 3
+        exec runuser -u "$operator" --preserve-environment -- "$@"
+    ' -- "$HOME" "${PUB_CACHE:-$HOME/.pub-cache}" "$(id -un)" "${run[@]}"
+else
+    "${run[@]}"
+fi
