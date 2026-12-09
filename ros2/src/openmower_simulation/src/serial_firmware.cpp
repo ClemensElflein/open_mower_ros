@@ -298,6 +298,14 @@ class BladeEsc {
   bool reverse_{}, requested_values_{};
 };
 
+constexpr int32_t receiver_time_of_week(std::chrono::milliseconds elapsed) {
+  return static_cast<int32_t>((elapsed % std::chrono::weeks(1)).count());
+}
+
+static_assert(receiver_time_of_week(std::chrono::weeks(1) - 1ms) == 604'799'999);
+static_assert(receiver_time_of_week(std::chrono::weeks(1)) == 0);
+static_assert(receiver_time_of_week(std::chrono::weeks(1) + 1ms) == 1);
+
 class Receiver {
  public:
   Receiver(double lat, double lon) {
@@ -327,7 +335,7 @@ class Receiver {
         bits >>= 8;
       }
     };
-    write(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - start_).count());
+    write(0, receiver_time_of_week(std::chrono::duration_cast<std::chrono::milliseconds>(now - start_)));
     packet[6 + 20] = 3;                         // 3D fix
     packet[6 + 21] = sample.gps ? 0x81 : 0x41;  // Valid RTK fixed or float
     write(24, std::lround(lon * 1e7));
