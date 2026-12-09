@@ -38,6 +38,8 @@ void Esc::read(Clock::time_point now, Clock::duration startup) {
     cobs_.reset();
     vesc_.clear();
     sample_ = {};
+    sample_.link_epoch = ++sample_epoch_;
+    last_sequence_.reset();
     mini_version_known_ = false;
   }
   const auto data = port_.read();
@@ -95,22 +97,35 @@ void Esc::send_settings() {
   }
 }
 
+bool Esc::accept_sequence(uint32_t sequence, Clock::time_point now) {
+  if (last_sequence_) {
+    const auto delta = sequence - *last_sequence_;
+    if (delta == 0) return false;
+    if (delta > INT32_MAX) {
+      if (fresh(sample_.time, now, 300ms)) return false;
+      ++sample_epoch_;
+    }
+  }
+  last_sequence_ = sequence;
+  return true;
+}
+
 void Esc::read_cobs(Clock::time_point now, Bytes bytes) {
   for (const auto& frame : cobs_.consume(bytes)) {
     if (frame[0] != 1) continue;
     if (config_.kind == EscKind::xesc2040) {
       const auto p = unpack<Xesc2040StatusPacket>(frame);
       if (!p || frame[offsetof(Xesc2040StatusPacket, direction)] > 1 ||
-          !std::isfinite(p->duty_cycle) || std::abs(p->duty_cycle) > 1) continue;
-      sample_ = {.time = now, .tacho = p->tacho_absolute, .fault = static_cast<uint32_t>(p->fault_code),
+          !std::isfinite(p->duty_cycle) || std::abs(p->duty_cycle) > 1 || !accept_sequence(p->seq, now)) continue;
+      sample_ = {.time = now, .link_epoch = sample_epoch_, .tacho = p->tacho_absolute, .fault = static_cast<uint32_t>(p->fault_code),
           .firmware_major = p->fw_version_major, .firmware_minor = p->fw_version_minor, .reverse = p->direction,
           .duty = p->duty_cycle, .temperature = p->temperature_pcb,
           .motor_temperature = config_.has_motor_temp ? p->temperature_motor : NAN, .current = p->current_input};
     } else {
       const auto p = unpack<XescYFR4StatusPacket>(frame);
       if (!p || frame[offsetof(XescYFR4StatusPacket, direction)] > 1 ||
-          !std::isfinite(p->duty_cycle) || std::abs(p->duty_cycle) > 1) continue;
-      sample_ = {.time = now, .tacho = p->tacho_absolute, .fault = static_cast<uint32_t>(p->fault_code),
+          !std::isfinite(p->duty_cycle) || std::abs(p->duty_cycle) > 1 || !accept_sequence(p->seq, now)) continue;
+      sample_ = {.time = now, .link_epoch = sample_epoch_, .tacho = p->tacho_absolute, .fault = static_cast<uint32_t>(p->fault_code),
           .firmware_major = p->fw_version_major, .firmware_minor = p->fw_version_minor, .reverse = p->direction,
           .duty = p->duty_cycle, .temperature = p->temperature_pcb, .current = p->current_input,
           .rpm = static_cast<double>(p->rpm) * (p->direction ? -1 : 1)};
@@ -153,7 +168,7 @@ void Esc::read_vesc(Clock::time_point now, Bytes bytes) {
       sample_.reverse = values->getVelocityERPM() < 0;
       sample_.duty = values->getDuty();
       sample_.temperature = values->getMosTemp();
-      sample_.motor_temperature = values->getMotorTemp();
+      sample_.motor_temperature = config_.has_motor_temp ? values->getMotorTemp() : NAN;
       sample_.current = values->getInputCurrent();
       sample_.rpm = config_.motor_pole_pairs ? values->getVelocityERPM() / config_.motor_pole_pairs : NAN;
     }
@@ -173,6 +188,8 @@ void Hardware::invalidate_locked() {
 void Hardware::invalidate() {
   const std::scoped_lock lock(mutex_);
   last_heartbeat_ = {};
+  ready_since_ = {};
+  state_.drive_ready = state_.blade_ready = false;
   request_release_ = false;
   invalidate_locked();
 }
@@ -186,6 +203,11 @@ void Hardware::heartbeat(uint16_t add, bool clear) {
     request_release_ = true;
     invalidate_locked();
   }
+}
+
+bool Hardware::accepts_command(Clock::time_point issued) const {
+  const std::scoped_lock lock(mutex_);
+  return state_.drive_ready && ready_since_ != Clock::time_point{} && issued >= ready_since_;
 }
 
 void Hardware::drive(double linear, double angular) {
@@ -227,7 +249,9 @@ void Hardware::read_board(Clock::time_point now) {
     boot_until_ = now + config_.board_startup;
     next_config_ = boot_until_;
     config_tries_ = 5;
-    state_.board_time = state_.imu_time = state_.ui_time = {};
+    state_.board_time = state_.imu_time = {};
+    panel_events_.clear();
+    last_panel_event_.reset();
     state_.config_seen = state_.config_mismatch = false;
     state_.config_length = 0;
     request_release_ = false;
@@ -259,9 +283,12 @@ void Hardware::read_board_packet(Clock::time_point now, Bytes frame) {
       break;
     case PACKET_ID_LL_UI_EVENT:
       if (const auto event = unpack<ll_ui_event>(frame)) {
-        const bool duplicate = event->button_id == state_.ui.button_id && event->press_duration == state_.ui.press_duration &&
-            fresh(state_.ui_time, now, 300ms);
-        if (!duplicate) { state_.ui = *event; state_.ui_time = now; }
+        const bool duplicate = last_panel_event_ && event->button_id == last_panel_event_->wire.button_id &&
+            event->press_duration == last_panel_event_->wire.press_duration && fresh(last_panel_event_->received, now, 300ms);
+        if (!duplicate && panel_events_.size() < 16) {
+          last_panel_event_ = PanelEvent{*event, now};
+          panel_events_.push_back(*last_panel_event_);
+        }
       }
       break;
     case PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ:
@@ -332,9 +359,14 @@ void Hardware::tick(Clock::time_point now) {
   left_.read(now, config_.esc_startup);
   right_.read(now, config_.esc_startup);
   blade_.read(now, config_.esc_startup);
+  const bool drive_link_changed = state_.left.link_epoch != left_.sample().link_epoch ||
+      state_.right.link_epoch != right_.sample().link_epoch;
+  const bool blade_link_changed = state_.blade.link_epoch != blade_.sample().link_epoch;
   state_.left = left_.sample();
   state_.right = right_.sample();
   state_.blade = blade_.sample();
+  if (drive_link_changed || blade_link_changed) invalidate_locked();
+  if (drive_link_changed) previous_ticks_ = {};
   state_.board_io_error = board_.error();
   state_.left_io_error = left_.error();
   state_.right_io_error = right_.error();
@@ -352,7 +384,10 @@ void Hardware::tick(Clock::time_point now) {
   const bool wheels_healthy = healthy(state_.left) && healthy(state_.right);
   const bool permitted = state_.board_ready && state_.board.emergency_bitmask == 0 &&
       state_.emergency_add == 0 && state_.heartbeat_fresh;
+  const bool was_ready = state_.drive_ready;
   state_.drive_ready = permitted && wheels_healthy;
+  if (state_.drive_ready && (!was_ready || drive_link_changed || blade_link_changed)) ready_since_ = now;
+  if (!state_.drive_ready) ready_since_ = {};
   state_.blade_ready = config_.enable_blade && state_.drive_ready && healthy(state_.blade) && std::isfinite(state_.blade.rpm);
   if (!state_.drive_ready || !fresh(last_drive_, now, config_.drive_timeout)) invalidate_locked();
   if (!state_.blade_ready || !fresh(last_blade_, now, config_.blade_timeout)) {
@@ -381,6 +416,13 @@ void Hardware::stop() {
   left_.write(now, 0);
   right_.write(now, 0);
   blade_.write(now, 0);
+}
+
+std::deque<PanelEvent> Hardware::take_panel_events() {
+  const std::scoped_lock lock(mutex_);
+  std::deque<PanelEvent> events;
+  events.swap(panel_events_);
+  return events;
 }
 
 Snapshot Hardware::snapshot() const {

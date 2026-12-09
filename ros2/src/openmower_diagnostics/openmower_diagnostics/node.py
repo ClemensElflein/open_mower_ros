@@ -104,7 +104,7 @@ class Diagnostics(Node):
     def gateway(self, message):
         try:
             candidate = parse_json(message.data) if len(message.data) < 4096 else None
-            if isinstance(candidate, dict) and candidate.get('schema') == 1:
+            if isinstance(candidate, dict) and candidate.get('schema_version') == 1:
                 self.observations['gateway'] = {'at': time.time(), 'local_connected': candidate.get('local_connected'),
                                                 'owner_connected': candidate.get('owner_connected')}
         except (ValueError, RecursionError):

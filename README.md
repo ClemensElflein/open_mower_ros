@@ -4,6 +4,8 @@ If you're in search of someone with my skills, let's team up and create somethin
 
 # ROS Workspace
 
+The ROS 2 workspace targets ROS 2 Lyrical and Gazebo Jetty. Start with the [local simulator, configuration and operator guide](ros2/README.md). The Noetic instructions below describe the previous installation and its recovery path.
+
 [![Build](https://github.com/ClemensElflein/open_mower_ros/actions/workflows/build-image.yaml/badge.svg)](https://github.com/ClemensElflein/open_mower_ros/actions/workflows/build-image.yaml)
 
 This folder is the ROS workspace, which should be used to build the OpenMower ROS software.

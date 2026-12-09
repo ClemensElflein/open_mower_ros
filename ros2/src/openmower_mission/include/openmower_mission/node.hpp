@@ -23,6 +23,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
@@ -88,17 +89,20 @@ class MissionNode final : public rclcpp::Node {
   bool pose_fresh() const;
   bool blade_running() const;
   void publish_outputs(bool inhibit = false);
+  void stop_manual_mowing(std::string code);
   void publish_dock_reference();
-  void publish_state(bool event = false);
+  void publish_state(bool event = false, std::string_view completed_job = {});
   Snapshot snapshot() const;
-  void transition_to(State next, std::string code = {}, std::string detail = {});
-  void advance(Event event, std::string code = {}, std::string detail = {});
+  void transition_to(State next, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
+  void advance(Event event, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
   void pause(std::string code, std::string detail);
   void trip(std::string code, std::string detail);
   bool persist();
   void receive_hardware(const Hardware& status);
   void receive_velocity(const Velocity& velocity, bool manual, bool perimeter = false);
   void request_map();
+  void poll_navigation();
+  bool navigation_ready() const;
   void acknowledge();
   void handle(const Control::Request& request, Control::Response& response);
   void command(Command command, const std::string& argument);
@@ -108,6 +112,7 @@ class MissionNode final : public rclcpp::Node {
   void record_sample();
   void finish_recording_part();
   void save_recording();
+  void commit_map(std::string revision, std::string data, bool clearing);
   void reset_plan(Checkpoint& checkpoint);
 
   void request_plan();
@@ -116,7 +121,8 @@ class MissionNode final : public rclcpp::Node {
   std::string canonical_digest(const Coverage::Result& result) const;
   void start_navigation(const geometry_msgs::msg::Pose& goal);
   void start_follow(nav_msgs::msg::Path path, const std::string& controller, bool verify_cut);
-  nav_msgs::msg::Path dock_path(bool reverse) const;
+  nav_msgs::msg::Path dock_path() const;
+  nav_msgs::msg::Path undock_path();
   void skip(bool area);
   void finish_segment();
   void dock_failed(const std::string& detail);
@@ -138,16 +144,25 @@ class MissionNode final : public rclcpp::Node {
   Clock::time_point entered_{started_};
   Clock::time_point last_checkpoint_{started_};
   Clock::time_point last_map_request_{};
+  Clock::time_point navigation_observed_{};
+  Clock::time_point navigation_requested_{};
+  Clock::time_point action_wait_since_{};
   Clock::time_point map_observed_{};
   Clock::time_point last_dock_reference_{};
   Clock::time_point ack_deadline_{};
   Clock::time_point dry_after_{};
   Clock::time_point rain_started_{};
+  Clock::time_point acquisition_since_{};
+  Clock::time_point dock_lost_since_{};
   Clock::time_point readiness_since_{};
   Clock::time_point last_tracking_feedback_{};
   std::filesystem::path checkpoint_path_;
   Checkpoint checkpoint_;
   bool storage_ok_{true};
+  bool require_nav2_lifecycle_{true};
+  bool navigation_active_{false};
+  double action_ready_timeout_{15.0};
+  std::optional<std::int64_t> nav_ready_request_id_;
   std::optional<std::int64_t> map_request_id_;
   bool ack_pending_{false};
   bool recording_pending_{false};
@@ -157,13 +172,28 @@ class MissionNode final : public rclcpp::Node {
   bool auto_return_{false};
   bool resume_after_charge_{false};
   bool rain_hold_{false};
+  bool redock_enabled_{false};
+  bool redock_armed_{false};
+  bool redocking_{false};
+  bool fixed_undock_angle_{true};
+  bool curved_undock_{true};
+  bool manual_mowing_{false};
+  bool manual_blade_confirmed_{false};
+  Clock::time_point manual_mowing_started_{};
   bool reverse_undock_{true};
   bool perimeter_undock_{false};
   int perimeter_signal_{};
+  int rain_mode_{};
   double battery_ready_seconds_{30};
   double rain_debounce_seconds_{10};
   double rain_delay_seconds_{900};
   double dock_approach_distance_{1.0};
+  double undock_distance_{-1.0};
+  double undock_angled_distance_{};
+  double undock_angle_{};
+  double dock_wait_seconds_{};
+  double undock_wait_seconds_{};
+  double gps_convergence_seconds_{};
   double settle_seconds_{2.0};
   unsigned dock_retry_limit_{2};
   double spinup_rpm_{700};
@@ -203,6 +233,8 @@ class MissionNode final : public rclcpp::Node {
   bool recovery_cancel_sent_{false};
   std::optional<Goal> goal_;
   std::optional<Progress> progress_;
+  std::optional<geometry_msgs::msg::Pose> undock_start_;
+  std::optional<geometry_msgs::msg::Pose> undock_end_;
   std::optional<Recording> recording_;
   std::optional<Hardware> hardware_;
   std::optional<Localization> localization_;
@@ -222,6 +254,7 @@ class MissionNode final : public rclcpp::Node {
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
   Map map_;
   Coverage::Goal coverage_settings_;
+  bool mow_angle_absolute_{false};
   std::optional<Coverage::Goal> coverage_request_;
   std::vector<Segment> segments_;
   std::string test_area_id_;
@@ -245,6 +278,7 @@ class MissionNode final : public rclcpp::Node {
   rclcpp::Service<Control>::SharedPtr command_srv_;
   rclcpp::Service<Inspect>::SharedPtr inspect_srv_;
   rclcpp::Client<GetMap>::SharedPtr map_client_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr nav_ready_client_;
   rclcpp::Client<SaveMap>::SharedPtr save_client_;
   rclcpp::Client<Acknowledge>::SharedPtr ack_client_;
   rclcpp_action::Client<Coverage>::SharedPtr coverage_client_;

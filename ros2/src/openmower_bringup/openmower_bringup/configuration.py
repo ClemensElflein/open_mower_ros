@@ -83,7 +83,7 @@ def atomic_write(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def validate(config):
+def validate(config, *, strict_telemetry=True):
     if config.get("schema_version") != 2:
         raise ConfigError("Expected configuration schema_version 2. Run config import for a ROS 1 file.")
     hardware = mapping(config.get("hardware"), "hardware")
@@ -93,9 +93,10 @@ def validate(config):
         raise ConfigError("hardware.model must name a mower model or CUSTOM")
     if not isinstance(hardware.get("commissioned", False), bool):
         raise ConfigError("hardware.commissioned must be a YAML boolean")
-    level = mapping(config.get("telemetry", {}), "telemetry").get("level", "NONE")
-    if level not in ("NONE", "LOW", "FULL"):
-        raise ConfigError("telemetry.level must be NONE, LOW or FULL. Sharing is disabled.")
+    if strict_telemetry:
+        level = mapping(config.get("telemetry", {}), "telemetry").get("level", "NONE")
+        if level not in ("NONE", "LOW", "FULL"):
+            raise ConfigError("telemetry.level must be NONE, LOW or FULL. Sharing is disabled.")
     mapping(config.get("parameters", {}), "parameters")
     overrides = mapping(config.get("nodes", {}), "nodes")
     for node, params in overrides.items():
@@ -249,7 +250,7 @@ def import_legacy(directory, model, profile, esc, stock, shell=None):
 
 
 def native_bridge_settings(config):
-    validate(config)
+    validate(config, strict_telemetry=False)
     ll = config["parameters"].get("ll", {})
     services = ll.get("services", {})
     drive = services.get("diff_drive", {})

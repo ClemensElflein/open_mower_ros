@@ -19,13 +19,14 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tinyxml2 REQUIRED)
 find_package(yasmin 6.1.4 EXACT REQUIRED)
 find_package(yasmin_viewer REQUIRED)
 
-add_library(openmower_mission_core STATIC src/checkpoint.cpp src/mission.cpp src/progress.cpp)
+add_library(openmower_mission_core STATIC src/checkpoint.cpp src/mission.cpp src/progress.cpp src/undock.cpp)
 set_target_properties(openmower_mission_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(openmower_mission_core PUBLIC include)
 target_link_libraries(openmower_mission_core PUBLIC OpenSSL::Crypto)
@@ -39,7 +40,7 @@ target_link_libraries(mission_node PRIVATE
   openmower_mission_core openmower_mission_graph nlohmann_json::nlohmann_json SQLite::SQLite3
   action_msgs::action_msgs ament_index_cpp::ament_index_cpp geometry_msgs::geometry_msgs
   nav2_msgs::nav2_msgs nav_msgs::nav_msgs openmower_interfaces::openmower_interfaces
-  rclcpp::rclcpp rclcpp_action::rclcpp_action std_msgs::std_msgs
+  rclcpp::rclcpp rclcpp_action::rclcpp_action std_msgs::std_msgs std_srvs::std_srvs
   tf2_geometry_msgs::tf2_geometry_msgs tf2_ros::tf2_ros yasmin::yasmin yasmin_viewer::yasmin_viewer)
 
 install(TARGETS openmower_mission_graph LIBRARY DESTINATION lib)
@@ -59,7 +60,7 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_ros_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
-    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=127")
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=66")
 endif()
 
 ament_package()

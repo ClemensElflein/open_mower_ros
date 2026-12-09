@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(mower_comms)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ find_package(openmower_interfaces REQUIRED)
 set(XBOT_BUILD_LIB_SERVICE OFF)
 set(XBOT_BUILD_LIB_SERVICE_INTERFACE ON)
 include(../../../native/cmake/OpenMowerXbot.cmake)
+include(cmake/PinXbotPeer.cmake)
 add_executable(mower_comms src/main.cpp src/channels.cpp src/authority.cpp)
 target_include_directories(mower_comms SYSTEM PRIVATE "${OPENMOWER_SERVICES_DIR}")
 target_link_libraries(mower_comms PUBLIC rclcpp::rclcpp ${geometry_msgs_TARGETS} ${sensor_msgs_TARGETS}

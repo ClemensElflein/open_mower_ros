@@ -1,13 +1,16 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <stdexcept>
 
 #include "openmower_mission/checkpoint.hpp"
 #include "openmower_mission/mission.hpp"
 #include "openmower_mission/progress.hpp"
+#include "openmower_mission/undock.hpp"
 
 using namespace openmower_mission;
 using namespace std::chrono_literals;
@@ -20,9 +23,11 @@ void require(bool condition, const char* message) {
 
 int main() {
   Conditions c;
+  require(rejection(State::Ready, Command::DeleteMaps, c).empty() &&
+          !rejection(State::Cutting, Command::DeleteMaps, c).empty(), "Map clear must be a stopped operator action");
   require(!rejection(State::Ready, Command::Start, c).empty(), "Boot allowed movement");
   require(rejection(State::Ready, Command::Record, c).empty(), "An unmapped mower cannot record");
-  c.hardware_fresh = c.emergency_clear = c.drive_ready = c.position_ready = c.heading_ready = true;
+  c.hardware_fresh = c.emergency_clear = c.drive_ready = c.position_ready = c.heading_ready = c.navigation_ready = true;
   c.has_dock = c.has_area = c.dock_contact = true;
   require(rejection(State::Docked, Command::Start, c) == "MOWER_DISABLED", "Mowing allowed while disabled");
   require(rejection(State::Docked, Command::Test, c).empty(), "Disabling mowing also disabled the blade-off test");
@@ -45,6 +50,38 @@ int main() {
   require(transition(State::Cutting, Event::Trip, c) == State::Emergency, "Emergency failed to preempt cutting");
   require(transition(State::DockApproach, Event::Contact, c) == State::DockSettle, "Dock contact bypassed settling");
   require(transition(State::DockSettle, Event::Settled, c) == State::Docked, "Sustained charge did not finish docking");
+
+  c.goal_idle = true;
+  c.dock_contact = false;
+  require(rejection(State::Recording, Command::StartManualMowing, c) == "MANUAL_INPUT_REQUIRED",
+          "Manual blade start was allowed with no live input");
+  c.manual_input = true;
+  require(rejection(State::Recording, Command::StartManualMowing, c).empty(),
+          "Manual blade start refused fresh guards");
+  c.manual_mowing = true;
+  require(rejection(State::Recording, Command::StopManualMowing, c).empty(),
+          "Manual blade could not be stopped explicitly");
+  require(transition(State::Recording, Command::Pause, c) == State::Recording,
+          "Manual mowing pause discarded recording");
+  require(transition(State::Docked, Event::Redock, c) == State::Undocking,
+          "Authorized redock did not enter the guarded exit");
+  c.redocking = true;
+  require(transition(State::Acquire, Event::PoseAcquired, c) == State::DockTransit,
+          "Redock attempted to restart the mowing job");
+
+  constexpr double right_angle = std::numbers::pi / 2.;
+  const auto straight = undock_trajectory({{4., 7.}, right_angle}, 2., 0., 0., false);
+  require(distance(straight.back().position, {4., 5.}) < 1e-8, "Configured straight distance was not applied");
+  const auto angled = undock_trajectory({{0., 0.}, 0.}, 1., 1., -right_angle, false);
+  require(distance(angled.back().position, {-1., 1.}) < 1e-8 && angled.back().heading == -right_angle,
+          "The fixed-angle second leg has the wrong endpoint");
+  const auto curved = undock_trajectory({{0., 0.}, 0.}, 1., 1., right_angle, true);
+  require(distance(curved.back().position, {-1. - 1. / right_angle, -1. / right_angle}) < 1e-8 &&
+              curved.back().heading == right_angle,
+          "The curved reverse exit has the wrong endpoint or heading");
+  const auto varying = undock_trajectory({{0., 0.}, 0.}, 1., 1., -right_angle / 3., true);
+  require(varying.back().position.y > 0. && varying.back().heading < 0.,
+          "The sampled negative undock angle did not shape the exit");
 
   const auto start = Clock::now();
   const std::vector<Point> samples{{0, 0}, {0.25, 0}, {0.5, 0}, {0.75, 0}};

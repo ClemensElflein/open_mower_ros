@@ -57,6 +57,7 @@ EscConfig esc(Values& values, const std::string& name, bool reversed = false) {
   out.reverse = flag(values, name + ".reverse", reversed);
   out.max_duty = number(values, name + ".max_duty", 1, 0.001, 1);
   out.motor_pole_pairs = integer(values, name + ".motor_pole_pairs", 0, 0, 100);
+  out.has_motor_temp = flag(values, name + ".has_motor_temp");
   const auto type = take(values, name + ".type", "xesc_mini");
   if (type == "xesc_mini") return out;
   if (type == "xesc_2040") {
@@ -66,7 +67,6 @@ EscConfig esc(Values& values, const std::string& name, bool reversed = false) {
       out.hall_table[i] = integer(values, key, NAN, 0, 255);
     }
     out.acceleration = number(values, name + ".acceleration", NAN, 0.001, 1000);
-    out.has_motor_temp = flag(values, name + ".has_motor_temp");
     out.min_motor_temp = number(values, name + ".min_motor_temp", NAN, -100, 200);
     out.max_motor_temp = number(values, name + ".max_motor_temp", NAN, out.min_motor_temp, 200);
   } else if (type == "xesc_yfr4") {
@@ -109,6 +109,9 @@ Config load_config(const std::string& path) {
   out.board_port = take(values, "board_port");
   out.gps_port = take(values, "gps_port");
   out.gps_baudrate = integer(values, "gps_baudrate", out.gps_baudrate, 9600, 921600);
+  out.gps_wheel_aiding = flag(values, "gps_wheel_aiding");
+  out.gps_wheel_tick_divisor = integer(values, "gps_wheel_tick_divisor", out.gps_wheel_tick_divisor, 1, 100000);
+  if (out.gps_wheel_aiding && out.gps_port.empty()) throw std::runtime_error("GPS wheel aiding requires gps_port");
   out.cover_ui = flag(values, "cover_ui");
   out.commissioned = flag(values, "commissioned");
   out.enable_blade = flag(values, "enable_blade");

@@ -49,6 +49,9 @@ enum class Command {
   RecordDock,
   SaveRecording,
   DiscardRecording,
+  StartManualMowing,
+  StopManualMowing,
+  DeleteMaps,
   Acknowledge,
   Unknown
 };
@@ -69,6 +72,9 @@ constexpr std::array commands{Command::Start,
                               Command::RecordDock,
                               Command::SaveRecording,
                               Command::DiscardRecording,
+                              Command::StartManualMowing,
+                              Command::StopManualMowing,
+                              Command::DeleteMaps,
                               Command::Acknowledge};
 
 enum class Event {
@@ -77,6 +83,7 @@ enum class Event {
   Fault,
   DockDetected,
   DockLost,
+  Redock,
   Undocked,
   PoseAcquired,
   PlanReady,
@@ -96,6 +103,7 @@ struct Conditions {
   bool hardware_fresh{false};
   bool emergency_clear{false};
   bool drive_ready{false};
+  bool navigation_ready{false};
   bool position_ready{false};
   bool heading_ready{false};
   bool odometry_ready{false};
@@ -115,6 +123,9 @@ struct Conditions {
   bool power_hold{false};
   bool test{false};
   bool cut_segment{false};
+  bool redocking{false};
+  bool manual_mowing{false};
+  bool manual_input{false};
 };
 
 std::string_view name(State state);

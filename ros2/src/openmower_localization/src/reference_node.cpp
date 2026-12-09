@@ -104,6 +104,8 @@ class ReferenceNode : public rclcpp::Node {
           filter_.setState(p.x,p.y,yaw,0,0);
           seeded_ = dock_aligned_ = true;
           heading_ = dock_ref_;
+          travel_since_fix_ = 0;
+          recovery_.reset();
           last_x_=p.x+std::cos(yaw)*offset_x_-std::sin(yaw)*offset_y_;
           last_y_=p.y+std::sin(yaw)*offset_x_+std::cos(yaw)*offset_y_;
         });
@@ -158,7 +160,6 @@ class ReferenceNode : public rclcpp::Node {
           if (var <= 0 || !std::isfinite(var) || !std::isfinite(v.x) || !std::isfinite(v.y)
               || std::hypot(v.x,v.y) < std::max(0.1, 4*std::sqrt(var))
               || std::abs(speed_) < 0.1 || std::abs(omega_) > 0.25 || !accept(velocity_, msg.header.stamp)) return;
-          filter_.updateOrientation2(v.x, v.y, var);
           heading(std::atan2(v.y,v.x) + (speed_ < 0 ? pi : 0), var/(v.x*v.x+v.y*v.y), velocity_);
         });
     pose_pub_ = create_publisher<PoseWithCovarianceStamped>("localization/pose", 5);
@@ -174,7 +175,7 @@ class ReferenceNode : public rclcpp::Node {
 
  private:
   void set_gnss(bool enable) {
-    if (gps_enabled_ != enable) { fix_good_=false; baseline_.reset(); }
+    if (gps_enabled_ != enable) { fix_good_=false; baseline_.reset(); recovery_.reset(); }
     gps_enabled_=enable;
   }
   bool fresh(const Sample &sample, double timeout) const {
@@ -189,7 +190,7 @@ class ReferenceNode : public rclcpp::Node {
     return true;
   }
   void invalidate_fix(const builtin_interfaces::msg::Time &stamp) {
-    if (accept(last_fix_input_, stamp)) { fix_good_ = false; baseline_.reset(); }
+    if (accept(last_fix_input_, stamp)) { fix_good_ = false; baseline_.reset(); recovery_.reset(); }
   }
   void heading(double yaw, double variance, const Sample &sample) {
     if (!std::isfinite(yaw) || !std::isfinite(variance) || variance <= 0 || variance > 0.09) return;
@@ -204,20 +205,48 @@ class ReferenceNode : public rclcpp::Node {
     heading_ = sample;
   }
   struct Anchor { double x, y; };
+  struct Recovery { double x, y, stamp; unsigned count; };
+  // After an outage, require a cluster of fixes near the independent wheel/IMU
+  // prediction. Repeated stationary outliers cannot move the map origin.
+  bool reacquired(double x, double y, double stamp) {
+    const auto& state = filter_.getState();
+    const auto yaw = state.theta();
+    const auto predicted_x = state.x_pos() + std::cos(yaw)*offset_x_ - std::sin(yaw)*offset_y_;
+    const auto predicted_y = state.y_pos() + std::sin(yaw)*offset_x_ + std::cos(yaw)*offset_y_;
+    if (!fresh(imu_, max_age_) || !fresh(wheel_, max_age_) ||
+        std::hypot(x-predicted_x,y-predicted_y) > 6*max_sigma_ + std::min(1.0,0.12*travel_since_fix_)) {
+      recovery_.reset();
+      return false;
+    }
+    unsigned count = 1;
+    if (recovery_) {
+      const auto elapsed = stamp - recovery_->stamp;
+      if (elapsed > 0 && elapsed <= max_age_ &&
+          std::hypot(x-recovery_->x,y-recovery_->y) <= max_speed_*elapsed + 3*max_sigma_) {
+        count += recovery_->count;
+      }
+    }
+    recovery_ = Recovery{x,y,stamp,count};
+    return count >= 3;
+  }
   bool position(const builtin_interfaces::msg::Time &stamp, double x, double y, double varx, double vary) {
     if (!accept(last_fix_input_, stamp)) return false;
     fix_good_ = false;
     const double variance = std::max(varx, vary);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(varx) || !std::isfinite(vary) ||
-        varx <= 0 || vary <= 0 || variance > max_sigma_*max_sigma_) { baseline_.reset(); return false; }
+        varx <= 0 || vary <= 0 || variance > max_sigma_*max_sigma_) { baseline_.reset(); recovery_.reset(); return false; }
     if (!seeded_) { filter_.setState(x-offset_x_, y-offset_y_, 0, speed_, omega_); seeded_=true; }
     else {
-      const double travel = max_speed_ * std::clamp(last_fix_input_.stamp-fix_.stamp, 0.0, max_age_);
+      const double gap = last_fix_input_.stamp-fix_.stamp;
+      if (fix_.stamp >= 0 && gap > max_age_ && !reacquired(x,y,last_fix_input_.stamp)) return false;
+      const double travel = gap > max_age_ ? travel_since_fix_ : max_speed_*std::max(0.0,gap);
       if (std::hypot(x-last_x_, y-last_y_) > travel + 6*max_sigma_) { baseline_.reset(); return false; }
     }
     filter_.updatePosition(x,y,variance);
     fix_ = last_fix_input_;
     last_x_ = x; last_y_ = y;
+    travel_since_fix_ = 0;
+    recovery_.reset();
     fix_good_ = true;
     if (fresh(wheel_, max_age_) && std::abs(speed_) >= 0.1 && std::abs(omega_) <= 0.15) {
       if (!baseline_) baseline_ = Anchor{x,y};
@@ -239,6 +268,7 @@ class ReferenceNode : public rclcpp::Node {
     const double dt = imu_.stamp-prev;
     if (prev < 0 || dt <= 0 || dt > max_age_ || !fresh(wheel_, max_age_)) { baseline_.reset(); return; }
     filter_.predict(speed_, angular, dt);
+    travel_since_fix_ += dt*(std::abs(speed_) + std::abs(angular)*std::hypot(offset_x_,offset_y_));
     filter_.updateSpeed(speed_, angular, 0.01);
     ox_ += speed_*std::cos(oyaw_ + angular*dt/2)*dt;
     oy_ += speed_*std::sin(oyaw_ + angular*dt/2)*dt;
@@ -292,6 +322,8 @@ class ReferenceNode : public rclcpp::Node {
   int zone_=-1;
   Sample imu_, wheel_, last_fix_input_, fix_, heading_, velocity_, hardware_, dock_ref_;
   std::optional<Anchor> baseline_;
+  double travel_since_fix_{};
+  std::optional<Recovery> recovery_;
   rclcpp::Subscription<TwistStamped>::SharedPtr wheel_sub_;
   rclcpp::Subscription<Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr permit_sub_;

@@ -333,10 +333,8 @@ class Gateway(Node):
             self.velocity(0, 0)
             return
         if self.neutral_generation != source:
-            # The deployed clients begin with a nonzero frame and repeat while held.
-            # Present neutral to mission first; only the next fresh frame may move.
-            self.neutral_generation = source
-            self.velocity(0, 0)
+            # A repeated held input cannot stand in for the operator releasing
+            # the joystick after reconnect, expiry or a state transition.
             return
         self.motion = (*source, packet.received + self.deadman_seconds)
         self.velocity(speed, turn)

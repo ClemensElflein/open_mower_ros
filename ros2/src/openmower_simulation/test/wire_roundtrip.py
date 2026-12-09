@@ -70,22 +70,29 @@ def main():
             token=hw[0].session_id
             until(lambda: pub.get_subscription_count()>0,5,'single command subscriber')
             seq=1
-            deadline=time.monotonic()+4
-            while time.monotonic()<deadline and odom[0].pose.pose.position.x>first-.15:
-                msg=ActuatorCommand()
-                msg.header.stamp=n.get_clock().now().to_msg()
-                msg.session_id=token
-                msg.sequence=seq
-                seq+=1
-                msg.enable_drive=True
-                msg.twist.linear.x=-.25
-                pub.publish(msg)
-                rclpy.spin_once(n,timeout_sec=.025)
-                time.sleep(.015)
+            def drive_until(speed, reached, timeout):
+                nonlocal seq
+                deadline=time.monotonic()+timeout
+                while time.monotonic()<deadline and not reached():
+                    msg=ActuatorCommand()
+                    msg.header.stamp=n.get_clock().now().to_msg()
+                    msg.session_id=token
+                    msg.sequence=seq
+                    seq+=1
+                    msg.enable_drive=True
+                    msg.twist.linear.x=speed
+                    pub.publish(msg)
+                    rclpy.spin_once(n,timeout_sec=.025)
+                    time.sleep(.015)
+            drive_until(-.25, lambda: odom[0].pose.pose.position.x<first-.15, 4)
             assert odom[0].pose.pose.position.x<first-.15, "No measured reverse motion"
             until(lambda: abs(odom[0].twist.twist.linear.x)<.015,3,'independent deadline stop')
+            travel=first-odom[0].pose.pose.position.x
+            assert not hw[0].dock_contact and not hw[0].charging
+            drive_until(.10,lambda: hw[0].dock_contact and hw[0].charging,8)
+            assert hw[0].dock_contact and hw[0].charging, "Charger feedback absent on physical return"
             assert not hw[0].blade_feedback_valid or abs(hw[0].blade_rpm)<1
-            print(f"{opt.backend}: measured reverse travel {first-odom[0].pose.pose.position.x:.3f} m; expired drive stopped")
+            print(f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, dock contact and charging verified")
         finally:
             if rclpy.ok(): rclpy.shutdown()
             for p in reversed(proc):

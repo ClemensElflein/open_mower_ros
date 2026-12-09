@@ -10,6 +10,15 @@
 #include <system_error>
 
 namespace mower_comms {
+std::optional<bool> TemperatureGuard::update(double temperature, Clock::time_point sample, Clock::time_point now,
+                                             double hot_threshold, double cold_threshold, Clock::duration freshness) {
+  if (!(hot_threshold > cold_threshold) || !std::isfinite(temperature) || sample == Clock::time_point{} ||
+      sample > now || now - sample >= freshness) return std::nullopt;
+  if (temperature >= hot_threshold) hot_ = true;
+  else if (temperature <= cold_threshold) hot_ = false;
+  return hot_;
+}
+
 Authority::Authority(std::filesystem::path file, bool commissioned)
     : latch_file_(std::move(file)), commissioned_(commissioned) {
   std::random_device random;
@@ -58,6 +67,7 @@ void Authority::reset_session() {
 }
 
 void Authority::invalidate() {
+  if (storage_pending_ == false) storage_pending_ = true;
   evidence_ = {};
   reset_session();
 }
@@ -66,20 +76,24 @@ void Authority::update(Evidence evidence, Clock::time_point now) {
   const bool was_ready = drive_ready();
   const bool changed_link = evidence_.link_online != evidence.link_online;
   evidence_ = evidence;
-  if (changed_link || (was_ready && !drive_ready())) reset_session();
-  if (!evidence_.emergency_known || evidence_.emergency_active || !evidence_.link_online) ack_time_ = {};
-  if (evidence_.emergency_known && (evidence_.emergency_active || evidence_.firmware_latched)) {
-    if (!latched_) {
-      latched_ = true;
-      storage_pending_ = true;
-      reset_session();
-    } else if (storage_pending_ == false) {
-      storage_pending_ = true;
-    }
+  const bool active_cause = evidence_.emergency_known && evidence_.emergency_active;
+  const bool trip = active_cause || (evidence_.emergency_known && evidence_.firmware_latched);
+  const bool new_trip = trip && !latched_;
+  if (changed_link || (was_ready && !drive_ready()) || new_trip) reset_session();
+  if (!evidence_.emergency_known || active_cause || !evidence_.link_online) {
+    ack_time_ = {};
+    if (storage_pending_ == false) storage_pending_ = true;
   }
-  if (clear_requested(now) && !evidence_.firmware_latched && !storage_pending_) {
+  if (new_trip) {
+    latched_ = true;
+    storage_pending_ = true;
+  } else if (trip && storage_pending_ == false) {
+    storage_pending_ = true;
+  }
+  if (clear_requested(now) && evidence_.emergency_sample > ack_time_ &&
+      !evidence_.firmware_latched && !storage_pending_) {
     storage_pending_ = false;
-    reset_session();
+    ack_time_ = {};
   }
   if (!drive_ready()) {
     target_ = {};
@@ -94,8 +108,8 @@ bool Authority::drive_ready() const {
       !evidence_.emergency_active && !evidence_.firmware_latched && evidence_.drive_healthy;
 }
 
-bool Authority::command(const std::string& session, uint64_t sequence, Target target, Clock::time_point now) {
-  if (session != session_ || sequence <= sequence_ || !drive_ready()) return false;
+bool Authority::command(const std::string& session, uint64_t sequence, Target target, Clock::time_point issued, Clock::time_point now) {
+  if (session != session_ || sequence <= sequence_ || issued <= rearm_after_ || !drive_ready()) return false;
   sequence_ = sequence;
   if (!std::isfinite(target.linear) || !std::isfinite(target.angular)) {
     target_ = {};
@@ -110,7 +124,7 @@ bool Authority::command(const std::string& session, uint64_t sequence, Target ta
 
 bool Authority::acknowledge(const std::string& session, Clock::time_point now) {
   if (session != session_ || !evidence_.link_online || !evidence_.emergency_known ||
-      evidence_.emergency_active || !latched_ || storage_pending_) return false;
+      evidence_.emergency_active || !latched_ || storage_pending_ || clear_requested(now)) return false;
   target_ = {};
   target_time_ = {};
   ack_time_ = now;
@@ -118,16 +132,16 @@ bool Authority::acknowledge(const std::string& session, Clock::time_point now) {
 }
 
 bool Authority::clear_requested(Clock::time_point now) const {
-  return ack_time_ != Clock::time_point{} && now - ack_time_ < 1s && now >= ack_time_;
+  return ack_time_ != Clock::time_point{} && now - ack_time_ < 3s && now >= ack_time_;
 }
 
-void Authority::storage_complete(bool value, bool ok) {
+void Authority::storage_complete(bool value, bool ok, Clock::time_point now) {
   if (storage_pending_ != value) return;
   storage_pending_.reset();
   storage_ok_ = ok;
   if (!value && ok) {
     latched_ = false;
-    reset_session();
+    rearm_after_ = now;
   }
 }
 

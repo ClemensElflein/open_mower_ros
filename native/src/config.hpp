@@ -34,6 +34,8 @@ struct Config {
   std::string board_port;
   std::string gps_port;
   unsigned gps_baudrate{921600};
+  bool gps_wheel_aiding{};
+  unsigned gps_wheel_tick_divisor{10};
   bool cover_ui{};
   bool commissioned{};
   bool enable_blade{};

@@ -1,10 +1,13 @@
 """Translate one validated installation revision into node-scoped parameters."""
 import json
 import math
+import os
+from ipaddress import IPv4Address
 from pathlib import Path
 import re
 
 from .configuration import ConfigError, merge, read_yaml, validate
+from .mission_legacy import mission_legacy_params
 
 
 SIM_FOOTPRINT = [[-0.30, -0.22], [0.30, -0.22], [0.30, 0.22], [-0.30, 0.22]]
@@ -25,7 +28,7 @@ def _copy_params(source, specification):
 
 
 def runtime(config, data_dir):
-    validate(config)
+    validate(config, strict_telemetry=False)
     data = Path(data_dir).absolute()
     hardware = config['hardware']
     settings = config.get('parameters', {})
@@ -55,12 +58,22 @@ def runtime(config, data_dir):
     mode = logic.get('automatic_mode',0)
     if type(mode) is not int or mode not in (0,1,2):
         raise ConfigError("automatic_mode must be 0 (manual), 1 (semiautomatic), or 2 (automatic)")
+    # This path belongs to the installation. Restoring configuration and job
+    # data must never roll back a physical emergency acknowledgement.
+    safety = data / 'run' if simulated else Path(os.environ.get('OPENMOWER_SAFETY_DIR', '/var/lib/openmower/safety')).resolve()
+    if not simulated and (safety.is_relative_to(data.resolve()) or data.resolve().is_relative_to(safety)):
+        raise ConfigError("Keep the physical emergency store outside the restorable data directory")
     comms = {'profile': 'v2' if simulated else profile, 'commissioned': commissioned,
-             'enable_blade': cut_enabled, 'emergency_latch_file': str(data / 'hardware-emergency'),
+             'enable_blade': cut_enabled, 'emergency_latch_file': str(safety / 'hardware-emergency'),
              'enable_gps': bool(gnss) or simulated, 'gps_absolute': gnss.get('absolute_coords', True),
              'dock_contact_voltage': 5.0, 'motor_hot_temperature': 70.0, 'motor_cold_temperature': 40.0}
     if 'bind_ip' in ll:
         comms['bind_ip'] = ll['bind_ip']
+    if profile == 'v2':
+        if ll.get('board'):
+            comms['firmware_variant'] = ll['board']
+        if hardware.get('peer_ip') or ll.get('peer_ip'):
+            comms['peer_ip'] = hardware.get('peer_ip') or ll['peer_ip']
     if profile == 'v1':
         comms['bind_ip'] = hardware.get('bridge', {}).get('client_ip','127.0.0.1')
         comms['peer_ip'] = hardware.get('bridge', {}).get('bind_ip','127.0.0.1')
@@ -72,6 +85,7 @@ def runtime(config, data_dir):
         if power.get(key, -1) > 0:
             comms[key] = float(power[key])
     comms.update(_copy_params(logic, [(key, key, float) for key in ('motor_hot_temperature', 'motor_cold_temperature')]))
+    comms['motor_temperature_required'] = drive.get('mower_xesc', {}).get('has_motor_temp', True)
     if power.get('battery_critical_voltage',-1)>0: comms['battery_critical_low_voltage']=float(power['battery_critical_voltage'])
     if power.get('battery_critical_high_voltage',-1)>0: comms['battery_critical_high_voltage']=float(power['battery_critical_high_voltage'])
     if 'axis_config' in svc.get('imu',{}):
@@ -87,6 +101,7 @@ def runtime(config, data_dir):
              'checkpoint_path':str(data/'mission.checkpoint')}
     mission.update(_copy_params(logic, [
         ('tool_width','cut_width',float), ('mower_spinup_rpm','blade_confirmed_rpm',float),
+        ('tool_width','mowing_distance',float),
         ('mower_spinup_timeout','blade_spinup_seconds',float), ('docking_retry_count','dock_retry_limit',int),
         ('docking_approach_distance','dock_approach_distance',float), ('outline_count','outline_count',int),
         ('outline_overlap_count','outline_overlap_count',int), ('outline_offset','outline_offset',float),
@@ -94,6 +109,7 @@ def runtime(config, data_dir):
         ('mow_angle_offset','mow_angle_degrees',float), ('mow_angle_increment','mow_angle_increment_degrees',float),
         ('rain_check_seconds','rain_debounce_seconds',float)]))
     if 'rain_delay_minutes' in logic: mission['rain_delay_seconds']=60.*logic['rain_delay_minutes']
+    mission.update(mission_legacy_params(logic))
     if 'perimeter_undock' not in logic and logic.get('perimeter_signal') and logic.get('undock_distance',0)>1.0:
         mission['perimeter_undock']=True
     positioning=settings.get('xbot_positioning',{})
@@ -108,6 +124,13 @@ def runtime(config, data_dir):
         ('external_mqtt_password','external_mqtt_password',str),
         ('external_mqtt_topic_prefix','external_mqtt_topic_prefix',str),('software_version','version',str)])
     gateway.update(_copy_params(gnss, [(k,k,float) for k in ('datum_lat','datum_long','datum_height')]))
+    if 'sensor_ids' in settings:
+        sensor_ids = settings['sensor_ids']
+        if isinstance(sensor_ids, list) and all(isinstance(s, str) for s in sensor_ids):
+            sensor_ids = ','.join(sensor_ids)
+        if not isinstance(sensor_ids, str):
+            raise ConfigError("sensor_ids must be a comma-separated string or a list of sensor names")
+        gateway['heatmap_sensor_ids'] = sensor_ids
     gateway.update(history_path=str(data/'gateway.sqlite3'), datum_set=localization['datum_set'])
     result = merge({'mower_comms':comms, 'mission':mission, 'localization':localization,
                     'map':{'path':str(data/'map.json')}, 'coverage':{}, 'ntrip':settings.get('ntrip_client',{}),
@@ -126,6 +149,13 @@ def runtime(config, data_dir):
         result['mower_comms'].update(bind_ip='127.0.0.1',peer_ip='127.0.0.1')
         result['simulation']['bind_ip']='127.0.0.1'
     if commissioned:
+        if profile == 'v2':
+            try:
+                address = IPv4Address(result['mower_comms'].get('peer_ip', ''))
+                if address.is_loopback or address.is_multicast or address.is_unspecified:
+                    raise ValueError()
+            except ValueError:
+                raise ConfigError("Set hardware.peer_ip to the xbot firmware address before commissioning V2") from None
         if not (0 < result['mower_comms']['motor_cold_temperature'] < result['mower_comms']['motor_hot_temperature']
                 and result['mower_comms']['dock_contact_voltage'] > 0):
             raise ConfigError("Commissioning needs positive dock-contact voltage and distinct cooling and overheat thresholds")

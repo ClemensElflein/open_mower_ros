@@ -23,6 +23,9 @@ def start(context):
     option = lambda key: LaunchConfiguration(key).perform(context)
     config_path = Path(option('config')).expanduser().resolve()
     cfg = read_yaml(config_path)
+    simulated_firmware = option('simulation_firmware') or cfg.get('hardware', {}).get('simulation_firmware', 'v2')
+    if cfg.get('hardware', {}).get('profile') == 'simulation':
+        cfg['hardware']['simulation_firmware'] = simulated_firmware
     profile = cfg.get('hardware', {}).get('profile')
     simulated = profile == 'simulation'
     data = Path(option('data_dir')).expanduser()
@@ -30,6 +33,10 @@ def start(context):
         raise ConfigError("data_dir must be an absolute installation directory")
     data.mkdir(mode=0o700,parents=True,exist_ok=True)
     params = runtime(cfg,data)
+    if not simulated and (data / 'hardware-emergency').exists():
+        latch = Path(params['mower_comms']['emergency_latch_file'])
+        if not latch.exists():
+            atomic_write(latch, b'')
     common = {'use_sim_time': simulated and option('plant_backend')=='gazebo'}
     actions = []
 
@@ -77,9 +84,12 @@ def start(context):
         node('openmower_localization','reference_node',params['localization']),
         node('openmower_map','map_server',params['map']),
         node('openmower_coverage','coverage_server',params['coverage']),
-        node('openmower_mission','mission_node',params['mission']),
     ])
+    if option('start_mission') == 'true':
+        actions.append(node('openmower_mission','mission_node',params['mission']))
     if option('start_gateway')=='true':
+        params['gateway'].update(config_path=str(config_path), data_dir=str(data), map_path=params['map']['path'],
+                                 preview_provider_action=params['coverage'].get('provider_action','coverage/providers/slic3r'))
         actions.append(node('openmower_gateway','mqtt_gateway',params['gateway']))
     if option('start_diagnostics')=='true':
         actions.append(node('openmower_diagnostics','diagnostics_node',dict(config_path=str(config_path),
@@ -108,7 +118,9 @@ def generate_launch_description():
         DeclareLaunchArgument('config',default_value=str(root/'config/simulation.yaml')),
         DeclareLaunchArgument('data_dir',default_value=str(Path.home()/'.local/share/openmower/ros2-simulation')),
         DeclareLaunchArgument('plant_backend',default_value='fast',choices=['fast','gazebo']),
+        DeclareLaunchArgument('simulation_firmware',default_value='',choices=['','v1','v2']),
         DeclareLaunchArgument('start_v1_bridge',default_value='true',choices=['true','false']),
+        DeclareLaunchArgument('start_mission',default_value='true',choices=['true','false']),
         DeclareLaunchArgument('start_gateway',default_value='true',choices=['true','false']),
         DeclareLaunchArgument('start_diagnostics',default_value='true',choices=['true','false']),
         DeclareLaunchArgument('v1_bridge_binary',default_value='openmower-v1-bridge'),

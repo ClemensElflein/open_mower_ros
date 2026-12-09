@@ -1,0 +1,86 @@
+# OpenMower on ROS 2
+
+This workspace runs the mower application on ROS 2 Lyrical. Its default profile runs a simulated mower on loopback. The ROS 1 source and the pinned firmware contracts are in the same checkout. Physical deployment requires a qualified board, ESC, receiver, footprint and drive calibration for the specific mower.
+
+## Run the simulator
+
+Start in the repository root on a machine with Docker. The initial build downloads the pinned source dependencies and the Lyrical toolchain. Allow a few gigabytes of free disk space.
+
+```sh
+git submodule update --init --recursive
+docker build -t openmower-ros2:local ros2/docker
+mkdir -p .ros2-work
+# The container writes build products and synthetic mower data to .ros2-work.
+docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/repo:ro" -v "$PWD/.ros2-work:/work" openmower-ros2:local bash
+```
+
+In that shell, build and run the test suite. It compiles the stand-alone V1 application, ROS interfaces and all ROS packages. The suite exercises both the fast plant and Gazebo on the firmware wire. Each wire simulator needs its own network namespace because xbot uses fixed ports.
+
+```sh
+/repo/ros2/tools/test-workspace /work/build
+source /work/build/install/setup.bash
+ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation
+```
+
+Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. The default synthetic map contains a dock, a lawn and a raised bed. The estimator receives noisy or missing observations when faults are injected. The mission receives the same hardware messages on the fast, Gazebo and physical profiles. The simulator publishes its own plant observations separately for test assertions.
+
+In a second sourced shell in the same container, inspect state and control the simulator. Every motion request needs a new request ID. Replaying a request ID returns its recorded response.
+
+```sh
+ros2 topic echo --once --qos-durability transient_local /mission/state
+ros2 service call /mission/command openmower_interfaces/srv/MissionCommand \
+  "{request_id: local-test-1, command: StartNavigationTest}"
+ros2 service call /simulation/stop std_srvs/srv/SetBool '{data: true}'
+ros2 service call /simulation/stop std_srvs/srv/SetBool '{data: false}'
+ros2 service call /mission/command openmower_interfaces/srv/MissionCommand \
+  "{request_id: local-ack-1, command: AcknowledgeEmergency}"
+```
+
+The state message lists the commands the mower can accept and explains rejected commands. `StartNavigationTest` keeps the blade off and earns no mowing progress. `StartMowing` requires measured blade feedback. After an emergency, clear the cause, acknowledge it and issue a separate command. `Pause`, `Resume` and `Dock` all use the same service as the panel and MQTT gateway. To reproduce a failure, keep the test's `artifacts` directory, which contains launch logs and the synthetic mission checkpoint and event history.
+
+## Import settings and make a backup
+
+Use one `mower_params.yaml` for the mower. `hardware` selects the generation, model, calibrated geometry and commissioning state. `parameters` preserves the old names and vendor fields. `nodes` holds explicit ROS 2 overrides. The importer takes a directory containing the existing YAML. For older shell installations, supply a file of resolved literal assignments with `--shell`. Keep configuration and job data in separate directories.
+
+```sh
+ros2 run openmower_bringup mower_config import /old/config /new/config/mower_params.yaml \
+  --model YardForce500 --hardware v1 --esc xesc_mini
+ros2 run openmower_bringup mower_config check /new/config/mower_params.yaml
+# Run import-data on a copy of the old data volume.
+ros2 run openmower_bringup mower_config import-data /new/data
+ros2 run openmower_bringup mower_config backup /new/config /new/data /backups/mower-1.zip
+ros2 run openmower_bringup mower_config restore /backups/mower-1.zip /restored/mower-1
+```
+
+Stop the application for a consistent private backup. Archives include credentials and map data. Restore into a new directory. Map JSON, the original bags and custom keys are preserved. An interrupted ROS 1 job retains its original progress for inspection and requires `RestartArea` or `DiscardJob`. V1 relative positioning using RELPOSNED was retired. For V1 absolute positioning select a receiver with fixed RTK and usable uncertainty information.
+
+The physical emergency store defaults to `/var/lib/openmower/safety` and is shared across restores on the same mower. Its directory must be writable by the supervised comms process. A system service can set `OPENMOWER_SAFETY_DIR` to a separate durable path outside the data volume. Keep the hardware inhibited through a host replacement or rollback. The ROS 1 software can request an emergency reset at startup. Restore its original volume with the independent inhibit in place and verify stopped hardware and released serial claims before handoff.
+
+## Hardware and interchangeable modules
+
+Imported hardware starts uncommissioned. Measure the chassis polygon in meters around `base_link`, wheel separation, encoder ticks per meter, and linear and angular speed at full duty. Set `hardware.footprint`, the `nodes.mower_comms` calibration values and the actual V2 firmware address in `hardware.peer_ip`. Preserve the board's `ll.board` variant. Use an independent stop and blade-off commissioning to verify direction, stopping distance and clearance before enabling mowing on a physical profile. A saved map that cannot accommodate the measured mower remains available for blade-off preview.
+
+| Package | Operator or developer entry point |
+|---|---|
+| `mower_comms` | One xbot client process with an internal ROS node per service. V2 uses native firmware. V1 uses the separately built [C++ bridge](../native/README.md). |
+| `openmower_mission` | The [YASMIN statechart](src/openmower_mission/graph/mission_v1.xml), [commands and behavior guide](src/openmower_mission/README.md), state query and transition history. |
+| `openmower_map` | Editable and versioned polygon map, dock selection, legacy import and derived occupancy grid. The first stored dock is the default until selected otherwise. |
+| `openmower_coverage` | Select `nodes.coverage.provider_action`. The default is `coverage/providers/slic3r`. `coverage/providers/example` is a working independent linear-fill planner. Set `outline_count: 0` for that example. The ROS 2 legacy adapter accepts a community implementation of `LegacyPlanPath`. |
+| `openmower_navigation`, `openmower_perimeter` | [Nav2 transit, cut and dock controllers](src/openmower_navigation/README.md). A deployed wire receiver can provide `/mower/perimeter` and `/mower_service/perimeter_listen`. |
+| `openmower_localization`, `openmower_ntrip` | Wheel/IMU/GNSS reference estimation, map coordinates, actual observation freshness, heading confidence and NTRIP corrections. |
+| `openmower_gateway` | [MQTT contracts](src/openmower_gateway/README.md) for existing apps and Home Assistant. The local broker and configured owner broker are independent of project telemetry. |
+| `openmower_diagnostics` | [Fault catalogue, local support preview and telemetry settings](src/openmower_diagnostics/README.md). |
+
+## Troubleshooting and sharing
+
+Start with `openmower doctor`. It reads local observations, explains the cause and suggests the next physical or software check. It also works when ROS or MQTT has stopped. Supply the same paths used at launch. On V1 the native bridge emits bounded local health records even when ROS cannot reach the board.
+
+```sh
+openmower --config /new/config/mower_params.yaml --data-dir /new/data doctor
+openmower --config /new/config/mower_params.yaml --data-dir /new/data support
+openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry get
+openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry preview FULL
+```
+
+Sharing defaults to `NONE`. LOW requires anonymous aggregate reporting. FULL can include local map geometry and mowing traces, structured events and coarse time offsets. Removing the GPS datum does not make the shape of a garden anonymous. Inspect the exact preview before confirming. Project uploads require a separately provisioned operator transport and consent. The repository and CI use synthetic data and private test endpoints. Local diagnosis and mowing work with sharing off. See the [telemetry design, retention and current deployment support](src/openmower_diagnostics/README.md).

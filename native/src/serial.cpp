@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -11,6 +12,7 @@
 
 #include <boost/crc.hpp>
 #include <charconv>
+#include <memory>
 #include <stdexcept>
 
 #include "COBS.h"
@@ -41,9 +43,22 @@ uint16_t checksum(Bytes bytes) {
 }
 }  // namespace
 
-SerialPort::SerialPort(std::string path, unsigned baudrate)
+SerialPort::SerialPort(std::string path, unsigned baudrate, bool allow_tcp)
     : path_(std::move(path)), baudrate_(baudrate), tcp_(path_.starts_with("tcp://")) {
-  if (!tcp_) speed(baudrate_);
+  if (!tcp_) { speed(baudrate_); return; }
+  if (!allow_tcp) throw std::invalid_argument("TCP endpoints are supported only for GPS");
+  const auto separator = path_.rfind(':');
+  if (separator <= 6 || separator + 1 == path_.size()) throw std::invalid_argument("expected tcp://hostname:port");
+  tcp_host_ = path_.substr(6, separator - 6);
+  tcp_port_ = path_.substr(separator + 1);
+  unsigned port{};
+  const char* end = tcp_port_.data() + tcp_port_.size();
+  const auto [parsed, error] = std::from_chars(tcp_port_.data(), end, port);
+  if (error != std::errc{} || parsed != end || port == 0 || port > 65535) throw std::invalid_argument("invalid GPS TCP port");
+  if (tcp_host_.starts_with('[') && tcp_host_.ends_with(']')) tcp_host_ = tcp_host_.substr(1, tcp_host_.size() - 2);
+  if (tcp_host_.empty() || tcp_host_.find_first_of(" /[]?#") != std::string::npos) {
+    throw std::invalid_argument("invalid GPS TCP hostname");
+  }
 }
 
 SerialPort::~SerialPort() { disconnect(); }
@@ -62,31 +77,31 @@ bool SerialPort::connect(Clock::time_point now) {
       return false;
     }
     connecting_ = false;
+    error_ = 0;
     ++generation_;
     return true;
   }
   if (path_.empty() || now < retry_) return false;
   retry_ = now + 1s;
   if (tcp_) {
-    const auto separator = path_.rfind(':');
-    if (separator <= 6) { error_ = EINVAL; return false; }
-    const char* end = path_.data() + path_.size();
-    unsigned port{};
-    const auto [parsed, error] = std::from_chars(path_.data() + separator + 1, end, port);
-    sockaddr_in peer{};
-    peer.sin_family = AF_INET;
-    if (error != std::errc{} || parsed != end || port == 0 || port > 65535 ||
-        ::inet_pton(AF_INET, path_.substr(6, separator - 6).c_str(), &peer.sin_addr) != 1) {
-      error_ = EINVAL;
-      return false;
-    }
-    peer.sin_port = htons(port);
-    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd_ >= 0 && ::connect(fd_, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    addrinfo* resolved = nullptr;
+    const int lookup = ::getaddrinfo(tcp_host_.c_str(), tcp_port_.c_str(), &hints, &resolved);
+    if (lookup != 0) { error_ = lookup == EAI_SYSTEM ? errno : EHOSTUNREACH; return false; }
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(resolved, ::freeaddrinfo);
+    std::vector<const addrinfo*> candidates;
+    for (auto* address = resolved; address; address = address->ai_next) candidates.push_back(address);
+    for (size_t attempts = 0; attempts < candidates.size(); ++attempts) {
+      const auto* address = candidates[next_address_++ % candidates.size()];
+      fd_ = ::socket(address->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (fd_ < 0) continue;
+      if (::connect(fd_, address->ai_addr, address->ai_addrlen) == 0) break;
       if (errno == EINPROGRESS) { connecting_ = true; return false; }
       error_ = errno;
       disconnect();
-      return false;
     }
   } else {
     fd_ = ::open(path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);

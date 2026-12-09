@@ -77,12 +77,12 @@ class Emergency final : public EmergencyServiceBase {
         if (mask & (LL_EMERGENCY_BIT_CU_STOP1 | LL_EMERGENCY_BIT_CU_STOP2)) reason |= EmergencyReason::STOP;
         if (mask & (LL_EMERGENCY_BIT_CU_LIFT | LL_EMERGENCY_BIT_CU_LIFTX)) reason |= EmergencyReason::LIFT;
         if (mask & (LL_EMERGENCY_BIT_CU_BUMP | LL_EMERGENCY_BIT_CU_RBUMP)) reason |= EmergencyReason::COLLISION;
-        if (mask & 0x80) reason |= EmergencyReason::TIMEOUT_INPUTS;
+        if (mask & 0x80) reason |= 0x8000;
       } else {
         if (mask & LL_EMERGENCY_BIT_STOP) reason |= EmergencyReason::STOP;
         if (mask & LL_EMERGENCY_BIT_LIFT) reason |= EmergencyReason::LIFT;
         if (mask & ~(LL_EMERGENCY_BIT_LATCH | LL_EMERGENCY_BIT_STOP | LL_EMERGENCY_BIT_LIFT)) {
-          reason |= EmergencyReason::TIMEOUT_INPUTS;
+          reason |= 0x8000;
         }
       }
     }
@@ -232,40 +232,57 @@ class Panel final : public HighLevelServiceBase {
   void OnGpsQualityChanged(const float& quality) override { hw_.panel(mode_, quality); }
   void sample() {
     const auto s = hw_.snapshot();
-    if (s.ui_time == last_ || !s.board_ready || !fresh(s.ui_time, 250ms)) return;
-    last_ = s.ui_time;
-    std::string_view command;
-    switch (s.ui.button_id) {
-      case 2: command = "Dock"; break;
-      case 3: command = "StartMowing"; break;
-      case 4: command = "S1"; break;
-      case 5: command = s.ui.press_duration == 2 ? "DeleteMaps" : "S2"; break;
-      case 6: if (s.ui.press_duration == 2) command = "AcknowledgeEmergency"; break;
+    const auto events = hw_.take_panel_events();
+    if (!s.board_ready) return;
+    for (const auto& event : events) {
+      if (!fresh(event.received, 250ms) || event.wire.press_duration > 2) continue;
+      std::string_view command;
+      switch (event.wire.button_id) {
+        case 2: command = "v1/home"; break;
+        case 3: command = "v1/start"; break;
+        case 4: command = "v1/s1"; break;
+        case 5: command = event.wire.press_duration == 2 ? "v1/delete_maps" : "v1/s2"; break;
+        case 6: if (event.wire.press_duration == 2) command = "v1/reset_emergency"; break;
+      }
+      if (!command.empty()) SendAction(command.data(), command.size());
     }
-    if (!command.empty()) SendAction(command.data(), command.size());
   }
   Hardware& hw_;
   uint8_t mode_{};
-  Clock::time_point last_{};
   ServiceSchedule schedule_{*this, 20'000, XBOT_FUNCTION_FOR_METHOD(Panel, &Panel::sample, this)};
 };
 
 class Gps final : public GpsServiceBase {
  public:
-  explicit Gps(const Config& config)
-      : GpsServiceBase(service_ids::GPS), receiver_(config.gps_port, config.gps_baudrate) {}
+  explicit Gps(Hardware& hardware)
+      : GpsServiceBase(service_ids::GPS), hardware_(hardware),
+        receiver_(hardware.config().gps_port, hardware.config().gps_baudrate, true) {}
 
  private:
   void OnRTCMChanged(const uint8_t* bytes, uint32_t length) override {
     if (length && length <= 255) receiver_.write({bytes, length});
   }
   void sample() {
-    if (!receiver_.connect(Clock::now())) return;
+    const auto now = Clock::now();
+    if (!receiver_.connect(now)) return;
     if (generation_ != receiver_.generation()) {
       generation_ = receiver_.generation();
       decoder_.reset();
+      wheels_at_ = now;
     }
-    if (auto fix = decoder_.consume(receiver_.read())) {
+    const auto& config = hardware_.config();
+    if (config.gps_wheel_aiding && Protocol.value == ProtocolType::UBX) {
+      const auto state = hardware_.snapshot();
+      if (state.motion_time > wheels_at_ && now - wheels_at_ >= 90ms && fresh(state.motion_time, config.esc_timeout)) {
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        receiver_.write(ubx_wheel_ticks(static_cast<uint32_t>(timestamp), state.ticks[0] / config.gps_wheel_tick_divisor,
+            state.left.reverse != config.left.reverse, state.ticks[1] / config.gps_wheel_tick_divisor,
+            state.right.reverse != config.right.reverse));
+        wheels_at_ = state.motion_time;
+      }
+    }
+    if (auto fix = decoder_.consume(receiver_.read(), now)) {
       StartTransaction();
       SendPosition(fix->position.data(), fix->position.size());
       SendPositionHorizontalAccuracy(fix->horizontal_accuracy);
@@ -278,8 +295,10 @@ class Gps final : public GpsServiceBase {
       CommitTransaction();
     }
   }
+  Hardware& hardware_;
   SerialPort receiver_;
   GpsFrames decoder_;
+  Clock::time_point wheels_at_{};
   unsigned generation_{};
   ServiceSchedule schedule_{*this, 10'000, XBOT_FUNCTION_FOR_METHOD(Gps, &Gps::sample, this)};
 };
@@ -293,7 +312,7 @@ bool start_bridge(Hardware& hw) {
   // The runtime has no Stop API. These services live until the process exits.
   return (new Meta(hw))->start() && (new Emergency(hw))->start() && (new Drive(hw))->start() &&
       (new Mower(hw))->start() && (new Power(hw))->start() && (new Imu(hw))->start() &&
-      (new Panel(hw))->start() && (hw.config().gps_port.empty() || (new Gps(hw.config()))->start()) &&
+      (new Panel(hw))->start() && (hw.config().gps_port.empty() || (new Gps(hw))->start()) &&
       service::Io::start(hw.config().bind_ip.c_str());
 }
 }  // namespace openmower::v1

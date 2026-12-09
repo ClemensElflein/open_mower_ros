@@ -2,6 +2,7 @@
 #include <cmath>
 #include <iomanip>
 #include <numbers>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 #include <type_traits>
 
 #include "openmower_mission/node.hpp"
+#include "openmower_mission/undock.hpp"
 
 namespace openmower_mission {
 namespace {
@@ -40,6 +42,7 @@ std::chrono::duration<double> seconds(double duration) {
 void MissionNode::tick() {
   const auto current = Clock::now();
   request_map();
+  poll_navigation();
   if (!recovery_action_.empty()) recover_goal();
   const auto c = conditions();
   if (state_ != State::Emergency && (!c.hardware_fresh || !c.emergency_clear) && current - started_ > 3s) {
@@ -85,29 +88,51 @@ void MissionNode::tick() {
     }
   }
 
-  if (hardware_fresh() && hardware_->rain) {
+  if (rain_mode_ != 0 && hardware_fresh() && hardware_->rain) {
     if (rain_started_ == Clock::time_point{}) rain_started_ = current;
     if (current - rain_started_ >= seconds(rain_debounce_seconds_)) {
       rain_hold_ = true;
-      dry_after_ = current + std::chrono::duration_cast<Clock::duration>(seconds(rain_delay_seconds_));
+      if (rain_mode_ == 2) {
+        dry_after_ = current + std::chrono::duration_cast<Clock::duration>(seconds(rain_delay_seconds_));
+      }
+      if (rain_mode_ == 3) auto_armed_ = resume_after_charge_ = false;
     }
   } else {
     rain_started_ = {};
     if (current >= dry_after_) rain_hold_ = false;
   }
 
+  if (manual_mowing_) {
+    const auto current_conditions = conditions();
+    if (!current_conditions.manual_input) {
+      stop_manual_mowing("MANUAL_INPUT_EXPIRED");
+    } else if (!current_conditions.hardware_fresh || !current_conditions.emergency_clear ||
+               !current_conditions.mower_enabled || !current_conditions.blade_feedback ||
+               !current_conditions.drive_ready || !current_conditions.position_ready ||
+               !current_conditions.heading_ready || current_conditions.dock_contact || current_conditions.rain_hold ||
+               current_conditions.power_hold || (manual_blade_confirmed_ && !blade_running())) {
+      stop_manual_mowing("MANUAL_MOWING_INTERLOCK");
+    } else if (blade_running()) {
+      manual_blade_confirmed_ = true;
+    } else if (current - manual_mowing_started_ > seconds(spinup_seconds_)) {
+      stop_manual_mowing("BLADE_SPINUP_TIMEOUT");
+    }
+  }
+
   const bool running = is_job_state(state_) || is_dock_state(state_);
   if (running && Clock::now() - map_observed_ > 5s) {
     pause("MAP_UNAVAILABLE", "The map service has not confirmed the current revision.");
+  } else if (goal_ && is_navigation_state(state_) && !c.navigation_ready) {
+    pause("NAVIGATION_NOT_READY", "The navigation lifecycle manager stopped reporting active nodes.");
   } else if (running && !c.drive_ready) {
     pause("DRIVE_NOT_READY", "The hardware reported that the drive is unavailable.");
   } else if (needs_global_fix(state_) && !(c.position_ready && c.heading_ready)) {
     pause("LOCALIZATION_NOT_READY", "The map pose or heading is stale or unavailable.");
   } else if ((state_ == State::DockApproach || state_ == State::Undocking) && !c.odometry_ready) {
     pause("LOCAL_ODOMETRY_STALE", "The local pose estimate is stale during docking or undocking.");
-  } else if (is_job_state(state_) && !test_ && !c.mower_enabled) {
+  } else if (is_job_state(state_) && !redocking_ && !test_ && !c.mower_enabled) {
     pause("MOWER_DISABLED", "Mowing was disabled while the job was active.");
-  } else if (is_job_state(state_) && (rain_hold_ || c.power_hold)) {
+  } else if (is_job_state(state_) && !redocking_ && (rain_hold_ || c.power_hold)) {
     auto_return_ = !test_;
     pause(rain_hold_ ? "RAIN_RETURN" : "CHARGE_OR_COOLING_RETURN",
           "The mowing job is paused and will wait for safe conditions.");
@@ -124,11 +149,27 @@ void MissionNode::tick() {
       recording_->type != "dock" && recording_->samples.size() < 5000 && conditions().position_ready) {
     record_sample();
   }
-  if ((state_ == State::Ready || state_ == State::Docked) && hardware_fresh()) {
-    if (state_ == State::Ready && hardware_->dock_contact)
+  if (hardware_fresh()) {
+    if (state_ == State::Ready && hardware_->dock_contact) {
       advance(Event::DockDetected, "DOCK_CONTACT", {});
-    else if (state_ == State::Docked && !hardware_->dock_contact)
-      advance(Event::DockLost, "DOCK_CONTACT_LOST", {});
+    } else if (state_ == State::Docked) {
+      if (hardware_->dock_contact) {
+        dock_lost_since_ = {};
+      } else {
+        if (dock_lost_since_ == Clock::time_point{}) dock_lost_since_ = current;
+        const auto ready = conditions();
+        if (redock_armed_ && current - dock_lost_since_ < 500ms) {
+          // A single missed contact sample does not authorize another maneuver.
+        } else if (redock_armed_ && ready.emergency_clear && ready.drive_ready && ready.odometry_ready &&
+                   ready.has_dock && ready.goal_idle && ready.storage_ok) {
+          redocking_ = true;
+          dock_retries_ = 0;
+          advance(Event::Redock, "REDOCK_AUTHORIZED", "Qualified charging contact was lost.");
+        } else {
+          advance(Event::DockLost, "DOCK_CONTACT_LOST", {});
+        }
+      }
+    }
   }
   publish_dock_reference();
   publish_outputs();
@@ -179,18 +220,26 @@ void MissionNode::tick_run() {
   const auto index = test_ ? test_segment_ : checkpoint_.segment;
   switch (state_) {
     case State::Undocking:
-      if (!reverse_undock_ && !perimeter_undock_) {
+      if (Clock::now() - entered_ < seconds(undock_wait_seconds_)) break;
+      if (!reverse_undock_ && (!perimeter_undock_ || redocking_)) {
         pause("UNDOCK_REVERSE_UNSUPPORTED", "This model configuration does not permit reversing.");
       } else if (!map_.dock() || !pose_ || !aligned(pose_->pose.pose, map_.dock()->station, endpoint_tolerance_)) {
         pause("UNDOCK_POSE_UNVERIFIED", "The robot pose is too far from the recorded charging pose.");
       } else {
-        start_follow(dock_path(true), dock_controller_, false);
+        start_follow(undock_path(), dock_controller_, false);
       }
       break;
     case State::Acquire:
       if (c.position_ready && c.heading_ready && !c.dock_contact) {
-        advance(Event::PoseAcquired, "LOCALIZATION_ACQUIRED", {});
-      } else if (Clock::now() - entered_ > 15s) {
+        const auto current = Clock::now();
+        if (acquisition_since_ == Clock::time_point{}) acquisition_since_ = current;
+        if (current - acquisition_since_ >= seconds(gps_convergence_seconds_)) {
+          advance(Event::PoseAcquired, "LOCALIZATION_ACQUIRED", {});
+        }
+      } else {
+        acquisition_since_ = {};
+      }
+      if (state_ == State::Acquire && Clock::now() - entered_ > seconds(15. + gps_convergence_seconds_)) {
         pause("UNDOCK_LOCALIZATION_TIMEOUT", "No usable field pose was acquired after undocking.");
       }
       break;
@@ -229,11 +278,17 @@ void MissionNode::tick_run() {
       else
         pause("NO_DOCK", "A docking station is required.");
       break;
-    case State::DockApproach: start_follow(dock_path(false), dock_controller_, false); break;
+    case State::DockApproach:
+      if (Clock::now() - entered_ >= seconds(dock_wait_seconds_)) {
+        start_follow(dock_path(), dock_controller_, false);
+      }
+      break;
     case State::DockSettle:
       if (c.dock_contact && hardware_->charging) {
         if (!first_charge_stamp_) first_charge_stamp_ = rclcpp::Time(hardware_->header.stamp);
         if ((rclcpp::Time(hardware_->header.stamp) - *first_charge_stamp_).seconds() >= settle_seconds_) {
+          redock_armed_ = redock_enabled_ && !redocking_;
+          redocking_ = false;
           advance(Event::Settled, "DOCK_CHARGING_CONFIRMED", {});
         }
       } else {
@@ -251,10 +306,15 @@ template <typename Action>
 bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& client,
                        const typename Action::Goal& request, const std::string& action, double timeout) {
   if (goal_ || !recovery_action_.empty()) throw std::logic_error("Attempted to replace a live action goal");
-  if (!client->action_server_is_ready()) {
-    pause("ACTION_SERVER_UNAVAILABLE", action + " is unavailable.");
+  if (!client->action_server_is_ready() || (!std::is_same_v<Action, Coverage> && !navigation_ready())) {
+    const auto current = Clock::now();
+    if (action_wait_since_ == Clock::time_point{}) action_wait_since_ = current;
+    if (current - action_wait_since_ > seconds(action_ready_timeout_)) {
+      pause("ACTION_SERVER_UNAVAILABLE", action + " did not become ready before the deadline.");
+    }
     return false;
   }
+  action_wait_since_ = {};
   const auto token = ++goal_token_;
   const auto owner = state_;
   goal_.emplace();
@@ -409,7 +469,10 @@ void MissionNode::recover_goal() {
       checkpoint_.pending_action.clear();
       if (persist()) {
         recovery_action_.clear();
-        transition_to(state_, "PREVIOUS_ACTION_IDLE", "The server confirmed that the previous goal is inactive.");
+        if (state_ != State::Emergency)
+          transition_to(state_, "PREVIOUS_ACTION_IDLE", "The server confirmed that the previous goal is inactive.");
+        else
+          publish_state(false);
       }
     }
   });
@@ -433,7 +496,10 @@ void MissionNode::check_recovery_status(const GoalStatus& status) {
     checkpoint_.pending_action.clear();
     if (persist()) {
       recovery_action_.clear();
-      transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal is terminal.");
+      if (state_ != State::Emergency)
+        transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal is terminal.");
+      else
+        publish_state(false);
     }
   }
 }
@@ -465,8 +531,8 @@ void MissionNode::start_follow(nav_msgs::msg::Path path, const std::string& cont
   path.header.stamp = now();
   for (auto& pose : path.poses) pose.header = path.header;
   request.path = std::move(path);
-  const bool perimeter =
-      perimeter_signal_ != 0 && (state_ == State::DockApproach || (state_ == State::Undocking && perimeter_undock_));
+  const bool perimeter = perimeter_signal_ != 0 && (state_ == State::DockApproach ||
+                                                    (state_ == State::Undocking && perimeter_undock_ && !redocking_));
   if (perimeter) {
     const auto mode = state_ == State::Undocking ? "perimeter_undock:" : "perimeter_dock:";
     request.controller_id = mode + std::to_string(perimeter_signal_);
@@ -480,11 +546,11 @@ void MissionNode::start_follow(nav_msgs::msg::Path path, const std::string& cont
   send<Follow>(follow_client_, request, follow_action_, dock ? 45 : 600);
 }
 
-nav_msgs::msg::Path MissionNode::dock_path(bool reverse) const {
+nav_msgs::msg::Path MissionNode::dock_path() const {
   if (!map_.dock()) throw std::logic_error("No docking station configured");
   const auto& dock = *map_.dock();
-  const auto& start = reverse ? dock.station : dock.approach;
-  const auto& end = reverse ? dock.approach : dock.station;
+  const auto& start = dock.approach;
+  const auto& end = dock.station;
   const auto length = distance(point(start), point(end));
   if (length > 8.0) throw std::invalid_argument("Dock ingress is longer than eight metres.");
   nav_msgs::msg::Path path;
@@ -498,6 +564,38 @@ nav_msgs::msg::Path MissionNode::dock_path(bool reverse) const {
     stamped.pose.position.y += ratio * (end.position.y - start.position.y);
     path.poses.push_back(stamped);
   }
+  return path;
+}
+
+nav_msgs::msg::Path MissionNode::undock_path() {
+  const auto& dock = map_.dock().value();
+  const auto& actual = pose_->pose.pose;
+  const auto approach_distance = distance(point(dock.station), point(dock.approach));
+  const auto distance = redocking_ || undock_distance_ < 0 ? approach_distance : undock_distance_;
+  const bool perimeter_exit = perimeter_undock_ && !redocking_;
+  if (perimeter_exit && (distance <= 0.5 || distance > 8.0)) {
+    throw std::invalid_argument("Perimeter exit distance must be in (0.5, 8] metres.");
+  }
+  double angle = undock_angle_;
+  if (!fixed_undock_angle_ && !redocking_ && !perimeter_exit) {
+    static std::mt19937 generator(std::random_device{}());
+    angle = std::uniform_real_distribution<double>(-std::abs(angle), std::abs(angle))(generator);
+  }
+  const auto angled_distance = redocking_ || perimeter_exit ? 0. : undock_angled_distance_;
+  const auto samples =
+      undock_trajectory({point(actual), yaw(actual)}, distance, angled_distance, angle, curved_undock_);
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (const auto& sample : samples) {
+    geometry_msgs::msg::PoseStamped stamped;
+    stamped.pose = actual;
+    stamped.pose.position.x = sample.position.x;
+    stamped.pose.position.y = sample.position.y;
+    set_yaw(stamped.pose, sample.heading);
+    path.poses.push_back(stamped);
+  }
+  undock_start_ = path.poses.front().pose;
+  undock_end_ = path.poses.back().pose;
   return path;
 }
 
@@ -519,18 +617,20 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
   }
   const auto index = test_ ? test_segment_ : checkpoint_.segment;
   switch (owner) {
-    case State::Undocking:
-      if (!map_.dock() ||
-          (perimeter_undock_
-               ? !hardware_fresh() || hardware_->dock_contact ||
-                     distance(point(pose_->pose.pose), point(map_.dock()->station)) <
-                         distance(point(map_.dock()->approach), point(map_.dock()->station)) - endpoint_tolerance_
-               : !aligned(pose_->pose.pose, map_.dock()->approach, endpoint_tolerance_))) {
-        pause("UNDOCK_ENDPOINT_UNVERIFIED", "A fresh pose did not confirm the intended dock exit.");
-      } else {
+    case State::Undocking: {
+      const bool ended = conditions().odometry_ready && hardware_fresh() && !hardware_->dock_contact && undock_start_ &&
+                         undock_end_ &&
+                         (perimeter_undock_ && !redocking_
+                              ? distance(point(pose_->pose.pose), point(*undock_start_)) >=
+                                    distance(point(*undock_end_), point(*undock_start_)) - endpoint_tolerance_
+                              : aligned(pose_->pose.pose, *undock_end_, endpoint_tolerance_));
+      if (ended) {
         advance(Event::Undocked, "UNDOCKED", {});
+      } else {
+        pause("UNDOCK_ENDPOINT_UNVERIFIED", "A fresh pose did not confirm the intended dock exit.");
       }
       break;
+    }
     case State::DockTransit:
       if (!map_.dock() || !aligned(pose_->pose.pose, map_.dock()->approach, endpoint_tolerance_)) {
         dock_failed("The approach pose or alignment was not independently confirmed.");
@@ -624,7 +724,8 @@ void MissionNode::request_plan() {
     pause("MAP_REVISION_CHANGED", "Review the map and explicitly restart the area.");
     return;
   }
-  coverage_request_ = map_.coverage(area, coverage_settings_, test_ ? 0.0 : checkpoint_.angle_offset);
+  coverage_request_ =
+      map_.coverage(area, coverage_settings_, test_ ? 0.0 : checkpoint_.angle_offset, mow_angle_absolute_);
   coverage_request_->header.stamp = now();
   send<Coverage>(coverage_client_, *coverage_request_, coverage_action_, 90);
 }
@@ -779,6 +880,7 @@ void MissionNode::finish_segment() {
   checkpoint_.confirmed = 0;
   Event event = Event::NextSegment;
   std::string reason = "NEXT_SEGMENT";
+  std::string completed_job_id;
   if (++checkpoint_.segment < segments_.size()) {
     const auto& next = segments_[checkpoint_.segment];
     checkpoint_.segment_id = next.id;
@@ -793,6 +895,7 @@ void MissionNode::finish_segment() {
       reason = "NEXT_AREA";
     } else {
       reason = checkpoint_.skipped ? "JOB_FINISHED_WITH_SKIPS" : "JOB_VERIFIED_COMPLETE";
+      completed_job_id = checkpoint_.job_id;
       if (!checkpoint_.skipped) {
         checkpoint_.angle_offset =
             std::remainder(checkpoint_.angle_offset + mow_angle_increment_, 2 * std::numbers::pi);
@@ -808,7 +911,7 @@ void MissionNode::finish_segment() {
     pause("CHECKPOINT_UNAVAILABLE", "Could not record completed progress.");
     return;
   }
-  advance(event, reason, {});
+  advance(event, reason, {}, completed_job_id);
   if (event != Event::NextSegment) {
     segments_.clear();
     publish_plan({});

@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import math
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,12 +16,13 @@ from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import ActuatorCommand, CoverageSegment, HardwareStatus, LocalizationStatus, MissionState
 from openmower_interfaces.srv import AcknowledgeEmergency, GetMap, MissionCommand
 import rclpy
-from rclpy.action import ActionServer, CancelResponse
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from std_msgs.msg import Bool
+from std_srvs.srv import Trigger
 
 
 def until(predicate, description, timeout=15):
@@ -46,11 +49,18 @@ class Fixture(Node):
         self.events = []
         self.feedback_available = True
         self.gnss_enabled = True
+        self.navigation_active = False
         self.emergency_active = True
         self.emergency_latched = True
         self.cut_starts = []
         self.enabled_blade_count = 0
         self.enabled_drive_count = 0
+        self.manual_request = None
+        self.allow_follow = threading.Event()
+        self.follow_request_arrived = threading.Event()
+        self.block_follow = False
+        self.release_unrelated = threading.Event()
+        self.cancelled_uuids = []
         group = ReentrantCallbackGroup()
         self.io = (
             self.create_subscription(ActuatorCommand, "hardware/command", self.receive, 10),
@@ -64,26 +74,51 @@ class Fixture(Node):
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, "localization/pose", qos_profile_sensor_data)
         self.velocity_pub = self.create_publisher(TwistStamped, "cmd_vel", qos_profile_sensor_data)
         self.command_client = self.create_client(MissionCommand, "mission/command")
+        self.follow_client = ActionClient(self, FollowPath, "follow_path", callback_group=group)
+        self.manual_pub = self.create_publisher(TwistStamped, "cmd_vel_manual", qos_profile_sensor_data)
         self.fixture_services = (
+            self.create_service(Trigger, "lifecycle_manager_navigation/is_active", self.nav_ready, callback_group=group),
             self.create_service(GetMap, "map/get", self.get_map, callback_group=group),
             self.create_service(AcknowledgeEmergency, "hardware/acknowledge", self.acknowledge, callback_group=group),
         )
         self.servers = [
             ActionServer(self, kind, name, execute, callback_group=group,
-                         cancel_callback=lambda _: CancelResponse.ACCEPT)
+                         goal_callback=self.follow_goal if kind is FollowPath else None,
+                         cancel_callback=self.cancel_goal)
             for kind, name, execute in (
                 (NavigateToPose, "navigate_to_pose", self.navigate),
                 (FollowPath, "follow_path", self.follow),
                 (PlanCoverage, "coverage/plan", self.coverage),
             )
         ]
-        self.timer = self.create_timer(0.025, self.plant)
+        # A blocked test action response must not stall the independent firmware
+        # or its watchdog while the mission process is killed and restarted.
+        self.finish_plant = threading.Event()
+
+    def run_plant(self):
+        while not self.finish_plant.wait(.025):
+            self.plant()
+
+    def cancel_goal(self, goal):
+        self.cancelled_uuids.append(bytes(goal.goal_id.uuid).hex())
+        return CancelResponse.ACCEPT
+
+    def follow_goal(self, goal):
+        if self.block_follow and goal.controller_id == "FollowPath":
+            self.follow_request_arrived.set()
+            if not self.allow_follow.wait(timeout=10):
+                return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
 
     def receive(self, message):
         self.output = message
         self.command_received = time.monotonic()
         self.enabled_blade_count += message.enable_blade
         self.enabled_drive_count += message.enable_drive
+
+    def nav_ready(self, _, response):
+        response.success = self.navigation_active
+        return response
 
     def set_gnss(self, message):
         self.gnss_enabled = message.data
@@ -122,6 +157,8 @@ class Fixture(Node):
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact)
         hardware.header.stamp = pose.header.stamp
         self.hardware_pub.publish(hardware)
+        if self.manual_request is not None:
+            self.velocity(self.manual_request, manual=True)
 
     def get_map(self, _request, reply):
         reply.success = True
@@ -155,6 +192,13 @@ class Fixture(Node):
         return self.drive(goal, [goal.request.pose.pose.position.x], NavigateToPose)
 
     def follow(self, goal):
+        if goal.request.controller_id == "fixture_unrelated":
+            self.release_unrelated.wait(timeout=15)
+            if goal.is_cancel_requested:
+                goal.canceled()
+            else:
+                goal.succeed()
+            return FollowPath.Result()
         samples = [pose.pose.position.x for pose in goal.request.path.poses]
         if goal.request.goal_checker_id == "cut_goal_checker":
             self.cut_starts.append(samples[0])
@@ -192,12 +236,12 @@ class Fixture(Node):
         goal.abort()
         return action.Result(error_msg="fixture drive timed out")
 
-    def velocity(self, speed):
+    def velocity(self, speed, manual=False):
         cmd = TwistStamped()
         cmd.header.frame_id = "base_link"
         cmd.header.stamp = self.get_clock().now().to_msg()
         cmd.twist.linear.x = speed
-        self.velocity_pub.publish(cmd)
+        (self.manual_pub if manual else self.velocity_pub).publish(cmd)
 
     def send(self, command, request_id):
         request = MissionCommand.Request(command=command, request_id=request_id)
@@ -223,7 +267,8 @@ def stop(process):
 def scenario(fixture, executable, chart, directory):
     checkpoint = str(directory / "job.checkpoint")
     command = [executable, "--ros-args", "-p", f"checkpoint_path:={checkpoint}", "-p", f"chart_path:={chart}",
-               "-p", "publish_yasmin_viewer:=false", "-p", "dock_settle_seconds:=0.20", "-p", "enable_mower:=true"]
+               "-p", "publish_yasmin_viewer:=false", "-p", "dock_settle_seconds:=0.20", "-p", "enable_mower:=true",
+               "-p", "mow_angle_increment_degrees:=15.0"]
     process = subprocess.Popen(command)
     try:
         until(fixture.command_client.service_is_ready, "mission services")
@@ -232,6 +277,10 @@ def scenario(fixture, executable, chart, directory):
         fixture.emergency_active = False
         fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "cause clear")
         assert fixture.send("AcknowledgeEmergency", "acknowledgement").accepted
+        fixture.await_state(lambda value: value.state == "Docked", "acknowledged, inhibited")
+        blocked = fixture.send("StartMowing", "nav2-inactive")
+        assert not blocked.accepted and blocked.reason_code == "NAVIGATION_NOT_READY", blocked
+        fixture.navigation_active = True
         fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
                             "acknowledged, inhibited, ready")
         for _ in range(10):
@@ -264,7 +313,12 @@ def scenario(fixture, executable, chart, directory):
         fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
                             "verified cut, return and charging")
         assert fixture.cut_starts == [-0.25, 0.0], fixture.cut_starts
-        assert any(event.reason_code == "JOB_VERIFIED_COMPLETE" for event in fixture.events)
+        completion = until(lambda: next((event for event in fixture.events
+                                         if event.reason_code == "JOB_VERIFIED_COMPLETE"), None),
+                           "completed-job event")
+        assert completion.job_id == original.job_id
+        assert not fixture.state.job_id
+        assert math.isclose(fixture.state.angle_offset_radians, math.pi / 12)
 
         fixture.feedback_available = False
         fixture.await_state(lambda value: "StartMowing" not in value.allowed_commands, "blade unavailable")
@@ -284,16 +338,57 @@ def scenario(fixture, executable, chart, directory):
                             "dock after terminal cancellation")
         assert any(event.reason_code == "DOCK_REQUESTED" for event in fixture.events)
 
+        foreign = fixture.follow_client.send_goal_async(FollowPath.Goal(controller_id="fixture_unrelated"))
+        until(foreign.done, "unrelated follow goal accepted")
+        unrelated = foreign.result()
+        assert unrelated.accepted
+        unrelated_uuid = bytes(unrelated.goal_id.uuid).hex()
+        unrelated_result = unrelated.get_result_async()
+
+        fixture.block_follow = True
         assert fixture.send("StartNavigationTest", "interrupted-blade-off-test").accepted
-        fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
-                            "live follow action before process restart")
+        assert fixture.follow_request_arrived.wait(timeout=15), "follow goal never reached the action server"
+        pending = re.search(r'"follow_path:([0-9a-f]{32})"', Path(checkpoint).read_text())
+        assert pending, "follow goal reached the server before its UUID was committed"
+        lost_uuid = pending.group(1)
         previous_session = fixture.state.session_id
-        stop(process)
+        process.kill()
+        process.wait(timeout=6)
+        fixture.allow_follow.set()
         process = subprocess.Popen(command)
         fixture.await_state(lambda value: value.session_id != previous_session and value.state == "Paused"
                             and value.reason_code == "PREVIOUS_ACTION_IDLE", "restored action cancellation")
+        assert lost_uuid in fixture.cancelled_uuids
+        assert unrelated_uuid not in fixture.cancelled_uuids and not unrelated_result.done()
+        fixture.release_unrelated.set()
         assert fixture.enabled_blade_count == blades
+
+        fixture.feedback_available = True
+        assert fixture.send("StartRecording", "record").accepted
+        recording = fixture.await_state(lambda value: value.state == "Recording", "recording snapshot")
+        assert math.isclose(recording.angle_offset_radians, math.pi / 12)
+        assert not fixture.send("StartManualMowing", "no-input").accepted
+        fixture.manual_request = 0.0
+        time.sleep(0.10)
+        fixture.manual_request = 0.15
+        fixture.await_state(lambda value: "StartManualMowing" in value.allowed_commands, "fresh manual input")
+        assert fixture.send("StartManualMowing", "manual-start").accepted
+        fixture.await_state(lambda value: value.substate == "ManualMowing" and fixture.output.enable_blade,
+                            "manual blade confirmed")
+        fixture.manual_request = 0.0
+        fixture.await_state(lambda value: value.reason_code == "MANUAL_INPUT_RELEASED"
+                            and not fixture.output.enable_blade, "neutral disables manual blade")
+        blades = fixture.enabled_blade_count
+        fixture.manual_request = 0.15
+        time.sleep(0.25)
+        assert not fixture.output.enable_blade and fixture.enabled_blade_count == blades
+        assert fixture.send("StartManualMowing", "manual-restart").accepted
+        until(lambda: fixture.output.enable_blade, "separately restarted blade")
+        assert fixture.send("StopManualMowing", "manual-stop").accepted
+        until(lambda: not fixture.output.enable_blade, "explicit blade stop")
     finally:
+        fixture.allow_follow.set()
+        fixture.release_unrelated.set()
         if process.poll() is None:
             stop(process)
 
@@ -308,11 +403,15 @@ def main():
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(fixture)
     worker = threading.Thread(target=executor.spin)
+    firmware = threading.Thread(target=fixture.run_plant)
     worker.start()
+    firmware.start()
     try:
         with tempfile.TemporaryDirectory() as directory:
             scenario(fixture, args.executable, args.chart, Path(directory))
     finally:
+        fixture.finish_plant.set()
+        firmware.join(timeout=3)
         executor.shutdown()
         worker.join(timeout=5)
         fixture.destroy_node()

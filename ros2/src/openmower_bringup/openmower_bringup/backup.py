@@ -17,7 +17,7 @@ def _files(roots):
         if not root.is_dir():
             raise ConfigError(f"Missing {name} directory")
         for path in sorted(root.rglob('*')):
-            if name == 'data' and path.relative_to(root).parts[0] == 'run':
+            if name == 'data' and path.relative_to(root).parts[0] in ('run', 'hardware-emergency'):
                 continue
             if path.is_symlink():
                 raise ConfigError(f"{name} contains a symlink. Back up its target explicitly.")

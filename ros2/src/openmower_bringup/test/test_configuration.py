@@ -76,3 +76,66 @@ def test_private_backup_restores_both_trees_without_replacing_live_data(tmp_path
     with pytest.raises(ConfigError):
         restore(archive, tmp_path / 'bad')
     assert not (tmp_path / 'bad').exists()
+
+
+def test_runtime_keeps_current_trip_and_privacy_through_restore(tmp_path, monkeypatch):
+    from openmower_bringup.runtime import runtime
+    cfg_dir = tmp_path / 'old-config'
+    data = tmp_path / 'old-data'
+    cfg_dir.mkdir()
+    data.mkdir()
+    (cfg_dir / 'mower_params.yaml').write_text('mower_logic: {tool_width: 0.33, rain_mode: 3}\n')
+    cfg = import_legacy(cfg_dir, 'Sabo', 'v2', 'custom', stock(tmp_path))
+    safety = tmp_path / 'system-safety'
+    safety.mkdir()
+    monkeypatch.setenv('OPENMOWER_SAFETY_DIR', str(safety))
+    p = runtime(cfg, data)
+    assert p['mission']['cut_width'] == p['mission']['mowing_distance'] == .33
+    assert p['mission']['rain_mode'] == 3
+    assert p['mower_comms']['charge_current'] == 2.5
+    assert p['mower_comms']['motor_cold_temperature'] < p['mower_comms']['motor_hot_temperature']
+    archive = tmp_path / 'before-trip.zip'
+    backup(cfg_dir, data, archive)
+    physical_latch = Path(p['mower_comms']['emergency_latch_file'])
+    physical_latch.touch()
+    fresh = tmp_path / 'after-restore'
+    restore(archive, fresh)
+    cfg['telemetry'] = ['unrecognized']
+    restored = runtime(cfg, fresh / 'data')
+    assert Path(restored['mower_comms']['emergency_latch_file']) == physical_latch
+    assert physical_latch.exists()
+    assert not restored['mower_comms']['commissioned']
+
+
+def test_v1_tcp_shell_import_and_retired_positioning(tmp_path):
+    shell = tmp_path / 'old.env'
+    shell.write_text('OM_GPS_DEVICE_TYPE=tcp\nOM_GPS_TCP_HOSTNAME=receiver.local\nOM_GPS_TCP_PORT=2102\n'
+                     'OM_WHEEL_DISTANCE_M=0.325\nOM_WHEEL_TICKS_PER_M=1600\n')
+    resource = stock(tmp_path)
+    cfg = import_legacy(tmp_path, 'YardForce500', 'v1', 'xesc_mini', resource, shell)
+    assert 'gps_port=tcp://receiver.local:2102' in native_bridge_settings(cfg)
+    shell.write_text('OM_USE_RELATIVE_POSITION=True\n')
+    with pytest.raises(ConfigError, match='RELPOSNED'):
+        import_legacy(tmp_path, 'YardForce500', 'v1', 'xesc_mini', resource, shell)
+
+
+def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
+    import json
+    from rosbags.rosbag1 import Writer
+    from rosbags.typesys import Stores, get_typestore, get_types_from_msg
+    from openmower_bringup.legacy_data import import_checkpoint
+    types = get_typestore(Stores.ROS1_NOETIC)
+    name = 'mower_logic/msg/CheckPoint'
+    schema = (REPO / 'src/mower_logic/msg/CheckPoint.msg').read_text()
+    types.register(get_types_from_msg(schema, name))
+    job = types.types[name]('synthetic-job', 1, 0, 7, 'unverifiable-old-pose-hash', 15.)
+    bag = tmp_path / 'checkpoint.bag'
+    with Writer(bag) as writer:
+        channel = writer.add_connection('checkpoint', name, typestore=types)
+        writer.write(channel, 100, types.serialize_ros1(job, name))
+    original = bag.read_bytes()
+    marker = import_checkpoint(tmp_path)
+    saved = json.loads(marker.read_text())
+    assert saved['verified'] is False and saved['job_id'] == job.job_id
+    assert saved['area_index'] == 0 and saved['path_index'] == 1 and saved['progress_index'] == 7
+    assert import_checkpoint(tmp_path) == marker and bag.read_bytes() == original

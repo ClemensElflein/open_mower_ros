@@ -1,0 +1,10 @@
+--- test_ntrip_client.cpp
++++ test_ntrip_client.cpp
+@@ -1014,5 +1014,6 @@
+   ASSERT_TRUE(waitForPredicate([&]()
+                                {
+                                  const std::vector<std::string> copied = copyStatuses(statuses, status_mutex);
+-                                 return containsStatus(copied, "RTCM data not received for");
++                                 return containsStatus(copied, "RTCM data not received for") &&
++                                        containsStatus(copied, "stream disconnected, backing off for");
+                                }));

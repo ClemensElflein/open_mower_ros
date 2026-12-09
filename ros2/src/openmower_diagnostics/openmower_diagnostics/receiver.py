@@ -11,7 +11,7 @@ import threading
 import time
 
 from .full import decode_report
-from .local import atomic_write
+from .local import atomic_write, read_limited
 from .privacy import FULL_RETENTION_DAYS, _https_address
 from .sender import CODEC, MAX_FRAME, OHTTP_REQUEST, OHTTP_RESPONSE, read_frame, write_frame
 

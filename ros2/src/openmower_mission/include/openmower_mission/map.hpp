@@ -30,7 +30,7 @@ class Map {
   const std::vector<std::string>& areas() const {
     return areas_;
   }
-  Coverage::Goal coverage(const std::string& area_id, Coverage::Goal settings, double angle) const;
+  Coverage::Goal coverage(const std::string& area_id, Coverage::Goal settings, double angle, bool absolute_angle) const;
   Json edit() const {
     return data_;
   }

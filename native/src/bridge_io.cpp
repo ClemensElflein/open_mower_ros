@@ -14,6 +14,8 @@
 #include <xbot/datatypes/ClaimPayload.hpp>
 
 #include "hardware.hpp"
+#include "command_wire.hpp"
+#include "service_ids.h"
 
 namespace {
 using xbot::datatypes::ClaimPayload;
@@ -38,6 +40,8 @@ void receive() {
   std::array<Sequence, xbot::config::max_service_count> claims{};
   uint16_t owner_port{};
   Clock::time_point owner_seen{};
+  CommandWireClock command_clock(hardware->config().client_ip == hardware->config().bind_ip ||
+      (hardware->config().client_ip.starts_with("127.") && hardware->config().bind_ip.starts_with("127.")));
   while (true) {
     sockaddr_in sender{};
     socklen_t address_size = sizeof(sender);
@@ -55,6 +59,7 @@ void receive() {
       hardware->invalidate();
       owner_port = 0;
       claims = {};
+      command_clock.clear();
     }
     auto& claim = claims[header.service_id];
     if (header.message_type == MessageType::CLAIM) {
@@ -62,7 +67,10 @@ void receive() {
       ClaimPayload request;
       std::memcpy(&request, data.data() + sizeof(header), sizeof(request));
       if (request.target_ip != ntohl(peer_ip) || request.target_port != port || request.heartbeat_micros == 0) continue;
-      if (claim.claimed) hardware->invalidate();
+      if (claim.claimed) {
+        hardware->invalidate();
+        command_clock.clear();
+      }
       owner_port = port;
       claim = {.claimed = true};
     } else {
@@ -70,6 +78,16 @@ void receive() {
       if (header.message_type == MessageType::DATA || header.message_type == MessageType::TRANSACTION) {
         const auto delta = static_cast<uint16_t>(header.sequence_no - claim.number);
         if (claim.initialized && (delta == 0 || delta > INT16_MAX)) continue;
+        if (header.service_id == xbot::service_ids::EMERGENCY && header.message_type == MessageType::DATA &&
+            header.arg2 == 0 && header.payload_size == 2 * sizeof(uint16_t) &&
+            !command_clock.heartbeat(header.timestamp, now)) continue;
+        if (header.service_id == xbot::service_ids::DIFF_DRIVE || header.service_id == xbot::service_ids::MOWER) {
+          const bool config_transaction = header.message_type == MessageType::TRANSACTION && header.arg1 == 1;
+          if (!config_transaction) {
+            const auto sent = command_clock.issued(header.timestamp, now);
+            if (!sent || !hardware->accepts_command(*sent)) continue;
+          }
+        }
         claim.number = header.sequence_no;
         claim.initialized = true;
       }

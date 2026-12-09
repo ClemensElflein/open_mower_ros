@@ -27,6 +27,7 @@ interrupted. Inspect the snapshot before issuing a new command.
 | `SampleRecording` | Captures a fresh map pose. For a dock, capture the approach first and then the charger pose. |
 | `RecordHole`, `RecordNavigationArea`, `RecordDock` | Finishes the current drawing and opens the specified recording. |
 | `SaveRecording`, `DiscardRecording` | Saves against the original map revision or drops the scratch recording. |
+| `StartManualMowing`, `StopManualMowing` | Enables or stops the blade during recording. Starting needs fresh manual motion input, a usable pose, measured blade feedback and clear interlocks. Neutral or expired input stops the blade and requires a separate start. |
 
 For a local command, use a unique request ID. The following requests a snapshot.
 
@@ -42,11 +43,24 @@ Scheduling requires sustained, fresh full-charge and cooling evidence.
 Process restart and emergency require a new motion command.
 
 Nav2's `navigate_to_pose` handles transit. `follow_path` handles validated
-coverage segments, straight reverse undock and straight dock ingress. The
+coverage segments, reverse undock and dock ingress. Production bringup waits
+for the Nav2 lifecycle manager to report all its nodes active. A standalone
+mock action fixture can set `require_nav2_lifecycle: false`. The
 default IDs match `openmower_navigation` on Lyrical. Calibrate the blade
 threshold, footprint clearance, tool width and tracking tolerances per mower.
 Enable reverse coverage only for a controller configured to reverse.
 `allow_reverse_undock` independently controls the reverse dock exit.
+`undock_distance` defaults to the measured dock-to-approach distance.
+`undock_angled_distance` adds a second reverse leg. It uses
+`undock_angle_degrees` as a fixed heading change by default. Setting
+`undock_fixed_angle: false` samples the angle symmetrically within that range.
+`undock_use_curve` selects a curved second leg. A wire-guided departure uses
+`undock_distance` as the minimum exit displacement.
+`undocking_waiting_time`, `gps_wait_time` and `docking_waiting_time`
+set stationary waits. `docking_redock` enables one guarded retry after
+losing contact following a completed dock in the current mission instance.
+`rain_mode` values 0–3 select ignore, return, return until dry, and return
+with automatic resume disarmed. Mode 2 uses `rain_delay_seconds`.
 The final dock/undock path waits until the localization status confirms GNSS
 corrections are gated and odometry is fresh. Recorded station poses preserve
 the legacy `position` and `heading` fields and add `approach_position`.
@@ -81,4 +95,6 @@ colcon test --packages-select openmower_mission --event-handlers console_direct+
 
 The ROS fixture exercises emergency acknowledgement, blade confirmation,
 undock, cut, pause, durable resume, return, charging and blade-off testing
-through real ROS interfaces and simulated feedback.
+through real ROS interfaces and simulated feedback. It also checks manual
+blade deadman release, lifecycle readiness, completion event correlation,
+and exact cancellation after interruption before the action response.

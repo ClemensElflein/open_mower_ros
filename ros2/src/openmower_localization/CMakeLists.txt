@@ -19,4 +19,11 @@ target_link_libraries(reference_node PRIVATE rclcpp::rclcpp tf2_ros::tf2_ros Eig
   ${GEOGRAPHIC_LIB} ${nav_msgs_TARGETS} ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS}
   ${std_srvs_TARGETS} ${std_msgs_TARGETS} ${openmower_interfaces_TARGETS})
 install(TARGETS reference_node DESTINATION lib/${PROJECT_NAME})
+if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  enable_testing()
+  add_test(NAME localization_sensor_replay COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/sensor_replay.py $<TARGET_FILE:reference_node>)
+  set_tests_properties(localization_sensor_replay PROPERTIES TIMEOUT 35)
+endif()
 ament_package()

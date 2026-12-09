@@ -14,7 +14,7 @@ using Bytes = std::span<const uint8_t>;
 
 class SerialPort {
  public:
-  SerialPort(std::string path, unsigned baudrate = 115200);
+  SerialPort(std::string path, unsigned baudrate = 115200, bool allow_tcp = false);
   ~SerialPort();
   SerialPort(const SerialPort&) = delete;
   SerialPort& operator=(const SerialPort&) = delete;
@@ -29,6 +29,8 @@ class SerialPort {
 
  private:
   std::string path_;
+  std::string tcp_host_, tcp_port_;
+  size_t next_address_{};
   unsigned baudrate_;
   std::array<uint8_t, 4096> input_{};
   Clock::time_point retry_{};

@@ -1,32 +1,40 @@
 #!/usr/bin/env bash
-# All state goes into the supplied build directory. Use a fresh directory per platform.
+# Configure in a networked build environment, then test on isolated loopback.
 set -eo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-work_dir="${1:?Usage: test-workspace BUILD_DIRECTORY}"
+work_dir="${1:?Usage: test-workspace BUILD_DIRECTORY [build|test|all]}"
+mode="${2:-all}"
+case "$mode" in build|test|all) ;; *) echo 'Choose build, test or all' >&2; exit 2 ;; esac
 mkdir -p "$work_dir"
 work_dir="$(cd "$work_dir" && pwd)"
 source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"
 cd "$work_dir"
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-cmake_options=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10)
-for name in XBOT_FRAMEWORK_DIR OPENMOWER_SERVICES_DIR OPENMOWER_SLIC3R_SOURCE_DIR OPENMOWER_NTRIP_SOURCE_DIR; do
-    if [[ -n "${!name:-}" ]]; then cmake_options+=("-D$name=${!name}"); fi
-done
-if [[ -n "${XBOT_FETCHCONTENT_CACHE:-}" ]]; then
-    for name in heatshrink lwjson spdlog json crow; do
-        cmake_options+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$XBOT_FETCHCONTENT_CACHE/$name-src")
+if [[ "$mode" != test ]]; then
+    cmake_options=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10)
+    for name in XBOT_FRAMEWORK_DIR OPENMOWER_SERVICES_DIR OPENMOWER_SLIC3R_SOURCE_DIR OPENMOWER_NTRIP_SOURCE_DIR; do
+        if [[ -n "${!name:-}" ]]; then cmake_options+=("-D$name=${!name}"); fi
     done
+    if [[ -n "${XBOT_FETCHCONTENT_CACHE:-}" ]]; then
+        for name in heatshrink lwjson spdlog json crow; do
+            cmake_options+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$XBOT_FETCHCONTENT_CACHE/$name-src")
+        done
+    fi
+    cmake -S "$repo_dir/native" -B native-build -DBUILD_TESTING=ON "${cmake_options[@]}"
+    cmake --build native-build
+    colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
 fi
-cmake -S "$repo_dir/native" -B native-build -DBUILD_TESTING=ON "${cmake_options[@]}"
-cmake --build native-build
-ctest --test-dir native-build --output-on-failure --timeout 120
-colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
+if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
-colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure
-colcon test-result --verbose
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export GZ_IP=127.0.0.1
+ctest --test-dir native-build --output-on-failure --timeout 120
+result=0
+colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
+colcon test-result --verbose || result=$?
+if [[ "$result" != 0 ]]; then exit "$result"; fi
 for plant in fast gazebo; do
     export GZ_PARTITION="openmower-${plant}-$$"
     python3 "$repo_dir/ros2/src/openmower_simulation/test/wire_roundtrip.py" --backend "$plant" --artifacts "$work_dir/artifacts/$plant"
 done
+python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" --artifacts "$work_dir/artifacts/mission"

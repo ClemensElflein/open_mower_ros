@@ -44,6 +44,8 @@
 #include "MowerServiceInterfaceBase.hpp"
 #include "PowerServiceInterfaceBase.hpp"
 #include "service_ids.h"
+#include "panel_actions.hpp"
+#include "wire_peer.hpp"
 
 namespace mower_comms {
 namespace {
@@ -58,6 +60,12 @@ uint32_t ip_address(const std::string& value) {
     throw std::invalid_argument("xbot requires explicit unicast IPv4 bind_ip and peer_ip");
   }
   return ntohl(ip.s_addr);
+}
+
+rclcpp::Time sample_stamp(const rclcpp::Node& node) {
+  const auto ros_now = node.now();
+  const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wire::observation_time).count();
+  return rclcpp::Time(std::max<int64_t>(0, ros_now.nanoseconds() - age), ros_now.get_clock_type());
 }
 
 std::string firmware_default(const std::string& profile) {
@@ -192,7 +200,7 @@ class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
   void OnEmergencyReasonChanged(const uint16_t& reason) override {
     const std::scoped_lock lock(state_.mutex);
     state_.samples.emergency = reason;
-    state_.samples.emergency_time = Clock::now();
+    state_.samples.emergency_time = wire::observation_time;
   }
 };
 
@@ -218,7 +226,7 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
   void OnActualTwistChanged(const double* value, uint32_t length) override {
     if (length != 6 || !std::all_of(value, value + length, [](double v) { return std::isfinite(v); })) return;
     geometry_msgs::msg::TwistStamped msg;
-    msg.header.stamp = node->now();
+    msg.header.stamp = sample_stamp(*node);
     msg.header.frame_id = config_.base_frame;
     msg.twist.linear.x = value[0]; msg.twist.linear.y = value[1]; msg.twist.linear.z = value[2];
     msg.twist.angular.x = value[3]; msg.twist.angular.y = value[4]; msg.twist.angular.z = value[5];
@@ -226,12 +234,12 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
   }
   void OnLeftESCStatusChanged(const DriveEscStatus& value) override {
     const std::scoped_lock lock(state_.mutex);
-    state_.samples.left_time = Clock::now();
+    state_.samples.left_time = wire::observation_time;
     state_.samples.left_ok = value == DriveEscStatus::OK || value == DriveEscStatus::RUNNING;
   }
   void OnRightESCStatusChanged(const DriveEscStatus& value) override {
     const std::scoped_lock lock(state_.mutex);
-    state_.samples.right_time = Clock::now();
+    state_.samples.right_time = wire::observation_time;
     state_.samples.right_ok = value == DriveEscStatus::OK || value == DriveEscStatus::RUNNING;
   }
   const Settings& config_;
@@ -246,23 +254,27 @@ class Mower final : public Channel<MowerServiceInterfaceBase> {
  private:
   void OnMowerStatusChanged(const MowerEscStatus& value) override {
     const std::scoped_lock lock(state_.mutex);
-    state_.samples.blade_time = Clock::now();
+    state_.samples.blade_time = wire::observation_time;
     state_.samples.blade_ok = value == MowerEscStatus::OK || value == MowerEscStatus::RUNNING;
-    if (!state_.samples.blade_ok) state_.samples.rpm_time = {};
+    if (!state_.samples.blade_ok) {
+      state_.samples.rpm_time = {};
+      state_.samples.motor_temperature_time = {};
+    }
   }
   void OnMowerMotorRPMChanged(const float& rpm) override {
     const std::scoped_lock lock(state_.mutex);
     state_.samples.blade_rpm = rpm;
-    state_.samples.rpm_time = Clock::now();
+    state_.samples.rpm_time = wire::observation_time;
   }
   void OnMowerMotorTemperatureChanged(const float& temperature) override {
     const std::scoped_lock lock(state_.mutex);
     state_.samples.motor_temperature = temperature;
+    state_.samples.motor_temperature_time = wire::observation_time;
   }
   void OnRainDetectedChanged(const uint8_t& rain) override {
     const std::scoped_lock lock(state_.mutex);
     state_.samples.rain = rain != 0;
-    state_.samples.rain_time = Clock::now();
+    state_.samples.rain_time = wire::observation_time;
   }
 };
 
@@ -297,13 +309,13 @@ class Power final : public Channel<PowerServiceInterfaceBase> {
     const bool charging = charger_enabled_ && std::isfinite(current_) && current_ > 0.05;
     {
       const std::scoped_lock lock(state_.mutex);
-      state_.samples.power_time = valid_voltage ? Clock::now() : Clock::time_point{};
+      state_.samples.power_time = valid_voltage ? wire::observation_time : Clock::time_point{};
       state_.samples.battery_voltage = voltage_;
       state_.samples.charge_voltage = charge_voltage_;
       state_.samples.charging = charging;
     }
     sensor_msgs::msg::BatteryState msg;
-    msg.header.stamp = node->now();
+    msg.header.stamp = sample_stamp(*node);
     msg.voltage = voltage_;
     msg.percentage = percentage_;
     msg.current = charging ? current_ : NAN;
@@ -343,7 +355,7 @@ class Imu final : public Channel<ImuServiceInterfaceBase> {
   void OnAxesChanged(const double* value, uint32_t length) override {
     if (length != 9 || !std::all_of(value, value + 6, [](double v) { return std::isfinite(v); })) return;
     sensor_msgs::msg::Imu msg;
-    msg.header.stamp = node->now();
+    msg.header.stamp = sample_stamp(*node);
     msg.header.frame_id = config_.imu_frame;
     msg.orientation_covariance[0] = -1;
     msg.linear_acceleration.x = value[0]; msg.linear_acceleration.y = value[1]; msg.linear_acceleration.z = value[2];
@@ -416,7 +428,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     velocity_sample_.fill(NAN);
     horizontal_ = vertical_ = yaw_ = yaw_accuracy_ = NAN;
     quality_.clear();
-    stamp_ = node->now();
+    stamp_ = sample_stamp(*node);
   }
   void OnPositionChanged(const double* value, uint32_t length) override {
     if (length == position_.size()) std::copy_n(value, length, position_.begin());
@@ -513,20 +525,23 @@ class PanelCommands {
     token_ = std::to_string(random()) + "-" + std::to_string(random());
   }
 
-  void send(std::string name) {
-    static const std::map<std::string, std::string> legacy{
-      {"mower_logic:stop", "Pause"}, {"mower_logic:pause", "Pause"}, {"mower_logic:continue", "Resume"},
-      {"mower_logic:start_mowing", "StartMowing"}, {"mower_logic:dock", "Dock"},
-      {"mower_logic:home", "Dock"}, {"mower_logic:reset_emergency", "AcknowledgeEmergency"},
-    };
-    if (auto match = legacy.find(name); match != legacy.end()) name = match->second;
-    if (name.empty()) return;
-    // Keep retries and acknowledgements within the mission's typed command ledger.
+  void set_context(std::string_view context) {
+    const std::scoped_lock lock(mutex_);
+    context_ = context;
+  }
+
+  void send(std::string input) {
+    if (input.empty()) return;
     const auto now = Clock::now();
     std::scoped_lock lock(mutex_);
-    if (name == last_ && now - last_time_ < 350ms) return;
+    const std::string name(panel_action(input, context_));
+    // Deduplicate raw gestures across state changes and normalized actions
+    // arriving through both the input service and the high-level register.
+    if ((input == last_input_ || name == last_) && now - last_time_ < 350ms) return;
+    last_input_ = input;
     last_ = name;
     last_time_ = now;
+    if (name.empty()) { result(input + " rejected: unavailable in current state"); return; }
     if (!client_->service_is_ready()) { result(name + " rejected: mission offline"); return; }
     if (pending_) client_->remove_pending_request(*pending_);
     auto request = std::make_shared<MissionCommand::Request>();
@@ -549,7 +564,7 @@ class PanelCommands {
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr feedback_;
   std::mutex mutex_;
   std::optional<int64_t> pending_;
-  std::string token_, last_;
+  std::string token_, last_, last_input_, context_;
   Clock::time_point last_time_{};
   uint64_t sequence_{};
 };
@@ -571,11 +586,15 @@ class Panel final : public Channel<HighLevelServiceInterfaceBase> {
  private:
   void OnActionChanged(const char* data, uint32_t count) override { commands_.send(std::string(data, strnlen(data, count))); }
   void display(const MissionState& msg) {
-    const auto mode = msg.state == "Recording" ? HighLevelStatus::RECORDING :
-        (msg.state == "Mowing" || msg.state == "Docking" || msg.state == "Undocking") ? HighLevelStatus::AUTONOMOUS :
-        HighLevelStatus::IDLE;
+    const auto context = panel_context(msg.state);
+    commands_.set_context(context);
+    const auto mode = context == "area_recording" ? HighLevelStatus::RECORDING :
+        context == "mowing" || context == "paused" || context == "docking" || context == "undocking" ?
+        HighLevelStatus::AUTONOMOUS : context == "idle" ? HighLevelStatus::IDLE : HighLevelStatus::UNKNOWN;
+    const auto substate = context == "paused" ? HighLevelStatus::SUBSTATE_2 : HighLevelStatus::SUBSTATE_1;
     StartTransaction();
-    SendStateID(mode);
+    SendStateID(static_cast<HighLevelStatus>(static_cast<uint8_t>(mode) |
+        (static_cast<uint8_t>(substate) << static_cast<uint8_t>(HighLevelStatus::SUBSTATE_SHIFT))));
     SendStateName(msg.state.data(), std::min<size_t>(msg.state.size(), 100));
     SendSubStateName(msg.substate.data(), std::min<size_t>(msg.substate.size(), 100));
     SendCurrentArea(-1);
@@ -594,10 +613,8 @@ class Input final : public Channel<InputServiceInterfaceBase> {
       : Channel(service_ids::INPUT, "input", ns, ctx, state), commands_(commands),
         mission_(node->create_subscription<MissionState>("mission/state", rclcpp::QoS(1).transient_local(),
           [this](const MissionState& msg) {
-            auto value = msg.state;
-            std::ranges::transform(value, value.begin(), [](unsigned char c) { return std::tolower(c); });
             const std::scoped_lock lock(mutex_);
-            current_ = std::move(value);
+            current_ = panel_context(msg.state);
           })) {
     using Json = nlohmann::ordered_json;
     Json config = Json::object();
@@ -635,13 +652,20 @@ class Input final : public Channel<InputServiceInterfaceBase> {
     if (type != InputEventType::SHORT && type != InputEventType::LONG) return;
     const auto& actions = actions_[data[0]];
     const std::scoped_lock lock(mutex_);
+    if (current_ == "emergency" && type == InputEventType::LONG &&
+        std::ranges::any_of(actions, [](const auto& entry) {
+          return entry.first.ends_with("/long") && panel_action(entry.second, {}) == "AcknowledgeEmergency";
+        })) {
+      commands_.send("AcknowledgeEmergency");
+      return;
+    }
     auto match = actions.find(current_ + (type == InputEventType::LONG ? "/long" : "/short"));
     if (match == actions.end()) match = actions.find(current_);
     if (match != actions.end()) commands_.send(match->second);
   }
   PanelCommands& commands_;
   std::mutex mutex_;
-  std::string current_{"idle"};
+  std::string current_;
   std::vector<std::map<std::string, std::string>> actions_;
   std::vector<uint8_t> wire_;
   rclcpp::Subscription<MissionState>::SharedPtr mission_;
@@ -678,14 +702,14 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   }
   void OnTransactionStart(uint64_t) override {
     sample_ = sensor_msgs::msg::BatteryState{};
-    sample_.header.stamp = node->now();
+    sample_.header.stamp = sample_stamp(*node);
     sample_.voltage = sample_.current = sample_.percentage = sample_.temperature = NAN;
     sample_.capacity = sample_.charge = sample_.design_capacity = NAN;
   }
   void OnTransactionEnd() override {
     const std::scoped_lock lock(mutex_);
     sample_.present = std::isfinite(sample_.voltage);
-    if (sample_.present) live_ = Clock::now();
+    if (sample_.present) live_ = wire::observation_time;
     battery_->publish(sample_);
   }
   void OnVoltageChanged(const float& value) override { sample_.voltage = value; }
@@ -748,7 +772,13 @@ Settings::Settings(rclcpp::Node& node) {
   battery_critical_low = measure("battery_critical_low_voltage", 0.0, 0.0, 80.0);
   battery_critical_high = measure("battery_critical_high_voltage", 0.0, 0.0, 80.0);
   dock_voltage = measure("dock_contact_voltage", 0.0, 0.0, 80.0);
-  motor_hot = measure("motor_hot_temperature", 0.0, 0.0, 150.0);
+  motor_hot = measure("motor_hot_temperature", 70.0, 0.0, 150.0);
+  motor_cold = measure("motor_cold_temperature", 40.0, 0.0, 150.0);
+  motor_temperature_required = node.declare_parameter("motor_temperature_required", false);
+  motor_temperature_timeout_ms = node.declare_parameter("motor_temperature_timeout_ms", 1500);
+  if (motor_hot <= motor_cold || motor_temperature_timeout_ms <= 0 || motor_temperature_timeout_ms > 3000) {
+    throw std::invalid_argument("motor temperature requires hot > cold and a freshness bound up to 3000 ms");
+  }
   charge_voltage = measure("charge_voltage", 0.0, 0.0, 80.0);
   charge_current = measure("charge_current", 0.0, 0.0, 50.0);
   charge_termination_current = measure("charge_termination_current", 0.0, 0.0, 50.0);
@@ -765,7 +795,7 @@ void ChannelState::connected(uint16_t id, bool connected) {
       case service_ids::META: samples.compatible = false; samples.firmware.clear(); samples.robot_variant.clear(); break;
       case service_ids::EMERGENCY: samples.emergency_time = {}; break;
       case service_ids::DIFF_DRIVE: samples.left_time = samples.right_time = {}; break;
-      case service_ids::MOWER: samples.blade_time = samples.rpm_time = samples.rain_time = {}; break;
+      case service_ids::MOWER: samples.blade_time = samples.rpm_time = samples.rain_time = samples.motor_temperature_time = {}; break;
       case service_ids::POWER: samples.power_time = {}; break;
       default: break;
     }
@@ -827,7 +857,7 @@ struct Channels::Impl {
       if (verified_port != 0) {
         shared.samples.compatible = false;
         shared.samples.emergency_time = shared.samples.power_time = shared.samples.left_time = shared.samples.right_time = {};
-        shared.samples.blade_time = shared.samples.rpm_time = shared.samples.rain_time = {};
+        shared.samples.blade_time = shared.samples.rpm_time = shared.samples.rain_time = shared.samples.motor_temperature_time = {};
         ++shared.samples.generation;
       }
       verified_port = port;

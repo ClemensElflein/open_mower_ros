@@ -14,3 +14,5 @@ string area_id
 uint32 segment_index
 uint32 confirmed_index
 bool blade_off_test
+# Cumulative plan angle offset, including while idle or recording.
+float64 angle_offset_radians

@@ -1,5 +1,8 @@
 #include "authority.hpp"
 #include "channels.hpp"
+#include "wire_peer.hpp"
+
+#include <arpa/inet.h>
 
 #include <cmath>
 #include <limits>
@@ -79,7 +82,11 @@ class Supervisor final {
       if (request) {
         const bool ok = authority_.persist(*request);
         std::scoped_lock lock(mutex_);
-        authority_.storage_complete(*request, ok);
+        authority_.storage_complete(*request, ok, Clock::now());
+        if (!*request && ok && !authority_.latched()) {
+          last_command_session_ = authority_.session();
+          last_command_stamp_ = node_->now().nanoseconds();
+        }
       } else {
         std::this_thread::sleep_for(20ms);
       }
@@ -99,8 +106,8 @@ class Supervisor final {
           EmergencyReason::MOWER_RPM_LIMIT | EmergencyReason::HIGH_LEVEL;
       const bool emergency_sample = fresh(sample.emergency_time, now, 1500ms);
       const bool power_sample = fresh(sample.power_time, now, 3s);
-      const bool active = emergency_sample && (sample.emergency & physical_causes) != 0;
-      const bool emergency_known = emergency_sample && ((sample.emergency & unclear) == 0 || active);
+      const auto emergency = observe_emergency(sample.emergency, physical_causes, unclear,
+          EmergencyReason::LATCH, emergency_sample);
       const bool wheel_feedback = fresh(sample.left_time, now, 700ms) && fresh(sample.right_time, now, 700ms) &&
           sample.left_ok && sample.right_ok;
       const bool blade_feedback = config_.enable_blade && fresh(sample.blade_time, now, 1500ms) && fresh(sample.rpm_time, now, 1500ms) &&
@@ -110,8 +117,8 @@ class Supervisor final {
       msg.header.frame_id = config_.base_frame;
       msg.profile = config_.profile;
       msg.online = online && power_sample && emergency_sample;
-      msg.emergency_known = msg.online && emergency_known;
-      msg.emergency_active = active;
+      msg.emergency_known = sample.peers_match && sample.claimed[EMERGENCY] && emergency.known;
+      msg.emergency_active = sample.peers_match && sample.claimed[EMERGENCY] && emergency.active;
       msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
       msg.blade_feedback_valid = msg.online && blade_feedback;
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
@@ -120,7 +127,10 @@ class Supervisor final {
       msg.rain = fresh(sample.rain_time, now, 1500ms) && sample.rain;
       msg.battery_low = power_sample && config_.battery_low > 0 && sample.battery_voltage < config_.battery_low;
       msg.battery_full = power_sample && config_.battery_full > 0 && sample.battery_voltage >= config_.battery_full;
-      msg.motor_hot = blade_feedback && config_.motor_hot > 0 && sample.motor_temperature >= config_.motor_hot;
+      const auto temperature = heat_.update(sample.motor_temperature,
+          msg.online && sample.blade_ok ? sample.motor_temperature_time : Clock::time_point{}, now,
+          config_.motor_hot, config_.motor_cold, std::chrono::milliseconds(config_.motor_temperature_timeout_ms));
+      msg.motor_hot = heat_.hot();
 
       Target target;
       bool clear, storage_ok;
@@ -132,7 +142,9 @@ class Supervisor final {
         }
         authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
             emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
-            wheel_feedback, blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact}, now);
+            wheel_feedback, blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
+                (!config_.motor_temperature_required || temperature.has_value()),
+            sample.emergency_time}, now);
         msg.session_id = authority_.session();
         msg.emergency_latched = authority_.latched() || (emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0);
         msg.drive_ready = authority_.drive_ready();
@@ -147,6 +159,9 @@ class Supervisor final {
       else if (msg.emergency_latched || msg.emergency_active) msg.fault_code = "HARDWARE_EMERGENCY";
       else if (!wheel_feedback) msg.fault_code = "HARDWARE_DRIVE_FEEDBACK";
       else if (!authority_.commissioned()) msg.fault_code = "HARDWARE_UNCOMMISSIONED";
+      else if (config_.enable_blade && config_.motor_temperature_required && !temperature) {
+        msg.fault_code = "HARDWARE_MOTOR_TEMPERATURE_UNKNOWN";
+      }
       if (now >= next_heartbeat || (clear && !last_clear_)) {
         channels_.heartbeat(clear, !sample.compatible && !sample.firmware.empty() && config_.profile == "v2");
         next_heartbeat = now + 500ms;
@@ -155,7 +170,7 @@ class Supervisor final {
       channels_.send_target(target);
       status_->publish(msg);
       if (now >= next_diagnostic || last_fault_ != msg.fault_code) {
-        diagnostic(msg, sample);
+        diagnostic(msg, sample, temperature.has_value());
         last_fault_ = msg.fault_code;
         next_diagnostic = now + 1s;
       }
@@ -179,12 +194,14 @@ class Supervisor final {
     if (stamp.nanoseconds() <= last_command_stamp_) return;
     const Target requested{msg.enable_drive ? msg.twist.linear.x : 0,
         msg.enable_drive ? msg.twist.angular.z : 0, msg.enable_blade && config_.enable_blade};
-    if (authority_.command(msg.session_id, msg.sequence, requested, Clock::now())) {
+    const auto received = Clock::now();
+    const auto issued = received - std::chrono::nanoseconds((now - stamp).nanoseconds());
+    if (authority_.command(msg.session_id, msg.sequence, requested, issued, received)) {
       last_command_stamp_ = stamp.nanoseconds();
     }
   }
 
-  void diagnostic(const HardwareStatus& status, const Samples& sample) {
+  void diagnostic(const HardwareStatus& status, const Samples& sample, bool temperature_known) {
     diagnostic_msgs::msg::DiagnosticArray array;
     array.header = status.header;
     diagnostic_msgs::msg::DiagnosticStatus msg;
@@ -202,6 +219,7 @@ class Supervisor final {
     add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
     add("emergency", status.emergency_reason);
     add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
+    add("motor temperature", temperature_known ? std::to_string(sample.motor_temperature) : "unknown");
     array.status.push_back(std::move(msg));
     diagnostics_->publish(array);
   }
@@ -211,6 +229,7 @@ class Supervisor final {
   ChannelState& shared_;
   Channels& channels_;
   Authority authority_;
+  TemperatureGuard heat_;
   std::mutex mutex_;
   uint64_t generation_{};
   bool last_clear_{};
@@ -231,6 +250,7 @@ int main(int argc, char** argv) {
   try {
     const Settings settings(*node);
     ChannelState state;
+    wire::peers.allow(ntohl(inet_addr(settings.peer_ip.c_str())));
     auto context = xbot::serviceif::Start(false, settings.bind_ip);
     try {
       Channels channels(*node, settings, state, context);

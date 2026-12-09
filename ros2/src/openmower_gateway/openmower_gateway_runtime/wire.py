@@ -149,6 +149,8 @@ ACTIONS = (
     Action(':area_recording/auto_point_collecting_enable', 'Enable automatic point collection'),
     Action(':area_recording/auto_point_collecting_disable', 'Disable automatic point collection'),
     Action(':area_recording/collect_point', 'Collect point', 'SampleRecording'),
+    Action(':area_recording/start_manual_mowing', 'Start manual mowing', 'StartManualMowing'),
+    Action(':area_recording/stop_manual_mowing', 'Stop manual mowing', 'StopManualMowing'),
     Action(':area_recording/start_manual_mowing', 'Start manual mowing'),
     Action(':area_recording/stop_manual_mowing', 'Stop manual mowing'),
 )

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -11,6 +12,7 @@
 namespace openmower::v1 {
 struct EscSample {
   Clock::time_point time{};
+  uint64_t link_epoch{};
   uint32_t tacho{};
   uint32_t fault{};
   unsigned firmware_major{};
@@ -34,6 +36,7 @@ class Esc {
   const EscSample& sample() const { return sample_; }
 
  private:
+  bool accept_sequence(uint32_t sequence, Clock::time_point now);
   void send_settings();
   void read_vesc(Clock::time_point now, Bytes bytes);
   void read_cobs(Clock::time_point now, Bytes bytes);
@@ -44,14 +47,20 @@ class Esc {
   EscSample sample_;
   Clock::time_point ready_at_{}, next_request_{}, next_settings_{};
   unsigned generation_{}, vesc_errors_{};
+  uint64_t sample_epoch_{};
+  std::optional<uint32_t> last_sequence_;
   bool mini_version_known_{};
+};
+
+struct PanelEvent {
+  ll_ui_event wire;
+  Clock::time_point received;
 };
 
 struct Snapshot {
   ll_status board{};
   ll_imu imu{};
-  ll_ui_event ui{};
-  Clock::time_point board_time{}, imu_time{}, ui_time{}, motion_time{};
+  Clock::time_point board_time{}, imu_time{}, motion_time{};
   EscSample left{}, right{}, blade{};
   bool board_ready{}, drive_ready{}, blade_ready{}, heartbeat_fresh{};
   bool config_seen{}, config_mismatch{};
@@ -69,10 +78,12 @@ class Hardware {
   void stop();
   void invalidate();
   void heartbeat(uint16_t add, bool clear);
+  bool accepts_command(Clock::time_point issued) const;
   void drive(double linear, double angular);
   void blade(double speed);
   void panel(uint8_t mode, std::optional<float> gps_quality);
   Snapshot snapshot() const;
+  std::deque<PanelEvent> take_panel_events();
   const Config& config() const { return config_; }
 
  private:
@@ -87,7 +98,9 @@ class Hardware {
   CobsFrames board_frames_;
   mutable std::mutex mutex_;
   Snapshot state_;
-  Clock::time_point boot_until_{}, next_config_{}, last_heartbeat_{}, last_drive_{}, last_blade_{}, next_panel_{};
+  std::deque<PanelEvent> panel_events_;
+  std::optional<PanelEvent> last_panel_event_;
+  Clock::time_point ready_since_{}, boot_until_{}, next_config_{}, last_heartbeat_{}, last_drive_{}, last_blade_{}, next_panel_{};
   std::array<EscSample, 2> previous_ticks_{};
   double left_duty_{}, right_duty_{}, blade_duty_{};
   unsigned board_generation_{}, config_tries_{};

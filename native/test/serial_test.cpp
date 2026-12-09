@@ -1,4 +1,5 @@
 #include "gps.hpp"
+#include "command_wire.hpp"
 #include "hardware.hpp"
 #include "vesc_driver/vesc_packet.h"
 
@@ -71,8 +72,110 @@ void mini() {
   ::close(slave);
 }
 
+std::string sentence(std::string payload) {
+  uint8_t checksum{};
+  for (const char c : payload) checksum ^= c;
+  constexpr std::string_view hex = "0123456789ABCDEF";
+  return "$" + payload + "*" + hex[checksum >> 4] + hex[checksum & 15] + "\r\n";
+}
+
+void gps_uncertainty() {
+  GpsFrames decoder;
+  const auto now = Clock::now();
+  const auto gga = [&](std::string time) {
+    return sentence("GPGGA," + time + ",4807.038,N,01131.000,E,4,08,0.9,545.4,M,46.9,M,,");
+  };
+  const auto gst = [&](std::string time) { return sentence("GNGST," + time + ",0.3,1,1,0,0.15,0.22,0.32"); };
+  const auto invalid = sentence("GPGST,123519.01,0.3,1,1,0,-0.15,0.22,0.32");
+  const auto consume = [&](const std::string& line, Clock::time_point stamp) {
+    return decoder.consume({reinterpret_cast<const uint8_t*>(line.data()), line.size()}, stamp);
+  };
+  require(!consume(gga("123519.00"), now), "GGA did not wait for contemporaneous GST");
+  require(!consume(invalid, now + 30ms), "malformed GST contributed accuracy");
+  const auto paired = consume(gst("123519.01"), now + 60ms);
+  require(paired && paired->horizontal_accuracy == 0.22 && paired->vertical_accuracy == 0.32, "fresh GST did not pair with GGA");
+  require(!consume(gga("123519.00"), now + 2s), "duplicate GGA produced new evidence");
+  require(!consume(gga("123518.00"), now + 2s), "reordered GGA produced new evidence");
+  require(!consume(gst("123521.00"), now + 2100ms), "GST fabricated a position");
+  const auto fresh = consume(gga("123521.00"), now + 2150ms);
+  require(fresh && fresh->horizontal_accuracy == 0.22, "GST before GGA did not pair");
+  require(!consume(gga("123522.00"), now + 3s), "GGA skipped the pairing window");
+  const auto no_accuracy = decoder.consume({}, now + 3500ms);
+  require(no_accuracy && no_accuracy->kind == "FIX" && std::isnan(no_accuracy->horizontal_accuracy),
+      "standalone GGA invented accuracy or got lost");
+  require(!consume(gst("123522.00"), now + 4s), "GST republished a stale GGA");
+  require(!consume(gga("123522.00"), now + 5s) && !decoder.consume({}, now + 5500ms), "late repeat escaped deduplication");
+  decoder.reset();
+  require(!consume(gga("235959.90"), now + 6s), "end-of-day GGA was not bounded for pairing");
+  const auto before_midnight = consume(gga("000000.10"), now + 6200ms);
+  require(before_midnight && before_midnight->receiver_millis == 86'399'900, "UTC day rollover dropped an epoch");
+  const auto midnight = decoder.consume({}, now + 6700ms);
+  require(midnight && midnight->receiver_millis == 100, "UTC day rollover did not advance");
+}
+
+void gps_pvt_epochs() {
+  GpsFrames decoder;
+  const auto now = Clock::now();
+  const auto pvt = [](uint32_t epoch, bool valid_position = true) {
+    std::array<uint8_t, 100> frame{0xb5, 0x62, 1, 7, 92, 0};
+    const auto word = [&](size_t offset, uint32_t value) {
+      for (unsigned byte = 0; byte < 4; ++byte) frame[6 + offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
+    };
+    word(0, epoch);
+    frame[6 + 20] = 3;
+    frame[6 + 21] = 0x81;
+    frame[6 + 78] = valid_position ? 0 : 1;
+    word(24, 117733333);
+    word(28, 481173000);
+    word(40, 20);
+    word(44, 30);
+    for (size_t byte = 2; byte < 98; ++byte) { frame[98] += frame[byte]; frame[99] += frame[98]; }
+    return frame;
+  };
+  const auto before_wrap = pvt(604'799'900);
+  const auto first = decoder.consume(before_wrap, now);
+  require(first && first->kind == "FIX", "first NAV-PVT fixed epoch lost");
+  require(!decoder.consume(before_wrap, now + 2s), "duplicate NAV-PVT fixed epoch refreshed GPS");
+  require(!decoder.consume(pvt(604'799'800), now + 2s), "reordered NAV-PVT fixed epoch refreshed GPS");
+  const auto wrap = decoder.consume(pvt(100), now + 2s);
+  require(wrap && wrap->receiver_millis == 100 && wrap->kind == "FIX", "GPS week rollover was rejected");
+  require(!decoder.consume(before_wrap, now + 3s), "expired GPS week epoch was accepted after rollover");
+  const auto invalid = decoder.consume(pvt(200, false), now + 3s);
+  require(invalid && invalid->kind == "NOFIX" && std::isnan(invalid->position[0]), "invalid receiver position was presented as fixed");
+  require(!decoder.consume(pvt(200, false), now + 4s), "replayed invalid receiver epoch refreshed status");
+  decoder.reset();
+  require(decoder.consume(pvt(100), now + 5s).has_value(), "GPS receiver reconnect retained the old epoch");
+  require(!decoder.consume(pvt(604'800'000), now + 5s), "invalid receiver time of week accepted");
+}
+
+void command_ages() {
+  const auto now = Clock::now();
+  const auto stamp = [](Clock::time_point point) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(point.time_since_epoch()).count());
+  };
+  CommandWireClock local(true);
+  require(local.heartbeat(stamp(now), now), "fresh local heartbeat");
+  require(local.issued(stamp(now + 20ms), now + 30ms).has_value(), "fresh local command");
+  require(!local.issued(stamp(now + 20ms), now + 300ms), "held local command");
+  require(local.heartbeat(stamp(now + 1s), now + 1s), "local rearm heartbeat");
+  require(!local.issued(stamp(now + 20ms), now + 1010ms), "old command after local rearm");
+  CommandWireClock remote;
+  auto shifted = now - 2s;
+  require(remote.heartbeat(stamp(shifted), now), "different remote monotonic epoch");
+  require(remote.issued(stamp(shifted + 10ms), now + 20ms).has_value(), "fresh remote command");
+  require(!remote.issued(stamp(shifted + 10ms), now + 300ms), "held remote command");
+}
+
 int main() {
   mini();
+  gps_uncertainty();
+  gps_pvt_epochs();
+  command_ages();
+  const auto esf = ubx_wheel_ticks(0x12345678, 42, true, 314, false);
+  require(esf[0] == 0xb5 && esf[1] == 0x62 && esf[2] == 0x10 && esf[3] == 0x02 && esf[4] == 16 &&
+      esf[6] == 0x78 && esf[9] == 0x12 && esf[14] == 42 && esf[16] == 0x80 && esf[17] == 8 &&
+      esf[18] == 58 && esf[19] == 1 && esf[21] == 9 && esf[22] == 0x2c && esf[23] == 0x3e,
+      "legacy UBX wheel-tick aid framing");
   const ll_heartbeat heartbeat{PACKET_ID_LL_HEARTBEAT, 1, 0, 0};
   const auto encoded = encode_packet(heartbeat);
   CobsFrames frames;
@@ -88,7 +191,9 @@ int main() {
   std::string nmea = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
   const Bytes line{reinterpret_cast<const uint8_t*>(nmea.data()), nmea.size()};
   require(!gps.consume(line.first(23)), "partial NMEA accepted");
-  const auto fix = gps.consume(line.subspan(23));
+  const auto mark = Clock::now();
+  require(!gps.consume(line.subspan(23), mark), "GGA did not wait for GST");
+  const auto fix = gps.consume({}, mark + 400ms);
   require(fix && fix->kind == "SINGLE" && std::abs(fix->position[0] - 48.1173) < 1e-6 &&
       std::abs(fix->position[2] - 592.3) < 1e-6, "GGA projection");
   nmea[24] = '9';

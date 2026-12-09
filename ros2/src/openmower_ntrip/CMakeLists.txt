@@ -19,7 +19,14 @@ target_link_libraries(ntrip_node PRIVATE ntrip_core rclcpp::rclcpp ${std_msgs_TA
 install(TARGETS ntrip_node DESTINATION lib/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(ntrip_core_test "${core}/test/test_ntrip_client.cpp")
+  # The upstream timeout test stops the client before its asynchronous backoff
+  # notification, then asserts that notification. Await both observed events.
+  find_program(PATCH_EXECUTABLE patch REQUIRED)
+  set(fixture "${CMAKE_CURRENT_BINARY_DIR}/test_ntrip_client.cpp")
+  execute_process(COMMAND "${PATCH_EXECUTABLE}" --batch --output "${fixture}"
+    "${core}/test/test_ntrip_client.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/test/wait-for-backoff.patch"
+    COMMAND_ERROR_IS_FATAL ANY)
+  ament_add_gtest(ntrip_core_test "${fixture}")
   target_include_directories(ntrip_core_test PRIVATE "${core}/src")
   target_link_libraries(ntrip_core_test ntrip_core)
 endif()

@@ -286,6 +286,10 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         pump(0.15)
         assert not fixture.moves
         owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
+        owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
+        pump(0.1)
+        assert not fixture.moves
+        owner.send('teleop', bson({'vx': 0.0, 'vz': 0.0}))
         spin_until(lambda: fixture.moves)
         assert fixture.moves[-1].twist.linear.x == 0
         owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
@@ -293,6 +297,11 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert fixture.moves[-1].twist.angular.z == -0.75
         assert fixture.moves[-1].header.frame_id == 'base_link'
         spin_until(lambda: fixture.moves[-1].twist.linear.x == 0, seconds=0.8)
+        moves_after_stop = len(fixture.moves)
+        for _ in range(3):
+            owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
+        pump(0.2)
+        assert len(fixture.moves) == moves_after_stop
 
         local.rpc('mowing.plan', 'preview', {'area_id': 'lawn'})
         plan = reply(local, 'preview')['result']

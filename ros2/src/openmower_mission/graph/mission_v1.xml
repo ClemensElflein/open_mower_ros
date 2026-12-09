@@ -36,6 +36,7 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="Acquire" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="DockTransit" to="DockTransit" />
     <Transition from="Planning" to="Planning" />
     <Transition from="Paused" to="Paused" />
     <Transition from="Emergency" to="Emergency" />

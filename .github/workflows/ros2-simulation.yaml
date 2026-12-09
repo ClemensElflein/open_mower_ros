@@ -3,6 +3,25 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
+  standalone-v1:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and exercise the standalone bridge on plain Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libasio-dev libboost-dev python3-venv
+          cmake -S native -B "$RUNNER_TEMP/bridge" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/bridge" --parallel 3
+          ctest --test-dir "$RUNNER_TEMP/bridge" --output-on-failure --timeout 120
   simulation:
     strategy:
       fail-fast: false
@@ -17,12 +36,17 @@ jobs:
           persist-credentials: false
       - name: Build ROS 2 toolchain
         run: docker build --tag openmower-ros2-ci:local ros2/docker
-      - name: Build and test hardware, mission and simulation
+      - name: Build hardware, mission and simulation
         run: |
           mkdir -p "$RUNNER_TEMP/mower-build"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/mower-build:/work" \
-            openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work
+            openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work build
+      - name: Run scenarios on isolated loopback
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/mower-build:/work" \
+            openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work test
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

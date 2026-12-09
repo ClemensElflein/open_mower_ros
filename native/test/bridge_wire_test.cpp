@@ -7,7 +7,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +24,7 @@
 #include "DiffDriveServiceInterfaceBase.hpp"
 #include "EmergencyServiceInterfaceBase.hpp"
 #include "GpsServiceInterfaceBase.hpp"
+#include "HighLevelServiceInterfaceBase.hpp"
 #include "MetaServiceInterfaceBase.hpp"
 #include "MowerServiceInterfaceBase.hpp"
 #include "ll_datatypes.h"
@@ -50,7 +53,7 @@ class Tty {
     ::fcntl(slave_, F_SETFD, FD_CLOEXEC);
   }
   ~Tty() { ::close(master_); ::close(slave_); }
-  void send(Bytes bytes) { ::write(master_, bytes.data(), bytes.size()); }
+  void send(Bytes bytes) { require(::write(master_, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()), "fixture UART write"); }
   Bytes read() {
     const auto count = ::read(master_, input_.data(), input_.size());
     return count > 0 ? Bytes{input_.data(), static_cast<size_t>(count)} : Bytes{};
@@ -73,7 +76,7 @@ struct Fixture {
   CobsFrames ll_frames, left_frames, right_frames, blade_frames;
   unsigned ll_beats{};
   double l{}, r{}, m{};
-  uint32_t lt{}, rt{};
+  uint32_t lt{}, rt{}, sequence{};
   bool board_live{true}, right_live{true};
   std::vector<uint8_t> receiver;
 
@@ -117,6 +120,7 @@ struct Fixture {
     if (std::abs(r) > 0.001) rt += 3;
     Xesc2040StatusPacket esc{};
     esc.message_type = XESC2040_MSG_TYPE_STATUS;
+    esc.seq = ++sequence;
     esc.fw_version_major = 1;
     esc.voltage_input = 28;
     esc.temperature_pcb = 24;
@@ -132,6 +136,7 @@ struct Fixture {
     }
     XescYFR4StatusPacket cutter{};
     cutter.message_type = XESCYFR4_MSG_TYPE_STATUS;
+    cutter.seq = sequence;
     cutter.fw_version_major = 1;
     cutter.temperature_pcb = 29;
     cutter.duty_cycle = m;
@@ -200,6 +205,50 @@ class Gps final : public GpsServiceInterfaceBase {
   void OnServiceConnected(uint16_t) override { connected = true; }
 };
 
+class Panel final : public HighLevelServiceInterfaceBase {
+ public:
+  explicit Panel(serviceif::Context ctx) : HighLevelServiceInterfaceBase(service_ids::HIGH_LEVEL, ctx) {}
+  std::atomic<unsigned> events{};
+  std::string action() { const std::scoped_lock lock(mutex_); return text_; }
+ private:
+  void OnActionChanged(const char* value, uint32_t length) override {
+    const std::scoped_lock lock(mutex_);
+    text_.assign(value, length);
+    ++events;
+  }
+  std::mutex mutex_;
+  std::string text_;
+};
+
+void tcp_hostname() {
+  const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  require(listener >= 0, "TCP receiver socket");
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  require(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && ::listen(listener, 1) == 0,
+      "TCP receiver loopback listener");
+  socklen_t address_size = sizeof(address);
+  require(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_size) == 0, "TCP receiver port");
+  SerialPort receiver("tcp://localhost:" + std::to_string(ntohs(address.sin_port)), 921600, true);
+  const auto deadline = Clock::now() + 2200ms;
+  int connection = -1;
+  do {
+    if (receiver.connect(Clock::now())) connection = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (connection >= 0) break;
+    std::this_thread::sleep_for(10ms);
+  } while (Clock::now() < deadline);
+  require(connection >= 0, "GPS TCP hostname did not resolve and connect");
+  const uint8_t bytes[]{0xd3, 0x00, 0x11};
+  require(receiver.write(bytes), "GPS TCP payload");
+  pollfd data{.fd = connection, .events = POLLIN, .revents = 0};
+  require(::poll(&data, 1, 200) > 0, "GPS TCP did not deliver payload");
+  std::array<uint8_t, 3> buffer{};
+  require(::read(connection, buffer.data(), buffer.size()) == 3 && std::ranges::equal(bytes, buffer), "GPS TCP bytes changed");
+  ::close(connection);
+  ::close(listener);
+}
+
 void esc_config(std::ostream& out, const char* name, const Tty& tty, bool yfr4) {
   out << name << ".port=" << tty.name << '\n' << name << ".type=" << (yfr4 ? "xesc_yfr4" : "xesc_2040") << '\n'
       << name << ".motor_current_limit=8\n" << name << ".min_pcb_temp=0\n" << name << ".max_pcb_temp=80\n";
@@ -259,7 +308,8 @@ void run(const char* executable) {
   Mower mower(context);
   Gps gps(context);
   Meta meta(context);
-  emergency.Start(); drive.Start(); mower.Start(); gps.Start(); meta.Start();
+  Panel panel(context);
+  emergency.Start(); drive.Start(); mower.Start(); gps.Start(); meta.Start(); panel.Start();
   try {
     const auto until = [&](auto done, Clock::duration timeout, bool heartbeat, bool command) {
       const auto deadline = Clock::now() + timeout;
@@ -274,6 +324,22 @@ void run(const char* executable) {
     };
     require(until([&] { return emergency.reason == 0 && gps.connected; }, 5s, true, false), "bridge services did not become ready");
     require(fixture.ll_beats >= 4, "board did not receive zero-output heartbeats");
+    const auto button = [&](uint8_t id, uint8_t duration) {
+      fixture.board.send(encode_packet(ll_ui_event{PACKET_ID_LL_UI_EVENT, id, duration, 0}));
+    };
+    button(3, 0);
+    require(until([&] { return panel.events == 1 && panel.action() == "v1/start"; }, 250ms, true, false),
+        "V1 start gesture did not cross the xbot panel service");
+    button(3, 0);
+    button(6, 1);
+    until([] { return false; }, 120ms, true, false);
+    require(panel.events == 1, "duplicate or short lock gesture produced an action");
+    button(6, 2);
+    require(until([&] { return panel.events == 2 && panel.action() == "v1/reset_emergency"; }, 250ms, true, false),
+        "V1 very-long lock gesture did not cross the wire");
+    button(5, 2);
+    require(until([&] { return panel.events == 3 && panel.action() == "v1/delete_maps"; }, 250ms, true, false),
+        "V1 very-long S2 gesture collapsed into ordinary S2");
     require(until([&] { return fixture.l > 0.24 && fixture.r < -0.32 && fixture.m > 0.29 && mower.rpm == 2500 &&
         drive.speed > 0.001 && drive.yaw > 0.001; }, 2s, true, true), "duty, measured RPM or independent odometry did not follow command");
     require(!other_client_claims(context), "active client lost its lease to a second claimant");
@@ -284,6 +350,7 @@ void run(const char* executable) {
     require(gps.SendRTCM(corrections.data(), 255) && gps.SendRTCM(corrections.data() + 255, 62), "RTCM chunks were rejected");
     require(until([&] { return fixture.receiver.size() >= corrections.size(); }, 500ms, true, true), "missing short RTCM tail");
     require(fixture.receiver == corrections, "RTCM bytes changed order or value");
+    const auto before_loss = Clock::now();
     fixture.board_live = false;
     require(until([&] { return fixture.l == 0 && fixture.r == 0 && fixture.m == 0 &&
         (emergency.reason & EmergencyReason::SERVICE_NOT_READY) != 0; }, 1500ms, true, true),
@@ -291,6 +358,17 @@ void run(const char* executable) {
     fixture.board_live = true;
     require(until([&] { return emergency.reason == 0; }, 1s, true, false), "fresh board evidence did not recover");
     require(fixture.l == 0 && fixture.r == 0 && fixture.m == 0, "old target resumed after board recovery");
+    const xbot::datatypes::XbotHeader held{.protocol_version = 1, .message_type = xbot::datatypes::MessageType::DATA,
+        .service_id = service_ids::DIFF_DRIVE, .arg2 = 0, .sequence_no = 10000,
+        .timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            before_loss.time_since_epoch()).count()), .payload_size = 6 * sizeof(double)};
+    std::vector<uint8_t> delayed(sizeof(held) + held.payload_size);
+    const double delayed_twist[6]{0.7, 0, 0, 0, 0, 0};
+    std::memcpy(delayed.data(), &held, sizeof(held));
+    std::memcpy(delayed.data() + sizeof(held), delayed_twist, sizeof(delayed_twist));
+    require(context.io->SendData(service_ids::DIFF_DRIVE, delayed), "send held command from the active client socket");
+    until([] { return false; }, 180ms, true, false);
+    require(fixture.l == 0 && fixture.r == 0, "held, previously unseen target armed after UART loss");
     require(until([&] { return fixture.l > 0.24 && fixture.m > 0.29; }, 1s, true, true), "fresh target did not rearm");
     require(until([&] { return fixture.l == 0 && fixture.r == 0 && fixture.m == 0; }, 1500ms, false, true), "application heartbeat expiry did not stop targets");
     serviceif::Stop();
@@ -305,6 +383,6 @@ void run(const char* executable) {
 
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
-  try { run(argv[1]); }
+  try { tcp_hostname(); run(argv[1]); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

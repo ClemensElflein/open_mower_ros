@@ -39,7 +39,7 @@ def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
                                          command_rejections=['StartMowing=EMERGENCY_ACKNOWLEDGEMENT_REQUIRED']))
             localization.publish(LocalizationStatus(position_valid=True, heading_valid=False,
                                                    fault_code='HEADING_UNCONFIRMED'))
-            gateway.publish(String(data='{"schema":1,"local_connected":false,"owner_connected":false}'))
+            gateway.publish(String(data='{"schema_version":1,"local_connected":false,"owner_connected":false}'))
             for _ in range(8):
                 executor.spin_once(timeout_sec=0.1)
             if statuses and statuses[-1]['state'] == 'Emergency':

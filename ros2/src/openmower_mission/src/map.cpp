@@ -93,7 +93,8 @@ Map::Map(std::string revision, const std::string& data, double approach_distance
   dock_ = dock;
 }
 
-Coverage::Goal Map::coverage(const std::string& area_id, Coverage::Goal settings, double angle) const {
+Coverage::Goal Map::coverage(const std::string& area_id, Coverage::Goal settings, double angle,
+                             bool absolute_angle) const {
   settings.area_id = area_id;
   settings.map_revision = revision_;
   settings.header.frame_id = "map";
@@ -111,16 +112,22 @@ Coverage::Goal Map::coverage(const std::string& area_id, Coverage::Goal settings
           break;
         }
       }
-      settings.angle =
-          std::remainder(properties.value("angle", default_heading) + settings.angle + angle, 2 * std::numbers::pi);
-      const auto count = properties.value("outline_count", static_cast<int>(settings.outline_count));
-      const auto overlap = properties.value("outline_overlap_count", static_cast<int>(settings.outline_overlap_count));
-      if (count < 0 || count > 255 || overlap < 0 || overlap > 255) {
+      if (!absolute_angle) {
+        settings.angle += properties.contains("angle") && !properties["angle"].is_null()
+                              ? finite_number(properties["angle"])
+                              : default_heading;
+      }
+      settings.angle = std::remainder(settings.angle + angle, 2 * std::numbers::pi);
+      const auto count = properties.value("outline_count", -1);
+      const auto overlap = properties.value("outline_overlap_count", -1);
+      if (count < -1 || count > 255 || overlap < -1 || overlap > 255) {
         throw std::invalid_argument("Area outline settings are invalid");
       }
-      settings.outline_count = static_cast<uint8_t>(count);
-      settings.outline_overlap_count = static_cast<uint8_t>(overlap);
-      settings.outer_offset = properties.value("outline_offset", settings.outer_offset);
+      if (count >= 0) settings.outline_count = static_cast<uint8_t>(count);
+      if (overlap >= 0) settings.outline_overlap_count = static_cast<uint8_t>(overlap);
+      if (properties.contains("outline_offset") && !properties["outline_offset"].is_null()) {
+        settings.outer_offset = finite_number(properties["outline_offset"]);
+      }
     } else if (properties.value("type", "") == "obstacle" && properties.value("active", true)) {
       settings.holes.push_back(polygon(area.at("outline")));
     }
