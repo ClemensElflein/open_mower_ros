@@ -75,15 +75,30 @@ std::optional<Clock::time_point> GpsFrames::ReceiverClock::project(uint32_t valu
   if (!newer(value, period)) return std::nullopt;
   if (!epoch) {
     epoch = value;
-    projected = now;
+    first_received = projected = now;
     return now;
   }
   const auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(*epoch_delta(value, *epoch, period)));
-  const auto capture = projected + step;
-  // Allow oscillator drift of 1000 ppm and small serial jitter. Delayed
+  auto capture = projected + step;
+  // Allow 1000 ppm of oscillator drift and small serial jitter. Delayed
   // samples never advance the reference, so a backlog cannot re-anchor it.
   const auto drift = step / 1000;
-  if (now - capture > 350ms || capture - now > 35ms + drift) return std::nullopt;
+  if (now - capture > 350ms) return std::nullopt;
+  const auto advance = capture - now;
+  if (advance > 35ms + drift) {
+    // The first read may itself have waited in the serial queue. During
+    // startup, two advancing epochs in separate reads must corroborate a
+    // bounded earlier phase. A single future jump cannot change the clock.
+    if (advance > 350ms || now - first_received > 3s) return std::nullopt;
+    if (!early || !epoch_delta(value, early->epoch, period) ||
+        std::chrono::abs(advance - early->advance) > 20ms) {
+      early = EarlyPhase{value, now, advance};
+      return std::nullopt;
+    }
+    if (now - early->received < 20ms) return std::nullopt;
+    capture -= std::max(advance, early->advance);
+  }
+  early.reset();
   epoch = value;
   projected = std::min(now, capture + drift);
   return std::min(now, capture);
@@ -105,6 +120,7 @@ std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
   buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
   size_t offset = 0;
   std::optional<Fix> result, latest_ubx;
+  std::optional<ReceiverClock> early_pvt_clock;
   while (offset < buffer_.size()) {
     if (buffer_[offset] == 0xb5) {
       if (buffer_.size() - offset < 2) break;
@@ -122,7 +138,10 @@ std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
         auto trial = pvt_clock_;
         const bool newer = !latest_ubx || epoch_delta(fix->receiver_millis, latest_ubx->receiver_millis, week_millis) ||
             (!pvt_clock_.epoch && latest_ubx->kind == "NOFIX" && fix->kind != "NOFIX");
-        if (newer && trial.project(fix->receiver_millis, week_millis, now)) latest_ubx = std::move(fix);
+        if (newer) {
+          if (trial.project(fix->receiver_millis, week_millis, now)) latest_ubx = std::move(fix);
+          else if (trial.early && trial.early->received == now) early_pvt_clock = trial;
+        }
       }
       offset += count;
     } else if (buffer_[offset] == '$') {
@@ -156,6 +175,7 @@ std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
     latest_ubx->captured = *capture;
     return latest_ubx;
   }
+  if (early_pvt_clock) pvt_clock_ = *early_pvt_clock;
   if (!ubx_seen_ && gga_fix_ && now - gga_received_ >= pairing_limit) {
     result = std::exchange(gga_fix_, std::nullopt);
   }

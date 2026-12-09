@@ -31,8 +31,14 @@ class GpsFrames {
   struct ReceiverClock {
     bool newer(uint32_t value, uint32_t period) const;
     std::optional<Clock::time_point> project(uint32_t value, uint32_t period, Clock::time_point now);
+    struct EarlyPhase {
+      uint32_t epoch;
+      Clock::time_point received;
+      Clock::duration advance;
+    };
     std::optional<uint32_t> epoch;
-    Clock::time_point projected{};
+    Clock::time_point first_received{}, projected{};
+    std::optional<EarlyPhase> early;
   };
   std::optional<Fix> ubx(Bytes frame) const;
   std::optional<Fix> nmea(const std::string& line, Clock::time_point now);

@@ -373,15 +373,25 @@ void run(const char* executable) {
     const auto first_capture = gps.capture.load();
     require(first_capture > 0 && gps.received >= first_capture && gps.received - first_capture < 100'000,
         "first GPS capture timestamp did not use daemon steady microseconds");
+    const auto elapsed_ms = [](uint64_t capture) {
+      const auto now = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+      return static_cast<uint32_t>((now - capture) / 1000);
+    };
+    fixture.gps.send(pvt(1000 + elapsed_ms(first_capture) + 85));
+    until([] { return false; }, 110ms, true, true);
+    require(gps.fixes == 2, "one early NAV-PVT sample changed the startup phase");
+    const auto calibrated_epoch = 1000 + elapsed_ms(first_capture) + 85;
+    fixture.gps.send(pvt(calibrated_epoch));
+    require(until([&] { return gps.fixes == 3; }, 500ms, true, true),
+        "live serial stream did not recover from the initial capture phase error");
+    const auto calibrated_capture = gps.capture.load();
     until([] { return false; }, 1800ms, true, true);
-    fixture.gps.send(pvt(1100));
-    fixture.gps.send(pvt(1200));
+    fixture.gps.send(pvt(calibrated_epoch + 100));
+    fixture.gps.send(pvt(calibrated_epoch + 200));
     until([] { return false; }, 100ms, true, true);
-    require(gps.fixes == 2, "held ordered NAV-PVT samples crossed the shipping bridge xbot boundary");
-    const auto current = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
-    const auto elapsed = static_cast<uint32_t>((current - first_capture) / 1000);
-    fixture.gps.send(pvt(1000 + elapsed - 100));
-    require(until([&] { return gps.fixes == 3; }, 500ms, true, true), "current NAV-PVT did not recover after old burst");
+    require(gps.fixes == 3, "held ordered NAV-PVT samples crossed the shipping bridge xbot boundary");
+    fixture.gps.send(pvt(calibrated_epoch + elapsed_ms(calibrated_capture) - 100));
+    require(until([&] { return gps.fixes == 4; }, 500ms, true, true), "current NAV-PVT did not recover after old burst");
     require(gps.received >= gps.capture && gps.received - gps.capture > 70'000 && gps.received - gps.capture < 200'000,
         "native bridge restamped a delayed but usable NAV-PVT transaction at transmission");
     const auto before_loss = Clock::now();

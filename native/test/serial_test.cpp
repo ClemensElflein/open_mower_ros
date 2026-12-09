@@ -114,6 +114,15 @@ void gps_uncertainty() {
   require(before_midnight && before_midnight->receiver_millis == 86'399'900, "UTC day rollover dropped an epoch");
   const auto midnight = decoder.consume({}, now + 6700ms);
   require(midnight && midnight->receiver_millis == 100, "UTC day rollover did not advance");
+
+  decoder.reset();
+  require(!consume(gga("123519.00"), now + 8085ms), "first delayed GGA bypassed the GST wait");
+  require(decoder.consume({}, now + 8500ms).has_value(), "first delayed GGA did not publish");
+  require(!consume(gga("123520.00"), now + 9001ms), "single early GGA bypassed clock qualification");
+  require(!consume(gga("123521.00"), now + 10001ms), "GGA bypassed the GST wait after clock correction");
+  const auto calibrated_gga = decoder.consume({}, now + 10410ms);
+  require(calibrated_gga && calibrated_gga->captured == now + 10001ms &&
+      std::isnan(calibrated_gga->horizontal_accuracy), "NMEA did not recover its capture time without GST");
 }
 
 void gps_pvt_epochs() {
@@ -160,6 +169,29 @@ void gps_pvt_epochs() {
   require(decoder.consume(pvt(1200), now + 6100ms).has_value(), "valid sample after initial batch rejected");
 }
 
+void gps_pvt_startup_phase() {
+  GpsFrames decoder;
+  const auto now = Clock::now();
+  require(decoder.consume(pvt(0), now + 85ms).has_value(), "delayed first receiver frame was lost");
+  require(!decoder.consume(pvt(100), now + 101ms), "one early sample changed the startup phase");
+  require(!decoder.consume(pvt(100), now + 120ms), "duplicate early sample confirmed itself");
+  require(!decoder.consume(pvt(2100), now + 150ms), "oversized future jump changed the startup phase");
+  for (uint32_t epoch = 200; epoch < 6000; epoch += 100) {
+    const auto arrival = now + std::chrono::milliseconds(epoch + 1);
+    const auto fix = decoder.consume(pvt(epoch), arrival);
+    require(fix && fix->captured == arrival, "normal receiver cadence could not recover from the delayed first frame");
+  }
+  require(!decoder.consume(pvt(6000), now + 7900ms), "a 1.9-second-old ordered epoch moved the capture reference");
+  const auto current = decoder.consume(pvt(7900), now + 7901ms);
+  require(current && current->captured == now + 7901ms, "live stream did not recover after old evidence");
+
+  decoder.reset();
+  require(decoder.consume(pvt(0), now).has_value(), "first frame after reopen was lost");
+  require(!decoder.consume(pvt(200), now + 100ms), "single future outlier escaped clock qualification");
+  const auto ordinary = decoder.consume(pvt(100), now + 110ms);
+  require(ordinary && ordinary->captured == now + 100ms, "future outlier altered the next genuine timestamp");
+}
+
 void command_ages() {
   const auto now = Clock::now();
   const auto stamp = [](Clock::time_point point) {
@@ -182,6 +214,7 @@ int main() {
   mini();
   gps_uncertainty();
   gps_pvt_epochs();
+  gps_pvt_startup_phase();
   command_ages();
   const auto esf = ubx_wheel_ticks(0x12345678, 42, true, 314, false);
   require(esf[0] == 0xb5 && esf[1] == 0x62 && esf[2] == 0x10 && esf[3] == 0x02 && esf[4] == 16 &&
