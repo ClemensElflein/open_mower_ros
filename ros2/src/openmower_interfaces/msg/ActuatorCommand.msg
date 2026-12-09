@@ -7,3 +7,5 @@ bool enable_blade
 geometry_msgs/Twist twist
 # Requests the opposite direction for an otherwise valid blade permit.
 bool reverse_blade
+# Repeated on all permits for the same uninterrupted blade power or rest request.
+uint64 blade_request_id

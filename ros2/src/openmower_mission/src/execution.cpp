@@ -238,7 +238,7 @@ void MissionNode::tick_run() {
   if (state_ == State::DockApproach && hold_for_contact()) return;
   if (goal_) return;
   if (is_navigation_state(state_) && state_ != State::Cutting && !blade_off_motion_ready()) {
-    if (Clock::now() - entered_ > seconds(spinup_seconds_)) {
+    if (Clock::now() - entered_ > blade_rest_timeout()) {
       pause("BLADE_REST_UNCONFIRMED", "The blade has not been measured at rest for blade-off movement.");
     }
     return;
@@ -445,6 +445,7 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
     const auto cancelled = goal_->cancelling;
     const auto contact = goal_->reached_contact;
     const auto retry_on_timeout = goal_->retry_on_timeout;
+    const bool blade_confirmed = owner == State::Cutting && blade_running();
     publish_outputs(true);
     goal_.reset();
     nav_velocity_.reset();
@@ -474,7 +475,7 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
           }
         }
         goal_finished(owner, success && result.result->error_code == 0, contact,
-                      result.result ? result.result->error_msg : "The navigation server failed.");
+                      result.result ? result.result->error_msg : "The navigation server failed.", blade_confirmed);
       }
     } catch (const std::exception& error) {
       pause("ACTION_RESULT_INVALID", error.what());
@@ -891,7 +892,8 @@ nav_msgs::msg::Path MissionNode::undock_path() {
   return path;
 }
 
-void MissionNode::goal_finished(State owner, bool success, bool reached_contact, const std::string& detail) {
+void MissionNode::goal_finished(State owner, bool success, bool reached_contact, const std::string& detail,
+                               bool blade_confirmed) {
   if (owner == State::DockApproach) {
     if ((success || reached_contact) && hardware_fresh() && hardware_->dock_contact) {
       advance(Event::Contact, "DOCK_CONTACT", {});
@@ -961,7 +963,7 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
     case State::Cutting:
     case State::Transfer:
     case State::NavigationTest: {
-      if (owner == State::Cutting && !tracking_observations_.empty() && blade_running()) {
+      if (owner == State::Cutting && !tracking_observations_.empty() && blade_confirmed) {
         // The terminal result already revoked drive and blade permissions.
         // Old controller evidence may finish resolving against the pose and
         // blade observations captured before the result.
@@ -969,7 +971,7 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
         return;
       }
       const auto terminal = std::exchange(cut_result_observation_, {});
-      const bool blade_confirmed = terminal || blade_running();
+      blade_confirmed = terminal || blade_confirmed;
       if (owner == State::Cutting && progress_ && blade_confirmed && tracking_observations_.empty() &&
           Clock::now() - last_tracking_feedback_ < 750ms) {
         auto final_pose = terminal.value_or(pose_observation(0));

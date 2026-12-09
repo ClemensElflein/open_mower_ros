@@ -1285,10 +1285,11 @@ void Channels::refresh_metadata() {
 void Channels::heartbeat(bool clear, bool incompatible) {
   if (impl_->verify_endpoints()) impl_->emergency.send(clear, incompatible);
 }
-void Channels::send_target(Target target) {
-  if (!impl_->verify_endpoints()) target = {};
+bool Channels::send_target(Target target) {
+  const bool linked = impl_->verify_endpoints();
+  if (!linked) target = {};
   impl_->drive.send(target);
   const auto duty = target.reverse_blade ? -impl_->config.blade_target : impl_->config.blade_target;
-  impl_->mower.SendMowerSpeed(target.blade && impl_->config.enable_blade ? duty : 0.F);
+  return impl_->mower.SendMowerSpeed(target.blade && impl_->config.enable_blade ? duty : 0.F) && linked;
 }
 }  // namespace mower_comms

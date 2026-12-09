@@ -38,7 +38,7 @@ class Observer(Node):
         self.create_timer(0.04, self.publish_hardware)
 
     def publish_hardware(self):
-        message = HardwareStatus(session_id="editor-fixture", online=True, emergency_known=True, drive_ready=True,
+        message = HardwareStatus(session_id="editor-fixture", online=True, emergency_known=True, drive_ready=True, blade_power_available=True,
                                  emergency_active=self.emergency, emergency_latched=self.emergency,
                                  emergency_reason="editor fixture")
         message.header.stamp = self.get_clock().now().to_msg()

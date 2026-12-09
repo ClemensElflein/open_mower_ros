@@ -198,15 +198,30 @@ class Fixture(Node):
         session_id, online = self.hardware_link
         hardware = HardwareStatus(session_id=session_id, profile="test", online=online, emergency_known=True,
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
-                                  drive_ready=True, blade_feedback_valid=self.feedback_available,
+                                  drive_ready=True, blade_power_available=True, blade_feedback_valid=self.feedback_available,
                                   blade_reversible=self.blade_reversible,
                                   blade_rpm=self.measured_blade_rpm(active), fault_code=self.measured_hardware_fault(),
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
+        self.blade_evidence(hardware, active)
         if self.publish_hardware:
             self.hardware_pub.publish(hardware)
         if self.manual_request is not None:
             self.velocity(self.manual_request, manual=True)
+
+    def blade_evidence(self, hardware, active):
+        output = self.output
+        if not active or not hardware.blade_feedback_valid or output.session_id != hardware.session_id:
+            return
+        hardware.blade_request_id = output.blade_request_id
+        if output.enable_blade:
+            if hardware.fault_code == "HARDWARE_BLADE_DIRECTION_WAIT":
+                hardware.blade_request_state = HardwareStatus.BLADE_DIRECTION_WAIT
+            else:
+                hardware.blade_request_state = HardwareStatus.BLADE_POWER_SENT
+                hardware.blade_rpm_after_power = True
+        elif abs(hardware.blade_rpm) < 1:
+            hardware.blade_request_state = HardwareStatus.BLADE_REST_CONFIRMED
 
     def measured_blade_rpm(self, active):
         return (-950.0 if self.output.reverse_blade else 950.0) if active and self.output.enable_blade else 0.0

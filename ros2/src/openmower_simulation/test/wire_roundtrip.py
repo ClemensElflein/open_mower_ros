@@ -49,7 +49,7 @@ def main():
                 "peer_ip": "127.0.0.1",
                 "firmware_variant": "Simulation",
                 "commissioned": "true",
-                "enable_blade": "false",
+                "enable_blade": "true",
                 "enable_input": "false",
                 "enable_bms": "false",
                 "linear_mps_per_duty": "1.0",
@@ -115,18 +115,24 @@ def main():
             until(lambda: pub.get_subscription_count() > 0, 5, "single command subscriber")
             seq = 1
 
-            def drive_until(speed, reached, timeout):
+            def publish_permit(speed=None, blade=False, blade_request=0):
                 nonlocal seq
+                msg = ActuatorCommand()
+                msg.header.stamp = n.get_clock().now().to_msg()
+                msg.session_id = token
+                msg.sequence = seq
+                seq += 1
+                msg.enable_drive = speed is not None
+                if speed is not None:
+                    msg.twist.linear.x = speed
+                msg.enable_blade = blade
+                msg.blade_request_id = blade_request
+                pub.publish(msg)
+
+            def drive_until(speed, reached, timeout):
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and not reached():
-                    msg = ActuatorCommand()
-                    msg.header.stamp = n.get_clock().now().to_msg()
-                    msg.session_id = token
-                    msg.sequence = seq
-                    seq += 1
-                    msg.enable_drive = True
-                    msg.twist.linear.x = speed
-                    pub.publish(msg)
+                    publish_permit(speed)
                     rclpy.spin_once(n, timeout_sec=0.025)
                     time.sleep(0.015)
 
@@ -135,11 +141,27 @@ def main():
             until(lambda: abs(odom[0].twist.twist.linear.x) < 0.015, 3, "independent deadline stop")
             travel = first - odom[0].pose.pose.position.x
             assert not hw[0].dock_contact and not hw[0].charging
+            power_id = seq
+
+            def blade_feedback(blade, request, evidence):
+                publish_permit(blade=blade, blade_request=request)
+                return hw[0].blade_request_id == request and hw[0].blade_request_state == evidence
+
+            until(lambda: blade_feedback(True, power_id, HardwareStatus.BLADE_POWER_SENT) and
+                  hw[0].blade_rpm_after_power and abs(hw[0].blade_rpm) > 700, 5,
+                  "RPM measured after a correlated blade transmission")
+            rest_id = seq
+            neutral_since = time.monotonic()
+            until(lambda: blade_feedback(False, rest_id, HardwareStatus.BLADE_REST_CONFIRMED), 20,
+                  "correlated standstill after the watchdog")
+            assert time.monotonic() - neutral_since > 13
+            assert abs(hw[0].blade_rpm) < 1
+
             drive_until(0.10, lambda: hw[0].dock_contact and hw[0].charging, 8)
             assert hw[0].dock_contact and hw[0].charging, "Charger feedback absent on physical return"
             assert not hw[0].blade_feedback_valid or abs(hw[0].blade_rpm) < 1
             print(
-                f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, dock contact and charging verified"
+                f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, blade standstill, dock contact and charging verified"
             )
         finally:
             if rclpy.ok():

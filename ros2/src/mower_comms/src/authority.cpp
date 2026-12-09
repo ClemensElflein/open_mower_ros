@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <random>
@@ -12,27 +13,36 @@
 namespace mower_comms {
 namespace {
 constexpr auto blade_sample_max_age = 1500ms;
-// The native bridge watches blade commands for 1 s and publishes new samples.
-constexpr auto native_blade_hold = 1500ms;
-// The reviewed V2 firmware retains its command for 10 s, checks the watchdog
-// every 500 ms, retains an ESC sample for 1 s and reports it every 500 ms.
-// The remaining margin covers the dedicated link and host timestamp projection.
-// An outgoing zero-duty UDP call supplies no evidence that duty was applied.
-constexpr auto v2_blade_hold = 14s;
+// Upper bounds include the command watchdog, its scheduling interval and
+// transport/actuator margin. RPM delays bound caching before the wire report.
+constexpr BladeTiming native_blade_timing{1200ms, 300ms};
+constexpr BladeTiming v2_blade_timing{13s, 1s};
+constexpr BladeTiming simulated_blade_timing{13900ms, 100ms};
 }  // namespace
 
-std::optional<Clock::duration> blade_direction_hold(bool v1, std::string_view firmware, std::string_view variant) {
-  if (v1) return native_blade_hold;
-  if (variant == "Simulation" && firmware == "1.0.0-simulation") return v2_blade_hold;
-  if (firmware == "v1.5.0" || firmware == "v1.5.0-9-g1193063" || firmware == "1193063" ||
-      firmware == "1193063db99987aae0f03807bce51d20573d8c6b") return v2_blade_hold;
+std::optional<BladeTiming> blade_timing(bool v1, std::string_view firmware, std::string_view variant) {
+  if (v1) return native_blade_timing;
+  if (variant == "Simulation" && firmware == "1.0.0-simulation") return simulated_blade_timing;
+  if (firmware == "v1.4.0" || firmware == "v1.4.1" || firmware == "v1.4.2" || firmware == "v1.4.3" ||
+      firmware == "v1.5.0" || firmware == "v1.5.0-9-g1193063" || firmware == "1193063" ||
+      firmware == "1193063db99987aae0f03807bce51d20573d8c6b") return v2_blade_timing;
   return {};
 }
 
+bool BladeDirectionGuard::measured_after(Clock::time_point rpm_time, Clock::time_point after, Clock::time_point now) const {
+  return timing_.power_hold > Clock::duration::zero() && after != Clock::time_point{} &&
+      rpm_time <= now && now - rpm_time < blade_sample_max_age && rpm_time - timing_.rpm_delay > after;
+}
+
+bool BladeDirectionGuard::stopped(double rpm, Clock::time_point rpm_time, Clock::time_point after,
+                                  Clock::time_point now) const {
+  // A transmitted zero-duty packet is not an applied-duty acknowledgement.
+  return measured_after(rpm_time, std::max(after, last_possible_power_ + timing_.power_hold), now) &&
+      std::isfinite(rpm) && std::abs(rpm) <= 5.0;
+}
+
 bool BladeDirectionGuard::allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) const {
-  if (direction_ == reverse) return true;
-  return hold_ > Clock::duration::zero() && rpm_time > last_possible_power_ + hold_ &&
-      rpm_time <= now && now - rpm_time < blade_sample_max_age && std::isfinite(rpm) && std::abs(rpm) < 1.0;
+  return direction_ == reverse || (std::abs(rpm) < 1.0 && stopped(rpm, rpm_time, {}, now));
 }
 
 void BladeDirectionGuard::observe_output(const Target& target, Clock::time_point attempted_at) {
@@ -43,11 +53,11 @@ void BladeDirectionGuard::observe_output(const Target& target, Clock::time_point
   last_possible_power_ = attempted_at;
 }
 
-void BladeDirectionGuard::start_session(Clock::time_point now, Clock::duration hold) {
+void BladeDirectionGuard::start_session(Clock::time_point now, BladeTiming timing) {
   // A reconnect or new host process may inherit an outstanding command.
   direction_.reset();
   last_possible_power_ = now;
-  hold_ = hold;
+  timing_ = timing;
 }
 
 std::optional<bool> TemperatureGuard::update(double temperature, Clock::time_point sample, Clock::time_point now,

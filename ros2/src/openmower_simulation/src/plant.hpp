@@ -12,6 +12,7 @@ struct ChassisVelocity {
   double forward{}, lateral{}, yaw_rate{};
 };
 struct Observation {
+  Clock::time_point blade_sample_time{};
   double x{}, y{}, yaw{}, wheel_vx{}, wheel_wz{}, rpm{};
   ChassisVelocity motion;
   double battery{28.4};
@@ -158,6 +159,7 @@ class Plant {
     if (sample_.rpm * rpm_target < 0) rpm_target = 0.;
     const double limit = (std::abs(rpm_target) < std::abs(sample_.rpm) ? 6500. : 3500.) * dt;
     sample_.rpm += std::clamp(rpm_target - sample_.rpm, -limit, limit);
+    sample_.blade_sample_time = now;
     if (!external_) {
       sample_.wheel_vx += std::clamp(target.vx - sample_.wheel_vx, -1.5 * dt, 1.5 * dt);
       sample_.wheel_wz += std::clamp(target.wz - sample_.wheel_wz, -4. * dt, 4. * dt);

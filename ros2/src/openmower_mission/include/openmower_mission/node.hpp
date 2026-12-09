@@ -92,10 +92,7 @@ class MissionNode final : public rclcpp::Node {
   };
 
   struct BladeSpinUp {
-    std::string session;
     Clock::time_point started;
-    Clock::time_point first_permit{};
-    std::optional<rclcpp::Time> first_permit_stamp;
     Clock::time_point powered{};
     bool direction_wait_observed{false};
   };
@@ -125,7 +122,8 @@ class MissionNode final : public rclcpp::Node {
   bool blade_running() const;
   bool blade_stopped() const;
   bool blade_off_motion_ready() const;
-  bool blade_spinup_status_is_current() const;
+  bool blade_status_matches(std::uint64_t request, std::uint8_t evidence) const;
+  Clock::duration blade_rest_timeout() const;
   bool blade_direction_waiting() const;
   bool blade_spinup_confirmed() const;
   std::string_view blade_spinup_fault();
@@ -195,7 +193,8 @@ class MissionNode final : public rclcpp::Node {
   void recover_goal();
   void finish_recovery();
   void check_recovery_status(const GoalStatus& status);
-  void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail);
+  void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail,
+                     bool blade_confirmed = false);
 
   template <typename Action>
   bool send(const typename rclcpp_action::Client<Action>::SharedPtr& client, const typename Action::Goal& request,
@@ -326,8 +325,7 @@ class MissionNode final : public rclcpp::Node {
   std::optional<rclcpp::Time> ack_confirm_after_;
   std::optional<std::int64_t> ack_request_id_;
   std::optional<rclcpp::Time> first_charge_stamp_;
-  std::optional<rclcpp::Time> blade_stop_after_;
-  Clock::time_point blade_stop_requested_{};
+  std::uint64_t blade_power_request_{}, blade_rest_request_{};
   std::optional<rclcpp::Time> outline_requested_after_;
   std::size_t last_controller_index_{};
   Clock::time_point recovery_last_cancel_{};

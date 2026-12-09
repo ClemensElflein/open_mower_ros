@@ -106,7 +106,8 @@ class Blade : public MowerServiceBase {
   }
   void tick() {
     const auto s = plant_.snapshot();
-    if (!s.live) return;
+    // The host treats a simulated RPM report as at most 100 ms old.
+    if (!s.live || Clock::now() - s.blade_sample_time >= std::chrono::milliseconds(100)) return;
     StartTransaction();
     SendMowerStatus(MowerEscStatus::OK);
     SendRainDetected(s.rain);

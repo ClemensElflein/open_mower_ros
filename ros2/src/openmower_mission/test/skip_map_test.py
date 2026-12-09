@@ -85,7 +85,7 @@ class Sample(Node):
         return CancelResponse.ACCEPT
 
     def publish_hardware(self):
-        hardware = HardwareStatus(session_id='hardware', online=True, emergency_known=True, drive_ready=True,
+        hardware = HardwareStatus(session_id='hardware', online=True, emergency_known=True, drive_ready=True, blade_power_available=True,
                                   blade_feedback_valid=True)
         pose = PoseWithCovarianceStamped()
         pose.header.stamp = self.get_clock().now().to_msg()

@@ -84,12 +84,19 @@ int main() {
   check(unknown.known && unknown.active);
   const auto no_evidence = observe_emergency(0x8000, 0x4, 0x100, 1, false);
   check(!no_evidence.known && !no_evidence.active);
-  const auto native_hold = blade_direction_hold(true, "openmower-v1-bridge/1.0.0", "YardForce");
-  const auto v2_hold = blade_direction_hold(false, "v1.5.0-9-g1193063", "YardForce");
-  check(native_hold == 1500ms && v2_hold == 14s);
-  check(!blade_direction_hold(false, "unknown", "YardForce"));
-  check(!blade_direction_hold(false, "v1.5.0-9-g1193063-dirty", "YardForce"));
-  check(!blade_direction_hold(false, "v1.5.1", "YardForce"));
+  const auto native_hold = blade_timing(true, "openmower-v1-bridge/1.0.0", "YardForce");
+  const auto v2_hold = blade_timing(false, "v1.5.0-9-g1193063", "YardForce");
+  check(native_hold && native_hold->power_hold + native_hold->rpm_delay == 1500ms);
+  check(v2_hold && v2_hold->power_hold + v2_hold->rpm_delay == 14s);
+  for (const auto* release : {"v1.4.0", "v1.4.1", "v1.4.2", "v1.4.3", "v1.5.0"}) {
+    check(blade_timing(false, release, "YardForce") == v2_hold);
+  }
+  const auto sim = blade_timing(false, "1.0.0-simulation", "Simulation");
+  check(sim && sim->rpm_delay == 100ms);
+  check(!blade_timing(false, "unknown", "YardForce"));
+  check(!blade_timing(false, "v1.4.3-custom", "YardForce"));
+  check(!blade_timing(false, "v1.5.0-9-g1193063-dirty", "YardForce"));
+  check(!blade_timing(false, "v1.5.1", "YardForce"));
   BladeDirectionGuard direction;
   direction.start_session(arrival, *v2_hold);
   check(!direction.allow(false, 0, arrival, arrival));
@@ -116,6 +123,7 @@ int main() {
     direction.observe_output(neutral, now);
     if (elapsed > 10500ms) firmware_forward = false;
     check(!direction.allow(true, 0, now, now));
+    check(!direction.stopped(0, now, last_attempt + 50ms, now));
     if (elapsed < 10500ms) check(firmware_forward);
   }
   check(!firmware_forward);
@@ -124,6 +132,14 @@ int main() {
   check(!direction.allow(true, 800, reverse, reverse));
   check(!direction.allow(true, NAN, reverse, reverse));
   check(direction.allow(true, 0, reverse, reverse));
+  // A new aggregate report can still contain the ESC's pre-stop zero.
+  // Rest needs a measurement beyond both the watchdog and this off request.
+  const auto off_request = reverse + 50ms;
+  check(!direction.stopped(0, reverse, off_request, off_request));
+  check(!direction.stopped(0, off_request + 1s, off_request, off_request + 1s));
+  check(direction.stopped(0, off_request + 1050ms, off_request, off_request + 1050ms));
+  check(!direction.measured_after(off_request + 500ms, off_request, off_request + 500ms));
+  check(direction.measured_after(off_request + 1050ms, off_request, off_request + 1050ms));
   direction.observe_output({.blade = true, .reverse_blade = true}, reverse);
 
   // The previous process or lease may have left nonzero duty. Even the

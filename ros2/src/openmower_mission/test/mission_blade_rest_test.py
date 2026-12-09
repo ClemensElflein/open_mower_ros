@@ -7,7 +7,7 @@ import threading
 import time
 
 from openmower_interfaces.action import PlanCoverage
-from openmower_interfaces.msg import CoverageSegment
+from openmower_interfaces.msg import CoverageSegment, HardwareStatus
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 
@@ -23,6 +23,8 @@ class CoastFixture(Fixture):
         self.emergency_latched = False
         self.navigation_active = True
         self.coasting = True
+        self.cached_zero = False
+        self.suppress_power_rpm = False
         self.blade_energized = False
         self.approach_goals = 0
 
@@ -30,7 +32,15 @@ class CoastFixture(Fixture):
         super().receive(message)
         self.blade_energized |= message.enable_blade
 
+    def blade_evidence(self, hardware, active):
+        super().blade_evidence(hardware, active)
+        if self.cached_zero and hardware.blade_request_state == HardwareStatus.BLADE_REST_CONFIRMED:
+            # A cached pre-stop sample is being republished under a new aggregate header.
+            hardware.blade_request_state = HardwareStatus.BLADE_REQUEST_NONE
+
     def measured_blade_rpm(self, active):
+        if self.cached_zero or (self.suppress_power_rpm and self.output.enable_blade):
+            return 0.0
         powered = super().measured_blade_rpm(active)
         return powered or (350.0 if self.coasting and self.blade_energized else 0.0)
 
@@ -85,6 +95,9 @@ def scenario(fixture, executable, chart, path):
         assert_stopped(fixture)
         assert fixture.approach_goals == 1
         fixture.feedback_available = True
+        fixture.cached_zero = True
+        assert_stopped(fixture)
+        fixture.cached_zero = False
         assert_stopped(fixture)
         fixture.coasting = False
         fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
@@ -96,14 +109,17 @@ def scenario(fixture, executable, chart, path):
         fixture.manual_request = 0.0
         time.sleep(0.10)
         fixture.manual_request = 0.15
+        fixture.suppress_power_rpm = True
         fixture.start_manual_mowing("coast-manual")
         until(lambda: fixture.output.enable_blade, "authorized manual blade")
         fixture.coasting = True
+        fixture.cached_zero = True
         assert fixture.send("StopManualMowing", "coast-manual-stop").accepted
         fixture.manual_request = 0.0
         time.sleep(0.15)
         fixture.manual_request = 0.15
         assert_stopped(fixture)
+        fixture.cached_zero = False
         fixture.coasting = False
         until(lambda: fixture.output.enable_drive and not fixture.output.enable_blade,
               "manual drive resumed after fresh measured blade rest")

@@ -37,20 +37,29 @@ struct Target {
   double angular{};
   bool blade{};
   bool reverse_blade{};
+  uint64_t blade_request_id{};
 };
 
-std::optional<Clock::duration> blade_direction_hold(bool v1, std::string_view firmware, std::string_view variant);
+struct BladeTiming {
+  Clock::duration power_hold;
+  Clock::duration rpm_delay;
+  bool operator==(const BladeTiming&) const = default;
+};
+
+std::optional<BladeTiming> blade_timing(bool v1, std::string_view firmware, std::string_view variant);
 
 class BladeDirectionGuard {
  public:
   bool allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) const;
   void observe_output(const Target& target, Clock::time_point attempted_at);
-  void start_session(Clock::time_point now, Clock::duration hold);
+  void start_session(Clock::time_point now, BladeTiming timing);
+  bool stopped(double rpm, Clock::time_point rpm_time, Clock::time_point after, Clock::time_point now) const;
+  bool measured_after(Clock::time_point rpm_time, Clock::time_point after, Clock::time_point now) const;
 
  private:
   std::optional<bool> direction_;
   Clock::time_point last_possible_power_{};
-  Clock::duration hold_{};
+  BladeTiming timing_{};
 };
 
 class TemperatureGuard {

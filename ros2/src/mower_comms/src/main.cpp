@@ -181,7 +181,7 @@ class Supervisor final {
           EmergencyReason::LATCH, emergency_sample);
       const bool wheel_feedback = fresh(sample.left_time, now, 700ms) && fresh(sample.right_time, now, 700ms) &&
           sample.left_ok && sample.right_ok;
-      const bool blade_feedback = config_.enable_blade && fresh(sample.blade_time, now, 1500ms) && fresh(sample.rpm_time, now, 1500ms) &&
+      const bool blade_feedback = fresh(sample.blade_time, now, 1500ms) && fresh(sample.rpm_time, now, 1500ms) &&
           sample.blade_ok && std::isfinite(sample.blade_rpm);
       HardwareStatus msg;
       msg.header.stamp = node_->now();
@@ -191,9 +191,13 @@ class Supervisor final {
       msg.emergency_known = sample.peers_match && sample.claimed[EMERGENCY] && emergency.known;
       msg.emergency_active = sample.peers_match && sample.claimed[EMERGENCY] && emergency.active;
       msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
-      const auto direction_hold = blade_direction_hold(v1, sample.firmware, sample.robot_variant);
-      msg.blade_reversible = config_.enable_blade && config_.blade_reversible &&
-          sample.compatible && direction_hold.has_value();
+      const auto timing = blade_timing(v1, sample.firmware, sample.robot_variant);
+      msg.blade_power_available = config_.enable_blade && config_.blade_target != 0. && sample.compatible && timing.has_value();
+      msg.blade_reversible = msg.blade_power_available && config_.blade_reversible;
+      if (timing) {
+        msg.blade_rest_hold_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            timing->power_hold + timing->rpm_delay).count();
+      }
       msg.blade_feedback_valid = msg.online && blade_feedback;
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
       msg.dock_contact = config_.dock_voltage > 0 && contact.value > config_.dock_voltage;
@@ -222,7 +226,7 @@ class Supervisor final {
         }
         authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
             emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
-            wheel_feedback, blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
+            wheel_feedback, msg.blade_power_available && blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
                 contact_known_during_failure &&
                 (!config_.motor_temperature_required || temperature.has_value()),
             sample.emergency_time}, now);
@@ -240,6 +244,8 @@ class Supervisor final {
       else if (msg.emergency_latched || msg.emergency_active) msg.fault_code = "HARDWARE_EMERGENCY";
       else if (!wheel_feedback) msg.fault_code = "HARDWARE_DRIVE_FEEDBACK";
       else if (!authority_.commissioned()) msg.fault_code = "HARDWARE_UNCOMMISSIONED";
+      else if (config_.enable_blade && !timing) msg.fault_code = "HARDWARE_BLADE_TIMING_UNVERIFIED";
+      else if (config_.enable_blade && config_.blade_target == 0.) msg.fault_code = "HARDWARE_BLADE_DUTY_ZERO";
       else if (config_.enable_blade && config_.motor_temperature_required && !temperature) {
         msg.fault_code = "HARDWARE_MOTOR_TEMPERATURE_UNKNOWN";
       }
@@ -248,21 +254,38 @@ class Supervisor final {
         next_heartbeat = now + 500ms;
       }
       last_clear_ = clear;
-      if (msg.blade_reversible && msg.online) {
-        if (blade_session_ != msg.session_id) {
-          blade_session_ = msg.session_id;
-          blade_direction_.start_session(now, *direction_hold);
-        }
-        if (target.blade && !blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now)) {
-          target.blade = false;
-          if (msg.fault_code.empty()) msg.fault_code = "HARDWARE_BLADE_DIRECTION_WAIT";
-        }
-      } else {
-        blade_session_.clear();
-        if (target.reverse_blade) target.blade = false;
+      if (blade_session_ != msg.session_id || blade_timing_ != timing) {
+        blade_session_ = msg.session_id;
+        blade_timing_ = timing;
+        blade_direction_.start_session(now, timing.value_or(BladeTiming{}));
+        blade_request_id_ = 0;
       }
-      channels_.send_target(target);
-      if (msg.blade_reversible) blade_direction_.observe_output(target, Clock::now());
+      if (blade_request_id_ != target.blade_request_id) {
+        blade_request_id_ = target.blade_request_id;
+        blade_request_since_ = now;
+        blade_power_since_ = {};
+      }
+      const bool direction_wait = target.blade && msg.blade_reversible &&
+          !blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now);
+      if (direction_wait) {
+        target.blade = false;
+        if (msg.fault_code.empty()) msg.fault_code = "HARDWARE_BLADE_DIRECTION_WAIT";
+      }
+      const bool sent = channels_.send_target(target);
+      const auto attempted_at = Clock::now();
+      blade_direction_.observe_output(target, attempted_at);
+      if (sent && target.blade && blade_power_since_ == Clock::time_point{}) blade_power_since_ = attempted_at;
+      if (sent && msg.blade_feedback_valid && blade_request_id_ != 0) {
+        msg.blade_request_id = blade_request_id_;
+        if (direction_wait) {
+          msg.blade_request_state = HardwareStatus::BLADE_DIRECTION_WAIT;
+        } else if (target.blade) {
+          msg.blade_request_state = HardwareStatus::BLADE_POWER_SENT;
+          msg.blade_rpm_after_power = blade_direction_.measured_after(sample.rpm_time, blade_power_since_, now);
+        } else if (blade_direction_.stopped(msg.blade_rpm, sample.rpm_time, blade_request_since_, now)) {
+          msg.blade_request_state = HardwareStatus::BLADE_REST_CONFIRMED;
+        }
+      }
       status_->publish(msg);
       if (now >= next_telemetry) {
         HardwareTelemetry telemetry;
@@ -305,7 +328,7 @@ class Supervisor final {
     const Target requested{msg.enable_drive ? msg.twist.linear.x : 0,
         msg.enable_drive ? msg.twist.angular.z : 0,
         msg.enable_blade && config_.enable_blade && (!msg.reverse_blade || config_.blade_reversible),
-        msg.reverse_blade};
+        msg.reverse_blade, msg.blade_request_id};
     const auto received = Clock::now();
     const auto issued = received - std::chrono::nanoseconds((now - stamp).nanoseconds());
     if (authority_.command(msg.session_id, msg.sequence, requested, issued, received)) {
@@ -333,8 +356,11 @@ class Supervisor final {
     add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
     add("emergency", status.emergency_reason);
     add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
-    if (config_.blade_reversible && !status.blade_reversible && status.online)
-      add("blade direction", "Reversal disabled because the firmware watchdog duration is unverified");
+    if (status.fault_code == "HARDWARE_BLADE_TIMING_UNVERIFIED") {
+      add("blade power", "Install firmware with verified standstill timing to enable mowing");
+    } else if (status.fault_code == "HARDWARE_BLADE_DUTY_ZERO") {
+      add("blade power", "Configure a nonzero blade duty to enable mowing");
+    }
     add("motor temperature", temperature_known ? std::to_string(sample.motor_temperature) : "unknown");
     add("battery voltage", valid_voltage(battery.value) ? std::to_string(battery.value) : "unknown");
     add("battery voltage source", power_source_name(battery.source));
@@ -361,6 +387,9 @@ class Supervisor final {
   std::string last_fault_, last_command_session_;
   int64_t last_command_stamp_{};
   BladeDirectionGuard blade_direction_;
+  std::optional<BladeTiming> blade_timing_;
+  uint64_t blade_request_id_{};
+  Clock::time_point blade_request_since_{}, blade_power_since_{};
   std::string blade_session_;
   rclcpp::Publisher<HardwareStatus>::SharedPtr status_;
   rclcpp::Publisher<HardwareTelemetry>::SharedPtr telemetry_;
