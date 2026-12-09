@@ -67,6 +67,10 @@ _register("HARDWARE_BLADE_DIRECTION_WAIT", "waiting",
           "The blade is held at zero while the motor command watchdog expires and the controller confirms standstill.",
           "cutting", "Keep clear and allow the firmware wait to finish. If it persists, check the reported blade RPM and firmware link.",
           "Fresh RPM confirms that the blade is stopped after the watchdog interval.")
+_register("BLADE_DIRECTION_WAIT_TIMEOUT BLADE_REST_UNCONFIRMED", "operator",
+          "The motor controller has not confirmed that the blade can safely move to its next phase.",
+          "blade and travel", "Keep clear. Check the blade RPM reading and ESC link with the mower powered down.",
+          "Fresh feedback confirms standstill, the direction guard clears and the operator resumes.")
 _register("HARDWARE_MOTOR_TEMPERATURE_UNKNOWN", "operator",
           "Cutting is blocked because the blade motor temperature is unavailable.", "cutting",
           "With the mower powered down and the blade isolated, check the configured motor sensor and controller wiring.",
