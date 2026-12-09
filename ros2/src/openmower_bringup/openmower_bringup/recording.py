@@ -10,7 +10,8 @@ from .configuration import ConfigError, mapping
 
 OBSERVATIONS = (
     "/tf", "/tf_static", "/map", "/odom", "/hardware/status", "/hardware/telemetry",
-    "/hardware/twist", "/hardware/imu", "/hardware/fix", "/hardware/gnss_course",
+    "/hardware/twist", "/hardware/imu", "/hardware/fix", "/hardware/gnss_local",
+    "/hardware/gnss_course", "/hardware/gnss_velocity", "/hardware/gnss_heading",
     "/localization/status", "/localization/pose", "/mission/state", "/mission/transitions",
     "/mission/active_plan", "/diagnostics", "/diagnostics_agg", "/simulation/observed_odom",
 )
@@ -63,21 +64,20 @@ def recording_settings(config):
                 files=positive_integer("files_per_session", 8))
 
 
-def recorder_commands(config, data):
+def recorder_commands(config, data, *, use_sim_time=False):
     settings = recording_settings(config)
     snapshot = bool(settings["snapshot_cache_bytes"] and settings["snapshot_seconds"])
     if settings["mode"] == "off" and not snapshot:
         return []
     root = Path(settings["directory"] or Path(data) / "recordings")
-    try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        prefix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
-        session = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-    except OSError as error:
-        raise ConfigError(f"Cannot create a private recording in {root}. Check the directory and free space.") from error
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prefix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+    session = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     base = ["ros2", "bag", "record", "-s", "mcap", "--disable-keyboard-controls",
             "--storage-preset-profile", "zstd_fast", "--max-bag-size", str(settings["split_bytes"]),
             "--max-bag-files", str(settings["files"]), "--repeat-all-transient-local"]
+    if use_sim_time:
+        base.append("--use-sim-time")
     result = []
     if settings["mode"] != "off":
         topics = ["--all-topics"] if settings["mode"] == "all" else ["--topics", *DIAGNOSTICS]
@@ -94,7 +94,18 @@ def playback_command(bag):
     if not ((path.is_dir() and (path / "metadata.yaml").is_file()) or
             (path.is_file() and path.suffix in (".mcap", ".db3"))):
         raise ConfigError("Select an MCAP, DB3 or ROS 2 bag directory containing metadata.yaml")
-    # Every published sample, including the player's generated clock, has a
-    # distinct replay name. No recorded command or service request is played.
-    return ["ros2", "bag", "play", str(path), "--disable-keyboard-controls", "--clock", "30",
-            "--topics", *OBSERVATIONS, "--remap", *(f"{name}:=/replay{name}" for name in (*OBSERVATIONS, "/clock"))]
+    from rosbag2_py import Info
+
+    try:
+        storage = {".mcap": "mcap", ".db3": "sqlite3"}.get(path.suffix, "") if path.is_file() else ""
+        metadata = Info().read_metadata(str(path), storage)
+    except RuntimeError as error:
+        raise ConfigError(f"Cannot read the ROS 2 recording metadata in {path}.") from error
+    has_clock = any(t.topic_metadata.name == "/clock" and t.topic_metadata.type == "rosgraph_msgs/msg/Clock"
+                    and t.message_count > 0 for t in metadata.topics_with_message_count)
+    # Older Gazebo bags used wall time for storage and simulation time in the
+    # messages. Replaying their recorded clock preserves the sensor/TF time domain.
+    clock = [] if has_clock else ["--clock", "30"]
+    topics = (*OBSERVATIONS, "/clock") if has_clock else OBSERVATIONS
+    return ["ros2", "bag", "play", str(path), "--disable-keyboard-controls", *clock,
+            "--topics", *topics, "--remap", *(f"{name}:=/replay{name}" for name in (*OBSERVATIONS, "/clock"))]

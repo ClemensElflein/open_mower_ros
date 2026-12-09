@@ -65,7 +65,13 @@ def start(context):
     if not simulated:
         migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
     common = {"use_sim_time": simulated and option("plant_backend") == "gazebo"}
-    actions = [ExecuteProcess(cmd=cmd, output="screen") for cmd in recorder_commands(cfg, data)]
+    actions = []
+    try:
+        recordings = recorder_commands(cfg, data, use_sim_time=common["use_sim_time"])
+    except OSError as error:
+        get_logger("openmower_bringup.recording").warning(f"Cannot initialize diagnostic recordings. {error}")
+    else:
+        actions.extend(ExecuteProcess(cmd=cmd, output="screen") for cmd in recordings)
     if option("start_sim_broker") == "true":
         if not simulated:
             raise ConfigError("The test broker is available only in the simulation hardware profile.")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Nav2 shutdown and mower startup isolation with real launch exit events."""
+"""Exercise Nav2 shutdown, recovery and mower startup isolation with real launch events."""
 
 import argparse
 import json
@@ -13,12 +13,12 @@ import time
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler
-from launch.event_handlers import OnProcessExit
+from launch.event_handlers import OnProcessExit, OnProcessStart
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from lifecycle_msgs.msg import State, Transition
 from lifecycle_msgs.srv import ChangeState, GetState
-from nav_msgs.msg import OccupancyGrid
+from nav_msgs.msg import OccupancyGrid, Odometry
 from openmower_interfaces.srv import GetMap, MissionCommand
 from rcl_interfaces.srv import GetParameters
 import rclpy
@@ -29,8 +29,10 @@ from std_srvs.srv import Trigger
 import yaml
 
 
-CASES = ('frozen-clock', 'manual-frozen-clock', 'invalid-planner')
+CASES = ('frozen-clock', 'manual-frozen-clock', 'invalid-planner', 'host-recovery')
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+RECOVERY_NAMESPACE = '/recovery_mower'
+RECOVERY_ODOM = f'{RECOVERY_NAMESPACE}/recovery_odom'
 
 
 def generate_launch_description():
@@ -43,7 +45,15 @@ def generate_launch_description():
             args = {'config': str(work / 'mower.yaml'), 'data_dir': str(work / 'data'), 'start_sim_broker': 'true'}
         else:
             package, filename = 'openmower_navigation', 'navigation.launch.py'
-            args = {'use_sim_time': 'true', 'autostart': str(case == 'frozen-clock').lower()}
+            args = {'use_sim_time': 'true', 'autostart': str(case != 'manual-frozen-clock').lower()}
+            if case == 'host-recovery':
+                args.update(namespace=RECOVERY_NAMESPACE, standalone='false', odom_topic=RECOVERY_ODOM,
+                            params_file=str(work / 'nav2.yaml'))
+
+        def record_start(event, _context):
+            with (work / 'process-starts.jsonl').open('a') as records:
+                name = event.process_name.rsplit('-', 1)[0]
+                records.write(json.dumps({'name': name, 'pid': event.pid}) + '\n')
 
         def record_exit(event, _context):
             with (work / 'process-exits.jsonl').open('a') as records:
@@ -52,6 +62,7 @@ def generate_launch_description():
 
         launch_file = Path(get_package_share_directory(package)) / 'launch' / filename
         return [
+            RegisterEventHandler(OnProcessStart(on_start=record_start)),
             RegisterEventHandler(OnProcessExit(on_exit=record_exit)),
             IncludeLaunchDescription(PythonLaunchDescriptionSource(str(launch_file)), launch_arguments=args.items()),
         ]
@@ -67,23 +78,19 @@ def launch_command(case, work):
     return ['ros2', 'launch', str(Path(__file__).resolve()), f'case:={case}', f'artifacts:={work}']
 
 
+def process_records(work, kind):
+    path = work / f'process-{kind}.jsonl'
+    if path.exists():
+        return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith('\n')]
+    return []
+
+
 def exit_codes(work):
-    path = work / 'process-exits.jsonl'
-    if not path.exists():
-        return {}
-    codes = {}
-    for line in path.read_text().splitlines(keepends=True):
-        if line.endswith('\n'):
-            entry = json.loads(line)
-            codes[entry['name']] = entry['code']
-    return codes
+    return {entry['name']: entry['code'] for entry in process_records(work, 'exits')}
 
 
-def frozen_clock(case, work):
-    from smoke_navigation import Plant
-
-    plant = Plant()
-    occupancy = plant.create_publisher(OccupancyGrid, 'map', LATCHED)
+def publish_map(plant, topic):
+    occupancy = plant.create_publisher(OccupancyGrid, topic, LATCHED)
     grid = OccupancyGrid()
     grid.header.frame_id = 'map'
     grid.info.width = grid.info.height = 140
@@ -91,6 +98,13 @@ def frozen_clock(case, work):
     grid.info.origin.orientation.w = 1.0
     grid.data = [0] * (grid.info.width * grid.info.height)
     occupancy.publish(grid)
+
+
+def frozen_clock(case, work):
+    from smoke_navigation import Plant
+
+    plant = Plant()
+    publish_map(plant, 'map')
     clock = plant.create_publisher(Clock, '/clock', 10)
     ticks = plant.create_timer(0.02, lambda: clock.publish(Clock(clock=plant.get_clock().now().to_msg())))
     with (work / 'navigation.log').open('wb') as log:
@@ -130,6 +144,75 @@ def frozen_clock(case, work):
         assert proc.wait(timeout=4.5) == 0, exit_codes(work)
         assert exit_codes(work).get('navigation_host') == 0, exit_codes(work)
         print(f'{case}: Nav2 host and launch exited cleanly with /clock stopped', flush=True)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+        plant.destroy_node()
+
+
+def host_recovery(case, work):
+    from smoke_navigation import Plant, spin_until
+
+    stock = Path(get_package_share_directory('openmower_navigation')) / 'config' / 'nav2.yaml'
+    nav = yaml.safe_load(stock.read_text())
+    costmaps = ('global_costmap', 'local_costmap')
+    for name in costmaps:
+        nav[name][name]['ros__parameters']['initial_transform_timeout'] = 8.0
+    (work / 'nav2.yaml').write_text(yaml.safe_dump(nav))
+
+    plant = Plant()
+    plant.destroy_publisher(plant.odom)
+    plant.odom = plant.create_publisher(Odometry, RECOVERY_ODOM, 10)
+    map_to_odom = plant.transform('map', 'odom', 0.0, 0.0, 0.0)
+    plant.create_timer(0.2, lambda: plant.static_tf.sendTransform(map_to_odom))
+    clock = plant.create_publisher(Clock, '/clock', 10)
+    plant.create_timer(0.02, lambda: clock.publish(Clock(clock=plant.get_clock().now().to_msg())))
+    with (work / 'navigation.log').open('wb') as log:
+        proc = subprocess.Popen(launch_command(case, work), stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+    def host_pids():
+        return [entry['pid'] for entry in process_records(work, 'starts') if entry['name'] == 'navigation_host']
+
+    def verify_active(startup_exits):
+        spin_until(plant, lambda: sum(entry['name'] == 'activate_navigation'
+                                      for entry in process_records(work, 'exits')) == startup_exits,
+                   'recovered startup helper exit', 20)
+        assert exit_codes(work)['activate_navigation'] == 0, exit_codes(work)
+        manager = f'{RECOVERY_NAMESPACE}/lifecycle_manager_navigation/is_active'
+        assert plant.call(Trigger, manager, Trigger.Request()).success
+        for name in costmaps:
+            parameters = plant.call(GetParameters, f'{RECOVERY_NAMESPACE}/{name}/{name}/get_parameters',
+                                    GetParameters.Request(names=['use_sim_time', 'initial_transform_timeout']))
+            assert parameters.values[0].bool_value, f'{name} lost use_sim_time during recovery'
+            assert parameters.values[1].double_value == 8.0, f'{name} lost its parameter file during recovery'
+        assert all(namespace == RECOVERY_NAMESPACE for name, namespace in plant.get_node_names_and_namespaces()
+                   if name in ('planner_server', 'controller_server', 'lifecycle_manager_navigation'))
+
+    try:
+        startup_service = plant.create_client(GetParameters, f'{RECOVERY_NAMESPACE}/navigation_startup/get_parameters')
+        # Withhold the map until the initial helper can be observed.
+        spin_until(plant, lambda: host_pids() and startup_service.service_is_ready(), 'initial startup helper', 15)
+        first, = host_pids()
+        publish_map(plant, f'{RECOVERY_NAMESPACE}/map')
+        # Kill the host during a lifecycle transition, while the helper is waiting on its STARTUP request.
+        spin_until(plant, lambda: 'Activating planner_server' in (work / 'navigation.log').read_text(),
+                   'activation request in progress', 15)
+        assert 'activate_navigation' not in exit_codes(work), exit_codes(work)
+        os.kill(first, signal.SIGKILL)
+        spin_until(plant, lambda: len(host_pids()) == 2, 'restart during activation', 15)
+        codes = exit_codes(work)
+        assert codes['navigation_host'] == -signal.SIGKILL and 'activate_navigation' in codes, codes
+        verify_active(2)
+        os.kill(host_pids()[-1], signal.SIGKILL)
+        spin_until(plant, lambda: len(host_pids()) == 3, 'restart after activation', 15)
+        verify_active(3)
+        assert proc.poll() is None
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=5) == 0, exit_codes(work)
+        assert exit_codes(work).get('navigation_host') == 0, exit_codes(work)
+        print('Nav2 recovered from SIGKILL during and after activation in the same simulated namespace', flush=True)
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -193,7 +276,7 @@ def main():
     print(f'Navigation regression artifacts in {work}', flush=True)
     rclpy.init()
     try:
-        scenario = invalid_planner if args.case == 'invalid-planner' else frozen_clock
+        scenario = {'invalid-planner': invalid_planner, 'host-recovery': host_recovery}.get(args.case, frozen_clock)
         scenario(args.case, work)
     finally:
         rclpy.try_shutdown()

@@ -17,35 +17,61 @@ SIM_FOOTPRINT = '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
 
 def start_navigation(context):
     standalone = IfCondition(LaunchConfiguration('standalone')).evaluate(context)
-    activated = False
+    autostart = LaunchConfiguration('autostart')
+    autostart_enabled = IfCondition(autostart).evaluate(context)
+    startup_status = None
+    restart_pending = False
+    # Launch drops a group action's scope before delivering process exits.
+    # Capture the evaluated namespace, clock and arguments for a restarted group.
+    arguments = {key: LaunchConfiguration(key).perform(context) for key in
+                 ('namespace', 'autostart', 'standalone', 'bond_timeout', 'use_sim_time',
+                  'cmd_vel_topic', 'odom_topic', 'footprint', 'params_file')}
+    resolved_namespace = context.launch_configurations.get('ros_namespace', '/')
+
+    def restart():
+        group = GroupAction(launch_configurations=arguments, actions=[
+            PushRosNamespace(resolved_namespace),
+            SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
+            OpaqueFunction(function=start_navigation),
+        ])
+        return [LogInfo(msg='Navigation host stopped unexpectedly. Restarting its lifecycle group.'),
+                TimerAction(period=2.0, actions=[group])]
 
     def startup_exited(event, launch_context):
-        nonlocal activated
-        activated = event.returncode == 0
-        if event.returncode == 0 or launch_context.is_shutdown:
+        nonlocal startup_status
+        startup_status = event.returncode
+        if launch_context.is_shutdown:
+            return
+        if restart_pending:
+            return restart()
+        if event.returncode == 0:
             return
         if standalone:
             raise RuntimeError(f'Navigation startup exited with status {event.returncode}. Inspect the Nav2 logs.')
         return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(host)))]
 
     def host_exited(event, launch_context):
+        nonlocal restart_pending
         if launch_context.is_shutdown:
             return
         if not standalone:
-            if activated and event.returncode != 0:
-                # Restart the entire lifecycle group after a running host dies.
-                # A configuration failure never enters this branch. Mission
-                # retains its checkpoint and requires separate motion authority.
-                return [LogInfo(msg='Navigation host stopped unexpectedly. Restarting its lifecycle group.'),
-                        TimerAction(period=2.0, actions=[OpaqueFunction(function=start_navigation)])]
-            return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(startup)))]
+            # A signal can kill the host before startup finishes. The host can
+            # also return a normal error at startup when its configuration is invalid.
+            restart_pending = ((startup_status is None and event.returncode < 0) or
+                               (startup_status == 0 and event.returncode != 0))
+            if autostart_enabled and startup_status is None:
+                # The replacement has the same ROS names. Wait for the old
+                # helper to exit before sending any new lifecycle request.
+                return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(startup)))]
+            if restart_pending:
+                return restart()
+            return
         if event.returncode != 0:
             raise RuntimeError(f'Navigation host exited with status {event.returncode}. Inspect the Nav2 logs.')
         return [EmitEvent(event=Shutdown(reason='Navigation host exited.'))]
 
     share = FindPackageShare('openmower_navigation')
     namespace = LaunchConfiguration('namespace')
-    autostart = LaunchConfiguration('autostart')
     cmd_vel = LaunchConfiguration('cmd_vel_topic')
     parameters = ParameterFile(RewrittenYaml(
         source_file=LaunchConfiguration('params_file'), root_key=namespace, convert_types=False,
