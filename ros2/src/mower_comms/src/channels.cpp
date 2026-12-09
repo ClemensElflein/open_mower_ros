@@ -22,6 +22,7 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <openmower_interfaces/msg/gnss_course.hpp>
 #include <openmower_interfaces/msg/mission_state.hpp>
 #include <openmower_interfaces/srv/mission_command.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
@@ -400,6 +401,8 @@ std::string gga(double lat, double lon, double height, int quality) {
 }
 
 class Gps final : public Channel<GpsServiceInterfaceBase> {
+  using Course = openmower_interfaces::msg::GnssCourse;
+
  public:
   Gps(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::GPS, "gps", ns, ctx, state), config_(settings),
@@ -408,7 +411,11 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
         velocity_(node->create_publisher<geometry_msgs::msg::TwistWithCovarianceStamped>("hardware/gnss_velocity", rclcpp::SensorDataQoS())),
         gga_(node->create_publisher<std_msgs::msg::String>("hardware/gga", 1)),
         rtcm_(node->create_subscription<std_msgs::msg::UInt8MultiArray>("hardware/rtcm", rclcpp::QoS(10),
-            [this](const std_msgs::msg::UInt8MultiArray& msg) { inject(msg.data); })) {}
+            [this](const std_msgs::msg::UInt8MultiArray& msg) { inject(msg.data); })) {
+    if (config_.profile == "v1") {
+      course_ = node->create_publisher<Course>("hardware/gnss_course", rclcpp::SensorDataQoS());
+    }
+  }
 
  private:
   void inject(const std::vector<uint8_t>& data) {
@@ -428,6 +435,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
   void OnTransactionStart(uint64_t) override {
     position_.fill(NAN);
     velocity_sample_.fill(NAN);
+    motion_heading_ = motion_heading_accuracy_ = NAN;
     horizontal_ = vertical_ = yaw_ = yaw_accuracy_ = NAN;
     quality_.clear();
     stamp_ = sample_stamp(*node);
@@ -437,6 +445,12 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
   }
   void OnMotionVectorENUChanged(const double* value, uint32_t length) override {
     if (length == velocity_sample_.size()) std::copy_n(value, length, velocity_sample_.begin());
+  }
+  void OnMotionHeadingAndAccuracyChanged(const double* value, uint32_t length) override {
+    if (length == 2 && std::isfinite(value[0]) && std::isfinite(value[1]) && value[1] > 0) {
+      motion_heading_ = value[0];
+      motion_heading_accuracy_ = value[1];
+    }
   }
   void OnPositionHorizontalAccuracyChanged(const double& value) override { horizontal_ = value; }
   void OnPositionVerticalAccuracyChanged(const double& value) override { vertical_ = value; }
@@ -503,18 +517,30 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
       // Neither pinned firmware schema supplies the velocity covariance.
       msg.twist.covariance[0] = -1;
       velocity_->publish(msg);
+      if (course_ && quality_ == "FIX" && finite_position && finite_accuracy &&
+          std::isfinite(motion_heading_accuracy_)) {
+        Course course;
+        course.header.stamp = stamp_;
+        course.header.frame_id = config_.gps_frame;
+        course.course_rad = motion_heading_;
+        course.variance_rad2 = motion_heading_accuracy_ * motion_heading_accuracy_;
+        course.speed_mps = std::hypot(velocity_sample_[0], velocity_sample_[1]);
+        course_->publish(course);
+      }
     }
   }
   const Settings& config_;
   rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr fix_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr local_;
   rclcpp::Publisher<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr velocity_;
+  rclcpp::Publisher<Course>::SharedPtr course_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr gga_;
   rclcpp::Subscription<std_msgs::msg::UInt8MultiArray>::SharedPtr rtcm_;
   rclcpp::Time stamp_{0, 0, RCL_ROS_TIME};
   Clock::time_point last_gga_{};
   std::array<double, 3> position_{}, velocity_sample_{};
   double horizontal_{NAN}, vertical_{NAN}, yaw_{NAN}, yaw_accuracy_{NAN};
+  double motion_heading_{NAN}, motion_heading_accuracy_{NAN};
   std::string quality_;
 };
 

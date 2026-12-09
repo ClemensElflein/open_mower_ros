@@ -199,6 +199,10 @@ class Scenario:
                 "/localization/pose",
                 "/simulation/observed_odom",
                 "/localization/status",
+                *(
+                    ["/hardware/fix", "/hardware/gnss_course", "/hardware/twist", "/hardware/imu"]
+                    if self.firmware == "v1" else []
+                ),
                 *(["/clock"] if self.backend == "gazebo" else []),
             ],
         )

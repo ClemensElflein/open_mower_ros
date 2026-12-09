@@ -11,6 +11,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/PlanCoverage.action"
   "msg/ActuatorCommand.msg"
   "msg/CoverageSegment.msg"
+  "msg/GnssCourse.msg"
   "msg/HardwareStatus.msg"
   "msg/LegacyCoveragePath.msg"
   "msg/LocalizationStatus.msg"

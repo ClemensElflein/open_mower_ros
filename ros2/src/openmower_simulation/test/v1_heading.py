@@ -15,7 +15,7 @@ from sensor_msgs.msg import NavSatFix, NavSatStatus
 import yaml
 
 from mission_roundtrip import Scenario, prepare
-from openmower_interfaces.msg import ActuatorCommand, LocalizationStatus
+from openmower_interfaces.msg import ActuatorCommand, GnssCourse, LocalizationStatus
 
 
 def prove_heading(scenario):
@@ -29,6 +29,7 @@ def prove_heading(scenario):
     wheel = []
     odom = []
     fix = []
+    course = []
     local_gnss = []
     node = scenario.node
     for message, topic, samples in (
@@ -36,6 +37,7 @@ def prove_heading(scenario):
         (TwistStamped, 'hardware/twist', wheel),
         (Odometry, 'odom', odom),
         (NavSatFix, 'hardware/fix', fix),
+        (GnssCourse, 'hardware/gnss_course', course),
         (PoseWithCovarianceStamped, 'hardware/gnss_local', local_gnss),
     ):
         node.create_subscription(message, topic, samples.append, qos_profile_sensor_data)
@@ -78,9 +80,15 @@ def prove_heading(scenario):
     timer = node.create_timer(0.05, send)
     try:
         scenario.wait(
-            lambda: status[-1].heading_valid and not scenario.hardware.dock_contact and wheel[-1].twist.linear.x < -0.1,
-            'heading from reverse encoder motion and successive UBX fixes', timeout=6,
+            lambda: status[-1].heading_valid and not scenario.hardware.dock_contact
+            and wheel[-1].twist.linear.x < -0.1 and course and course[-1].speed_mps >= 0.1
+            and any(row.header.stamp == course[-1].header.stamp for row in fix[-3:]),
+            'heading from reverse encoder motion and measured UBX course', timeout=6,
         )
+        assert 0 < course[-1].variance_rad2 < 0.06
+        # A quarter-meter GNSS position baseline has not been reached yet.
+        p = scenario.pose.pose.pose.position
+        assert math.hypot(p.x, p.y) < 0.25
         q = scenario.pose.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         assert abs(math.remainder(yaw - initial_yaw, 2 * math.pi)) < 0.12, yaw
@@ -99,7 +107,7 @@ def prove_heading(scenario):
 
     scenario.wait(lambda: abs(wheel[-1].twist.linear.x) < 0.01 and abs(wheel[-1].twist.angular.z) < 0.03,
                   'measured encoder stop', timeout=4)
-    print(f'V1 acquired {yaw:.3f} rad from signed reverse encoders and UBX displacement with continuous odometry.')
+    print(f'V1 acquired {yaw:.3f} rad from signed reverse encoders and measured UBX course with continuous odometry.')
 
 
 def main():
