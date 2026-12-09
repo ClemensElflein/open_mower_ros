@@ -3,8 +3,8 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 provider=${1:-slic3r}
-if [[ $provider != slic3r && $provider != example && $provider != legacy ]]; then
-    echo 'Usage: run_smoke.sh [slic3r|example|legacy]' >&2
+if [[ $provider != slic3r && $provider != example && $provider != legacy && $provider != fields2cover ]]; then
+    echo 'Usage: run_smoke.sh [slic3r|example|legacy|fields2cover]' >&2
     exit 2
 fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-77}"

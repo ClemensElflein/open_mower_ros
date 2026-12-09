@@ -67,10 +67,10 @@ Imported hardware starts uncommissioned. Measure the chassis polygon in meters a
 
 | Package | Operator or developer entry point |
 |---|---|
-| `mower_comms` | One xbot client process with an internal ROS node per service. V2 uses native firmware. V1 uses the separately built [C++ bridge](../native/README.md). |
+| `mower_comms` | One xbot client process with an internal ROS node per service. V2 uses native firmware and supports [sound synchronization](src/openmower_bringup/SOUNDS.md). V1 uses the separately built [C++ bridge](../native/README.md). |
 | `openmower_mission` | The [YASMIN statechart](src/openmower_mission/graph/mission_v1.xml), [commands and behavior guide](src/openmower_mission/README.md), state query and transition history. |
 | `openmower_map` | Editable and versioned polygon map, dock selection, legacy import and derived occupancy grid. The first stored dock is the default until selected otherwise. |
-| `openmower_coverage` | Select `nodes.coverage.provider_action`. The default is `coverage/providers/slic3r`. `coverage/providers/example` is a working independent linear-fill planner. Set `outline_count: 0` for that example. The ROS 2 legacy adapter accepts a community implementation of `LegacyPlanPath`. |
+| `openmower_coverage` | Select `nodes.coverage.provider_action`. Slic3r is the default. The [Fields2Cover 2.1.1 provider](src/openmower_navigation/README.md) supports straight swaths. `coverage/providers/example` is a working independent planner with `outline_count: 0`. Community planners can implement `LegacyPlanPath` through the ROS 2 adapter. |
 | `openmower_navigation`, `openmower_perimeter` | [Nav2 transit, cut and dock controllers](src/openmower_navigation/README.md). A deployed wire receiver can provide `/mower/perimeter` and `/mower_service/perimeter_listen`. |
 | `openmower_teleop` | [USB controller setup, recording buttons and remote handoff](src/openmower_teleop/README.md). Xbox, PS3, Shield, Steam and Switch Pro presets use the same manual motion guard. |
 | `openmower_localization`, `openmower_ntrip` | Wheel/IMU/GNSS reference estimation, map coordinates, actual observation freshness, heading confidence and NTRIP corrections. |

@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+from openmower_coverage.node import fields2cover_main
+
+if __name__ == '__main__':
+    fields2cover_main()

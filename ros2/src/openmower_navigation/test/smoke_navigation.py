@@ -161,6 +161,16 @@ def smoke(node, provider, coverage_only=False):
                              distance=0.2, allow_pivot=True, cut_width=0.22, clearance_radius=0.38)
     goal.header.frame_id = 'map'
     goal.outline.points = [Point32(x=x, y=y, z=0.0) for x, y in OUTLINE]
+    if provider == 'fields2cover':
+        goal.min_turn_radius = 0.6
+        try:
+            node.action(PlanCoverage, 'coverage/plan', goal)
+        except RuntimeError as error:
+            if 'no minimum turn radius' not in str(error):
+                raise
+        else:
+            raise AssertionError('Fields2Cover trial accepted a turn radius requiring unqualified transit')
+        goal.min_turn_radius = 0.0
     if provider == 'legacy':
         legacy_fixture(node)
         goal.angle = 0.8
@@ -174,6 +184,10 @@ def smoke(node, provider, coverage_only=False):
         goal.angle = 0.1
     result = node.action(PlanCoverage, 'coverage/plan', goal)
     assert result.success and result.plan_id.startswith('plan:') and result.provider == provider
+    if provider == 'fields2cover':
+        assert result.provider_version.startswith('2.1.1/')
+        assert all(segment.kind == segment.CUT and segment.outline_classification == segment.INFILL
+                   for segment in result.segments)
     assert len(result.segments) >= (1 if provider == 'legacy' else 10)
     goal.preview_only = True
     preview = node.action(PlanCoverage, 'coverage/plan', goal)
@@ -210,7 +224,7 @@ def smoke(node, provider, coverage_only=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--provider', choices=['slic3r', 'example', 'legacy'], default='slic3r')
+    parser.add_argument('--provider', choices=['slic3r', 'example', 'legacy', 'fields2cover'], default='slic3r')
     parser.add_argument('--coverage-only', action='store_true')
     args = parser.parse_args()
     rclpy.init()

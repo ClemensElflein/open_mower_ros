@@ -10,6 +10,7 @@
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <build_depend>boost</build_depend>
   <build_depend>git</build_depend>
+  <depend condition="$OPENMOWER_BUILD_FIELDS2COVER == 'ON'">fields2cover</depend>
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>

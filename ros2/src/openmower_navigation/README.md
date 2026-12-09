@@ -22,6 +22,33 @@ Set `provider_action` in the broker's ROS parameter YAML to the action of an ext
 
 A ported legacy planner can expose `LegacyPlanPath` as a ROS 2 service. Run `ros2 run openmower_coverage legacy_provider` and select `coverage/providers/legacy` in the broker configuration. The adapter calls `coverage/legacy/plan_path` by default. The service must label each path's cut or transfer classification and direction. Classify any uncertain connector as a transfer. The adapter discards replies after cancellation or expiry and the broker still validates the full returned plan.
 
+## Fields2Cover trial
+
+The optional trial calls the BSD-3-Clause Fields2Cover 2.1.1 library from its public Lyrical package. The OpenMower adapter uses the existing coverage action broker and emits separate linear cut swaths. The mission uses blade-off Nav2 transit between them. The trial accepts forward linear fill with outlines and obstacle outlines disabled, spacing at or below cut width, and pivot-capable profiles without a minimum turn radius. Slic3r remains the default.
+
+Install the Lyrical package and enable the provider build explicitly.
+
+```sh
+sudo apt-get install 'ros-lyrical-fields2cover=2.1.1-*'
+export OPENMOWER_BUILD_FIELDS2COVER=ON
+colcon build --packages-up-to openmower_coverage --cmake-args -DOPENMOWER_BUILD_FIELDS2COVER=ON
+```
+
+In `mower_params.yaml`, set `nodes.coverage.provider_action` to `coverage/providers/fields2cover` and `nodes.mission.outline_count` to `0`. Area-specific outline settings also need to leave outlines disabled. Managed bringup starts the selected provider. For a manually assembled graph, run `ros2 run openmower_coverage fields2cover_provider` and set `provider_action` on the broker. The provider reports its library and adapter version in each result so saved plan identities remain tied to the provider.
+
+Build both providers to run the stock-like and wide-custom comparisons under `colcon test --packages-select openmower_coverage`. See `fields2cover_trial.txt` under the package's CMake test output. After sourcing the installed workspace, run `test/run_smoke.sh fields2cover` from the navigation package directory to exercise provider selection, a rejected turn constraint, and matched preview and execution plans over DDS.
+
+These synthetic amd64 Lyrical measurements used the published `2.1.1-1resolute.20261024.184254` package and the pinned Slic3r worker. The stock-like fixture uses a 22 cm deck, a 38 cm clearance radius, and an interior hole. The wider custom fixture uses a 30 cm deck, a 55 cm clearance radius, a narrow connection removed by clearance, and an obstacle crossing the boundary. Both planners used the same fill angle, spacing, map geometry and 13 cm tracking margin per fixture.
+
+| Fixture and provider | Cut segments | Minimum clearance | Total cut | Reachable cut | Cut overlap | Median planner time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock-like Slic3r | 83 | 0.6009 m | 70.73% | 90.84% | 17.08% | 1.48 ms |
+| Stock-like Fields2Cover | 83 | 0.5108 m | 75.66% | 97.17% | 17.16% | 29.16 ms |
+| Wide-custom Slic3r | 48 | 0.8008 m | 50.54% | 84.33% | 17.90% | 1.81 ms |
+| Wide-custom Fields2Cover | 51 | 0.6808 m | 57.40% | 95.79% | 18.02% | 23.60 ms |
+
+Cut area is the union of each path swept by half the deck width on either side. Reachable cut uses the coverage region permitted by body clearance and tracking margin, expanded by half the deck width. Overlap is the repeated fraction of the summed swath area. Planner time includes worker startup and sample generation. Each provider reproduced the same ordered samples on all three runs in each fixture. These measurements do not include travel between swaths or physical deck performance. ARM64 availability was verified in the Lyrical package status and execution was tested on amd64.
+
 ## Navigation
 
 ```sh

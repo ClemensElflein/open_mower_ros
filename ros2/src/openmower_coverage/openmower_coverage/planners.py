@@ -52,11 +52,7 @@ def _slic3r_input(area, settings):
     return '\n'.join(lines) + '\n'
 
 
-def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
-    if settings.min_turn_radius > 0.0 or not settings.pivot:
-        raise ValueError('Slic3r requires a pivot-capable profile with no minimum turn radius')
-    area = prepare_area(outline, holes, settings.clearance)
-    source = _slic3r_input(area, settings)
+def run_worker(worker, source, canceled, deadline, name):
     with subprocess.Popen([worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:
         try:
@@ -73,7 +69,16 @@ def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
             if process.poll() is None:
                 process.kill()
         if process.returncode:
-            raise ValueError(f'Slic3r failed: {error.strip()[:300]}')
+            raise ValueError(f'{name} failed: {error.strip()[:300]}')
+    return output
+
+
+def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
+    if settings.min_turn_radius > 0.0 or not settings.pivot:
+        raise ValueError('Slic3r requires a pivot-capable profile with no minimum turn radius')
+    area = prepare_area(outline, holes, settings.clearance)
+    source = _slic3r_input(area, settings)
+    output = run_worker(worker, source, canceled, deadline, 'Slic3r')
     lines = []
     for line in output.splitlines():
         outline, point_count, *coordinates = line.split()

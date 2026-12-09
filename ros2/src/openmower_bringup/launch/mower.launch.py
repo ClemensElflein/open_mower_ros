@@ -199,6 +199,8 @@ def start(context):
         actions.append(node("openmower_perimeter", "perimeter_node", params["perimeter"]))
     if params["coverage"].get("provider_action", "coverage/providers/slic3r") == "coverage/providers/slic3r":
         actions.append(node("openmower_coverage", "slic3r_provider", {}))
+    if params["coverage"].get("provider_action") == "coverage/providers/fields2cover":
+        actions.append(node("openmower_coverage", "fields2cover_provider", {}))
     if params["coverage"].get("provider_action") == "coverage/providers/example":
         actions.append(node("openmower_coverage", "example_provider", {}))
     if params["coverage"].get("provider_action") == "coverage/providers/legacy":

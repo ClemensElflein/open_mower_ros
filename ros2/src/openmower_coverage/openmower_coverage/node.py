@@ -23,6 +23,7 @@ from shapely.errors import GEOSException
 
 from openmower_map.storage import parse_json, revision_of, validate_document
 
+from .fields2cover import VERSION as FIELDS2COVER_VERSION, plan_fields2cover
 from .geometry import (MAX_SAMPLES, MAX_SEGMENTS, TRACKING_MARGIN, Settings, authorize_area,
                        stable_id, validate_path)
 from .planners import (EXAMPLE_VERSION, SLIC3R_VERSION, PlanCanceled, check_running,
@@ -110,12 +111,16 @@ class CoverageServer(Node):
             self.legacy_client = self.create_client(LegacyPlanPath, service, callback_group=self.group)
             self.plan = self.plan_legacy
         else:
-            if provider == 'slic3r':
-                self.provider_version = SLIC3R_VERSION
+            workers = {
+                'slic3r': (plan_slic3r, SLIC3R_VERSION, 'slic3r_paths'),
+                'fields2cover': (plan_fields2cover, FIELDS2COVER_VERSION, 'fields2cover_swaths'),
+            }
+            if provider in workers:
+                planner, self.provider_version, executable = workers[provider]
                 install = Path(get_package_prefix('openmower_coverage'))
-                default_worker = install / 'lib' / 'openmower_coverage' / 'slic3r_paths'
+                default_worker = install / 'lib' / 'openmower_coverage' / executable
                 worker = self.declare_parameter('worker', str(default_worker)).value
-                self.generator = functools.partial(plan_slic3r, worker)
+                self.generator = functools.partial(planner, worker)
             else:
                 self.provider_version = EXAMPLE_VERSION
                 self.generator = plan_example
@@ -356,3 +361,7 @@ def slic3r_main():
 
 def legacy_main():
     _main('legacy')
+
+
+def fields2cover_main():
+    _main('fields2cover')
