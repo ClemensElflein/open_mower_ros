@@ -26,6 +26,9 @@ class History:
             CREATE TABLE IF NOT EXISTS points(
                 seq INTEGER PRIMARY KEY, stamp INTEGER, job TEXT, attrs TEXT, x REAL, y REAL);
             CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, stamp REAL);
+            CREATE TABLE IF NOT EXISTS active_outing(
+                slot INTEGER PRIMARY KEY CHECK(slot = 1), mission TEXT, job TEXT, sequence TEXT, session TEXT);
+
             CREATE TABLE IF NOT EXISTS legacy_history_sources(name TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS legacy_events(seq INTEGER PRIMARY KEY, day TEXT, payload TEXT);
             CREATE TABLE IF NOT EXISTS legacy_jobs(job TEXT PRIMARY KEY, stamp INTEGER);
@@ -49,6 +52,20 @@ class History:
                 return False
             self.db.execute('INSERT INTO requests VALUES (?, ?)', (key, now))
         return True
+
+    def sync_outing(self, mission, job, sequence):
+        identity = (mission, job, str(sequence))
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            stored = self.db.execute('SELECT mission, job, sequence, session FROM active_outing WHERE slot = 1').fetchone()
+            if mission and job and sequence:
+                if stored and stored[:3] == identity:
+                    return stored[3]
+                session = uuid.uuid4().hex
+                self.db.execute('INSERT OR REPLACE INTO active_outing VALUES (1, ?, ?, ?, ?)', (*identity, session))
+                return session
+            self.db.execute('DELETE FROM active_outing WHERE slot = 1')
+        return ''
 
     def event(self, kind, attributes):
         now = time.time()
@@ -137,8 +154,10 @@ class History:
     def delete_track(self, job, current_job):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
+            outing = self.db.execute('SELECT job FROM active_outing WHERE slot = 1').fetchone()
+            protected = {current_job, outing[0] if outing else ''}
             selected = [entry['job_id'] for entry in self.jobs()
-                        if entry['job_id'] != current_job and (job is None or entry['job_id'] == job)]
+                        if entry['job_id'] not in protected and (job is None or entry['job_id'] == job)]
             for table in ('points', 'legacy_segments', 'legacy_jobs'):
                 self.db.executemany(f'DELETE FROM {table} WHERE job = ?', ((key,) for key in selected))
         return {'deleted': len(selected)}

@@ -218,6 +218,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         assert fixture.send('StartMowing', 'tuned-job').accepted
         plan = until(lambda: fixture.plans and fixture.plans[-1], 'actual mowing plan request')
         assert not plan.preview_only and plan.outline_count == 3 and plan.outline_overlap_count == 2
+        assert fixture.state.outing_sequence > 0 and fixture.state.outing_job_id == fixture.state.job_id
         assert request('params.set', {'params': {count: 4}})['error']['data']['reason_code'] == 'LIVE_SETTINGS_REJECTED'
     finally:
         fixture.release.set()

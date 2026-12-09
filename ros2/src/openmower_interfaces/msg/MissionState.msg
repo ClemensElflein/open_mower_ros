@@ -22,3 +22,7 @@ bool navigation_ready
 int16 current_area -1
 bool recording_collecting
 bool recording_automatic
+# Motion outing within this mission process. Zero denotes no current outing.
+uint64 outing_sequence
+# Retained through the return even if the finished checkpoint has been cleared.
+string outing_job_id

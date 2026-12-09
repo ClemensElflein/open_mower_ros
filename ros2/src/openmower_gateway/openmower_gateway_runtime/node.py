@@ -81,6 +81,7 @@ class Gateway(Node):
         self.ingress = queue.Queue(maxsize=64)
         self.mission = Observation()
         self.outing_session = ''
+        self.outing_identity = None
         gps_field = FIELDS['max_position_accuracy']
         self.position_accuracy_limit = gps_field.validate(param('position_accuracy_limit', gps_field.default))
         self.hardware = Observation()
@@ -299,11 +300,15 @@ class Gateway(Node):
             self.manual_ready_at = self.mission.received
         if prior is not None and prior.session_id != msg.session_id:
             self.legacy_edges.clear()
-        if (msg.blade_off_test or not msg.job_id or msg.state in ('Ready', 'Docked', 'Recording', 'Emergency')
-                or (prior and (prior.job_id != msg.job_id or prior.session_id != msg.session_id))):
-            self.outing_session = ''
-        if not self.outing_session and msg.job_id and not msg.blade_off_test and legacy_state(msg) in ('MOWING', 'UNDOCKING'):
-            self.outing_session = uuid.uuid4().hex
+        identity = (msg.session_id, msg.outing_job_id, msg.outing_sequence)
+        if identity != self.outing_identity:
+            try:
+                self.outing_session = self.history.sync_outing(*identity)
+                self.outing_identity = identity
+            except sqlite3.Error:
+                self.outing_identity = None
+                self.outing_session = ''
+                self.get_logger().warning('Could not persist the current outing', throttle_duration_sec=10)
         self.receive_transition(msg)
 
     def receive_transition(self, msg):
@@ -319,8 +324,9 @@ class Gateway(Node):
                 reason = 'Mow motor over temperature'
             elif hardware.battery_low:
                 reason = 'Battery low'
-        self.event('DOCKING', reason=reason, reason_code=msg.reason_code, job_id=msg.job_id,
-                   session_id=self.outing_session, **self.event_coordinates(now))
+        attributes = self.outing_attributes(msg)
+        self.event('DOCKING', reason=reason, reason_code=msg.reason_code,
+                   **attributes, **self.event_coordinates(now))
 
     def receive_pose(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
@@ -568,6 +574,11 @@ class Gateway(Node):
                 'heading_accuracy': math.sqrt(yaw_cov) if math.isfinite(yaw_cov) else 0.0,
                 'heading_valid': int(bool(localization and localization.heading_valid))}
 
+    def outing_attributes(self, mission):
+        if mission and (mission.session_id, mission.outing_job_id, mission.outing_sequence) == self.outing_identity:
+            return {'job_id': mission.outing_job_id or mission.job_id, 'session_id': self.outing_session}
+        return {'job_id': mission.job_id if mission else '', 'session_id': ''}
+
     def event_coordinates(self, now):
         pose = self.fresh(self.pose, now)
         localization = self.fresh(self.location, now)
@@ -596,8 +607,7 @@ class Gateway(Node):
         telemetry = self.fresh(self.telemetry, now)
         rpm = blade_rpm(hardware, telemetry)
         blades = rpm is not None and abs(rpm) > 1
-        attributes = {'job_id': mission.job_id if mission else '',
-                      'session_id': self.outing_session if mission else '', 'blades': blades}
+        attributes = {**self.outing_attributes(mission), 'blades': blades}
         effective_limit = (self.owner.live or {}).get(GPS_ACCURACY, self.position_accuracy_limit)
         accuracy = measured_accuracy(localization)
         gps_qualified = (fresh_position and localization.heading_valid and accuracy is not None
@@ -665,11 +675,11 @@ class Gateway(Node):
             self.publish('actions/json', encode(owner_actions), retained=True, owner_only=True)
         if fresh_position:
             position = {axis: pose_view[axis] for axis in ('x', 'y', 'heading')}
-            self.publish_json('position/json', {**position, 'attributes': attributes})
             try:
                 self.history.point(position['x'], position['y'], attributes)
             except sqlite3.Error:
                 self.get_logger().warning('Could not write position history', throttle_duration_sec=10)
+            self.publish_json('position/json', {**position, 'attributes': attributes})
         self.sensors.report(now, hardware, telemetry, battery, localization,
                             pose_view if fresh_position else None, rpm)
         changes = {'STATE': {'state': state, 'blade_off_test': bool(legacy['blade_off_test'])}, 'GPS': {'available': gps_qualified},

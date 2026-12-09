@@ -800,6 +800,8 @@ MissionNode::Snapshot MissionNode::snapshot() const {
   result.blade_off_test = test_;
   result.angle_offset_radians = checkpoint_.angle_offset;
   result.job_id = checkpoint_.job_id;
+  result.outing_sequence = outing_sequence_;
+  result.outing_job_id = outing_job_id_;
   result.area_id = test_ ? test_area_id_ : checkpoint_.area_id;
   result.plan_id = test_ ? test_plan_id_ : checkpoint_.plan_id;
   result.segment_index = static_cast<std::uint32_t>(test_ ? test_segment_ : checkpoint_.segment);
@@ -919,6 +921,14 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
       manual_velocity_.reset();
       manual_armed_after_ = now();
     }
+  }
+  if (test_ || next == State::Ready || next == State::Docked || next == State::Recording ||
+      next == State::Emergency || code == "JOB_DISCARDED") {
+    outing_sequence_ = 0;
+    outing_job_id_.clear();
+  } else if (is_job_state(next) && !checkpoint_.job_id.empty() && outing_job_id_ != checkpoint_.job_id) {
+    outing_sequence_ = revision_ + 1;
+    outing_job_id_ = checkpoint_.job_id;
   }
   reason_ = std::move(code);
   detail_ = std::move(detail);

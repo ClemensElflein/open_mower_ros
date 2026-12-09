@@ -316,6 +316,8 @@ class MissionNode final : public rclcpp::Node {
   std::uint64_t sequence_{};
   std::uint64_t goal_token_{};
   std::string instance_id_;
+  std::uint64_t outing_sequence_{};
+  std::string outing_job_id_;
   std::string reason_;
   std::string detail_;
   std::string request_id_;

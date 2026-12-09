@@ -5,7 +5,9 @@ from pathlib import Path
 import queue
 import shutil
 import socket
+import sqlite3
 import subprocess
+import sys
 import time
 
 import paho.mqtt.client as mqtt
@@ -119,6 +121,11 @@ class Mower(Node):
         self.sim_requests = []
         self.voltage = 26.0
         self.blade_off = False
+        self.process_id = 'test-session'
+        self.job_id = 'test-job'
+        self.outing_job_id = ''
+        self.outing_sequence = 0
+        self.pose_x = 2.0
         self.blade_rpm = 100.0
         self.blade_feedback_valid = True
         self.accuracy = 0.1
@@ -212,7 +219,8 @@ class Mower(Node):
         stamp = self.get_clock().now().to_msg()
         msg = MissionState(state=self.state, revision=self.revision, allowed_commands=self.allowed,
                            command_rejections=['AcknowledgeEmergency=EMERGENCY_CAUSE_NOT_CLEAR'],
-                           job_id='test-job', session_id='test-session', blade_off_test=self.blade_off, current_area=0,
+                           job_id=self.job_id, session_id=self.process_id, blade_off_test=self.blade_off, current_area=0,
+                           outing_job_id=self.outing_job_id, outing_sequence=self.outing_sequence,
                            reason_code=self.reason_code, area_id=self.area_id)
         msg.header.stamp = stamp
         if hasattr(msg, 'angle_offset_radians'):
@@ -231,7 +239,7 @@ class Mower(Node):
         pose = PoseWithCovarianceStamped()
         pose.header.stamp = stamp
         pose.header.frame_id = 'map'
-        pose.pose.pose.position.x = 2.0
+        pose.pose.pose.position.x = self.pose_x
         pose.pose.pose.position.y = 4.0
         pose.pose.pose.orientation.w = 1.0
         self.pose.publish(pose)
@@ -512,6 +520,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert reply(local, 'docked-track')['result'] == {'error': 'not found'}
 
         fixture.state, fixture.allowed, fixture.revision = 'Undocking', [], 45
+        fixture.outing_job_id, fixture.outing_sequence = fixture.job_id, 45
         fixture.area_id = 'lawn'
         initial = json.loads(message(local, 'position/json', lambda msg: json.loads(msg.payload)[
             'attributes']['session_id'] != '').payload)
@@ -540,6 +549,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
             'reason_code') == 'CHARGE_OR_COOLING_RETURN' and json.loads(msg.payload)['type'] == 'DOCKING').payload)
         assert battery_return['reason'] == 'Battery low'
         fixture.state, fixture.reason_code, fixture.revision = 'Docked', '', 49
+        fixture.outing_job_id, fixture.outing_sequence = '', 0
         time_docked = time.monotonic()
         message(local, 'robot_state/json', lambda msg: msg.timestamp > time_docked and json.loads(msg.payload)[
             'current_state'] == 'IDLE')
@@ -549,6 +559,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert gateway.history.db.execute('SELECT COUNT(*) FROM points').fetchone()[0] == parked_points
         time_unknown = time.monotonic()
         fixture.state, fixture.revision, fixture.accuracy = 'RecoveryBackup', 50, -1.0
+        fixture.outing_job_id, fixture.outing_sequence = fixture.job_id, 50
         subsequent = json.loads(message(local, 'position/json', lambda msg: json.loads(msg.payload)[
             'attributes']['session_id'] not in ('', session)).payload)
         assert subsequent['attributes']['session_id'] != session
@@ -558,6 +569,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                                     and json.loads(msg.payload)['gps_percentage'] == 0).payload)
         assert unknown['pose']['pos_accuracy'] >= 0
         fixture.state, fixture.allowed, fixture.revision = 'Ready', ['StartNavigationTest'], 51
+        fixture.outing_job_id, fixture.outing_sequence = '', 0
         test_action = 'mower_logic:idle/start_navigation_test'
         message(local, 'actions/json', lambda msg: any(row['action_id'] == test_action and row['enabled']
                                                        for row in json.loads(msg.payload)))
@@ -627,6 +639,104 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         local.close()
         owner_broker.stop()
         local_broker.stop()
+
+
+@pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
+def test_outing_survives_gateway_process_restart_and_rotates_after_docking(tmp_path):
+    port = available_port()
+    broker = Broker(tmp_path / 'restart-broker.conf', port)
+    client = Mqtt(port)
+    rclpy.init()
+    fixture = Mower()
+    executor = SingleThreadedExecutor()
+    executor.add_node(fixture)
+    log = (tmp_path / 'mqtt-gateway.log').open('wb')
+    process = None
+
+    def launch():
+        return subprocess.Popen([
+            sys.executable, '-c', 'from openmower_gateway_runtime.node import main; main()',
+            '--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "gateway.sqlite3"}',
+        ], stdout=log, stderr=subprocess.STDOUT)
+
+    def receive(topic, predicate):
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.025)
+            if process.poll() is not None:
+                raise AssertionError((tmp_path / 'mqtt-gateway.log').read_text())
+            while not client.messages.empty():
+                msg = client.messages.get_nowait()
+                if msg.topic == topic and msg.payload:
+                    value = json.loads(msg.payload)
+                    if predicate(value):
+                        return value
+        raise AssertionError(f'No matching {topic} packet')
+
+    def track_at(x, job='test-job'):
+        fixture.pose_x = x
+        return receive('position/json', lambda value: value['x'] == x and value['attributes']['job_id'] == job)
+
+    def crash():
+        process.kill()
+        process.wait(timeout=3)
+
+    fixture.state, fixture.revision = 'Cutting', 12
+    fixture.outing_sequence, fixture.outing_job_id = 11, fixture.job_id
+    try:
+        process = launch()
+        session = track_at(2.1)['attributes']['session_id']
+        assert session
+        crash()
+        process = launch()
+        assert track_at(2.2)['attributes']['session_id'] == session
+        fixture.state, fixture.revision = 'DockTransit', 13
+        fixture.job_id = ''  # The finishing job cleared its progress checkpoint.
+        assert track_at(2.3)['attributes']['session_id'] == session
+        crash()
+        process = launch()
+        assert track_at(2.4)['attributes']['session_id'] == session
+        client.rpc('position.history.delete', 'protect-return', {'job_id': 'test-job'})
+        assert receive('rpc/response', lambda value: value['id'] == 'protect-return')['result'] == {'deleted': 0}
+        client.rpc('position.history', 'after-restart', {'job_id': 'test-job'})
+        history = receive('rpc/response', lambda value: value['id'] == 'after-restart')['result']['segments']
+        assert {point[0] for segment in history for point in segment['points']} >= {2.1, 2.2, 2.3, 2.4}
+        assert {segment['attributes']['session_id'] for segment in history} == {session}
+
+        # All docked observations occur while the gateway is down. The next
+        # outing shares the checkpoint ID but has a different mission sequence.
+        crash()
+        fixture.state, fixture.revision = 'Docked', 14
+        fixture.outing_sequence, fixture.outing_job_id = 0, ''
+        for _ in range(8):
+            executor.spin_once(timeout_sec=0.025)
+        fixture.state, fixture.revision, fixture.job_id = 'Cutting', 17, 'test-job'
+        fixture.outing_sequence, fixture.outing_job_id = 16, fixture.job_id
+        process = launch()
+        departed = track_at(2.5)['attributes']['session_id']
+        assert departed and departed != session
+
+        fixture.process_id, fixture.revision = 'replacement-mission', 17
+        receive('mission/state/json', lambda value: (value['mission'] or {}).get('session_id') == fixture.process_id)
+        replaced = track_at(2.6)['attributes']['session_id']
+        assert replaced and replaced != departed
+        fixture.state, fixture.revision = 'Docked', 18
+        fixture.outing_sequence, fixture.outing_job_id = 0, ''
+        receive('mission/state/json', lambda value: (value['mission'] or {}).get('state') == 'Docked')
+        assert track_at(2.7)['attributes']['session_id'] == ''
+        with sqlite3.connect(tmp_path / 'gateway.sqlite3') as database:
+            assert database.execute('SELECT 1 FROM active_outing').fetchone() is None
+    finally:
+        if process is not None and process.poll() is None:
+            crash()
+        log.close()
+        fixture.action.destroy()
+        fixture.preview_action.destroy()
+        fixture.destroy_node()
+        executor.shutdown()
+        rclpy.shutdown()
+        client.close()
+        broker.stop()
 
 
 @pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
