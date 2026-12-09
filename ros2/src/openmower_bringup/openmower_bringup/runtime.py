@@ -185,7 +185,10 @@ def runtime(config, data_dir):
     if gps_rate is not None:
         comms["gps_baudrate"] = int(gps_rate)
     if "protocol" in gnss:
-        comms["gps_nmea"] = gnss["protocol"].upper() == "NMEA"
+        protocol = str(gnss["protocol"]).strip().upper()
+        if protocol not in ("NMEA", "UBX"):
+            raise ConfigError("parameters.ll.services.gps.protocol must be UBX or NMEA")
+        comms["gps_nmea"] = protocol == "NMEA"
     if "port_index" in gnss:
         comms["gps_uart"] = int(gnss["port_index"])
     mission = {

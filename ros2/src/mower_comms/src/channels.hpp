@@ -17,7 +17,6 @@
 namespace mower_comms {
 struct Settings {
   explicit Settings(rclcpp::Node& node);
-  bool has_firmware_fix_epoch() const { return !(profile == "v2" && gps_nmea); }
   std::string profile, bind_ip, peer_ip, firmware_variant, input_config_file, emergency_latch_file;
   std::string base_frame, imu_frame, gps_frame;
   bool commissioned{}, enable_blade{}, blade_reversible{}, motor_temperature_required{}, motor_temperature_available{};

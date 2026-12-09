@@ -11,7 +11,6 @@
 #include <MetaServiceBase.hpp>
 #include <MowerServiceBase.hpp>
 #include <PowerServiceBase.hpp>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -171,26 +170,14 @@ class Gyro : public ImuServiceBase {
 };
 class Gps : public GpsServiceBase {
  public:
-  Gps(Plant& p, bool nmea_ancillary)
-      : GpsServiceBase(ids::GPS), plant_(p), nmea_ancillary_(nmea_ancillary) {}
+  explicit Gps(Plant& plant) : GpsServiceBase(ids::GPS), plant_(plant) {}
 
  private:
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
-    if (nmea_ancillary_) {
-      // After a GGA, the physical NMEA driver can keep sending that position
-      // and its FIX flag from later GSA/GST callbacks, even after fix loss.
-      if (s.gps) nmea_position_ = {s.x, s.y, 0.0};
-      StartTransaction();
-      SendPosition(nmea_position_.data(), nmea_position_.size());
-      SendPositionHorizontalAccuracy(0.02);
-      SendPositionVerticalAccuracy(0.03);
-      SendFixType("FIX", 3);
-      CommitTransaction();
-      return;
-    }
-    const std::string_view quality = s.gps ? "FIX" : "FLOAT";
+    const bool nmea = Protocol.valid && Protocol.value == ProtocolType::NMEA;
+    const std::string_view quality = s.gps ? "FIX" : (nmea ? "NONE" : "FLOAT");
     double xyz[3]{s.x, s.y, 0.};
     const double cos_yaw = std::cos(s.yaw), sin_yaw = std::sin(s.yaw);
     double v[3]{s.motion.forward * cos_yaw - s.motion.lateral * sin_yaw,
@@ -203,12 +190,10 @@ class Gps : public GpsServiceBase {
     SendPositionVerticalAccuracy(s.gps ? 0.03 : 1.);
     SendPosition(xyz, 3);
     SendMotionVectorENU(v, 3);
-    SendVehicleHeadingAndAccuracy(heading, 3);
+    if (!nmea) SendVehicleHeadingAndAccuracy(heading, 3);
     CommitTransaction();
   }
   Plant& plant_;
-  bool nmea_ancillary_;
-  std::array<double, 3> nmea_position_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 100'000, XBOT_FUNCTION_FOR_METHOD(Gps, &Gps::tick, this)};
 };
 }  // namespace
@@ -232,7 +217,7 @@ int main(int argc, char** argv) {
   Blade blade(plant);
   Power power(plant);
   Gyro gyro(plant);
-  Gps gps(plant, node->declare_parameter("emulate_nmea_ancillary", false));
+  Gps gps(plant);
   HighLevelServiceBase panel(ids::HIGH_LEVEL);
   meta.start();
   emergency.start();

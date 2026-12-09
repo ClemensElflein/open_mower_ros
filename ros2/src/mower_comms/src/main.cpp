@@ -328,6 +328,7 @@ class Supervisor final {
       item.value = std::move(value);
       msg.values.push_back(std::move(item));
     };
+    if (config_.enable_gps && config_.profile == "v2") add("GNSS protocol", config_.gps_nmea ? "NMEA" : "UBX");
     add("firmware", sample.firmware.empty() ? "unknown" : sample.firmware);
     add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
     add("emergency", status.emergency_reason);
@@ -342,14 +343,6 @@ class Supervisor final {
     add("dock contact voltage source", power_source_name(contact.source));
     add("charger status", sample.power.charging_status.empty() ? "unknown" : sample.power.charging_status);
     array.status.push_back(std::move(msg));
-    if (config_.enable_gps && !config_.has_firmware_fix_epoch()) {
-      diagnostic_msgs::msg::DiagnosticStatus gnss;
-      gnss.level = gnss.WARN;
-      gnss.name = "OpenMower firmware GNSS";
-      gnss.hardware_id = sample.robot_variant;
-      gnss.message = "V2_NMEA_FIX_EPOCH_UNAVAILABLE: the firmware does not identify fresh NMEA position measurements";
-      array.status.push_back(std::move(gnss));
-    }
     diagnostics_->publish(array);
   }
 

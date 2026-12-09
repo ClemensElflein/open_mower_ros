@@ -517,10 +517,6 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
         gga_(node->create_publisher<std_msgs::msg::String>("hardware/gga", 1)),
         rtcm_(node->create_subscription<std_msgs::msg::UInt8MultiArray>("hardware/rtcm", rclcpp::QoS(10),
             [this](const std_msgs::msg::UInt8MultiArray& msg) { inject(msg.data); })) {
-    if (!config_.has_firmware_fix_epoch()) {
-      RCLCPP_WARN(node->get_logger(),
-          "V2_NMEA_FIX_EPOCH_UNAVAILABLE: use an independent qualified GNSS source or receiver firmware with fix epochs");
-    }
     if (config_.gps_datum_set) {
       GeographicLib::UTMUPS::Forward(config_.gps_datum_lat, config_.gps_datum_lon, zone_, north_, east_, northing_);
     }
@@ -636,18 +632,13 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     }
   }
   void OnTransactionEnd() override {
-    // The pinned V2 NMEA service can replay the previous GGA position and
-    // RTK flag on RMC, GSA and GST, including after a NO_FIX GSA. Neither
-    // the receiver epoch nor the actual fix-valid flag crosses this wire.
-    // Leave the ROS observations available to an independent fix source.
-    if (!config_.has_firmware_fix_epoch()) return;
     const bool finite_position = std::ranges::all_of(position_, [](double v) { return std::isfinite(v); });
     const bool finite_accuracy = std::isfinite(horizontal_) && std::isfinite(vertical_) && horizontal_ > 0 && vertical_ > 0;
     const bool fixed = quality_ == "FIX";
     const bool known_fix = fixed || quality_ == "FLOAT" || quality_ == "SINGLE";
-    // V2 firmware omits FixType on its ordinary UBX fixes. Allow this
-    // position to bootstrap the caster without qualifying it as RTK.
-    const bool provisional = config_.profile == "v2" && quality_.empty() && finite_accuracy;
+    // A V2 UBX peer may omit FixType for an ordinary fix used to bootstrap
+    // NTRIP. An NMEA position needs its reported quality before generating GGA.
+    const bool provisional = config_.profile == "v2" && !config_.gps_nmea && quality_.empty() && finite_accuracy;
     live_gga(finite_position && (known_fix || provisional), fixed ? 4 : quality_ == "FLOAT" ? 5 : 1);
     if (config_.gps_absolute || config_.profile == "v1") {
       sensor_msgs::msg::NavSatFix msg;

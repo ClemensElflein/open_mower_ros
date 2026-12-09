@@ -15,7 +15,7 @@ import threading
 import time
 
 import rclpy
-from diagnostic_msgs.msg import DiagnosticArray
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from openmower_interfaces.msg import GnssHeading, HardwareStatus, HardwareTelemetry, LocalizationStatus
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import BatteryState, NavSatFix, NavSatStatus
@@ -85,17 +85,17 @@ def wait(predicate, node, proc, path, seconds=17):
 
 
 def test_v2(profile, wire, comms, ntrip, reference, path):
-    absolute = profile != "local"
-    nmea = profile == "nmea"
+    absolute = profile in ("absolute", "nmea_absolute")
+    nmea = profile.startswith("nmea_")
     with contextlib.ExitStack() as stack:
         node = rclpy.create_node(f"v2_{profile}_observer")
         stack.callback(node.destroy_node)
         fixes, headings, gga, telemetry, uplink = [], [], [], [], []
-        status, battery, diagnostics, localization = [], [], [], []
+        status, battery, local, localization = [], [], [], []
         node.create_subscription(LocalizationStatus, "localization/status", localization.append, 5)
         node.create_subscription(HardwareStatus, "hardware/status", status.append, 5)
         node.create_subscription(BatteryState, "hardware/battery", battery.append, qos_profile_sensor_data)
-        node.create_subscription(DiagnosticArray, "diagnostics", diagnostics.append, 5)
+        node.create_subscription(PoseWithCovarianceStamped, "hardware/gnss_local", local.append, qos_profile_sensor_data)
         node.create_subscription(NavSatFix, "hardware/fix", fixes.append, qos_profile_sensor_data)
         node.create_subscription(GnssHeading, "hardware/gnss_heading", headings.append, qos_profile_sensor_data)
         node.create_subscription(String, "hardware/gga", lambda msg: gga.append(msg.data), 5)
@@ -113,15 +113,12 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
                 "host": "127.0.0.1", "port": listener.getsockname()[1], "mountpoint": "fixture",
                 "gga_send_interval_sec": 1.0, "send_initial_gga": "true",
             }
-            if nmea:
-                ntrip_parameters.update(use_fixed_gga_position="true", fixed_latitude_deg=49.5,
-                                        fixed_longitude_deg=8.5, fixed_altitude_m=145.0)
             child(stack, ntrip + args(ntrip_parameters), path / f"{profile}-ntrip.log")
         if nmea:
-            child(stack, reference + args({"datum_set": "true", "datum_lat": 50.0, "datum_long": 9.0}),
-                  path / "nmea-localization.log")
-        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4,
-                                             "emulate_nmea_ancillary": str(nmea).lower()}),
+            child(stack, reference + args({"datum_set": "true", "datum_lat": 50.0, "datum_long": 9.0,
+                                           "local_cartesian": str(not absolute).lower()}),
+                  path / f"{profile}-localization.log")
+        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4}),
                          path / f"{profile}-firmware.log")
         supervisor = child(stack, comms + args({
             "profile": "v2", "gps_absolute": str(absolute).lower(), "gps_datum_set": "true",
@@ -150,34 +147,24 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
         assert msg.charger.battery_voltage > 0 and math.isnan(msg.charger.charger_input_current)
         assert not msg.bms.available and math.isnan(msg.bms.voltage)
         if nmea:
-            await_wire(lambda: any(
-                "V2_NMEA_FIX_EPOCH_UNAVAILABLE" in entry.message
-                for item in diagnostics for entry in item.status
-            ), seconds=5)
-            await_wire(lambda: "[ID=6] Successfully claimed service" in (path / "nmea-comms.log").read_text())
-            await_wire(lambda: bool(uplink and localization))
-            assert position(uplink[0]) == (49.5, 8.5, 145.0)
+            await_wire(lambda: bool(uplink and localization and localization[-1].position_valid))
+            if absolute:
+                assert position(uplink[0]) == (50.0, 12.0, 0.0)
+                assert fixes[-1].status.status == NavSatStatus.STATUS_GBAS_FIX
+            else:
+                lat, lon, alt = position(uplink[0])
+                assert 50.00010 < lat < 50.00012 and 9.00068 < lon < 9.00072 and alt == 130.0
+                assert (local[-1].pose.pose.position.x, local[-1].pose.pose.position.y) == (50.0, 12.0)
+            assert not headings, "A stationary NMEA position cannot establish vehicle heading"
             toggle("gps_good", False)
-            start = time.monotonic()
-            await_wire(lambda: time.monotonic() - start > 1.5, seconds=3)
-            assert not fixes and not headings and not any(gga), "Ancillary NMEA packets qualified stale position"
-            assert any(row.odometry_valid for row in localization)
-            assert all(not row.position_valid and not row.heading_valid for row in localization)
-            # An independently measured fix still enters through the ordinary
-            # ROS interface while the unqualified firmware stream continues.
-            fix_source = node.create_publisher(NavSatFix, "hardware/fix", qos_profile_sensor_data)
-            fix = NavSatFix(latitude=50.0, longitude=9.0)
-            fix.status.status = NavSatStatus.STATUS_GBAS_FIX
-            fix.header.frame_id = "gps"
-            fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
-            fix.position_covariance[0] = fix.position_covariance[4] = 0.0004
-
-            def position_available():
-                fix.header.stamp = node.get_clock().now().to_msg()
-                fix_source.publish(fix)
-                return localization[-1].position_valid
-
-            await_wire(position_available, seconds=5)
+            await_wire(lambda: not localization[-1].position_valid and gga and gga[-1] == "")
+            if absolute:
+                assert fixes[-1].status.status == NavSatStatus.STATUS_NO_FIX
+            else:
+                assert local[-1].pose.covariance[0] < 0
+            toggle("gps_good", True)
+            await_wire(lambda: localization[-1].position_valid and bool(gga[-1]))
+            assert position(gga[-1]) == position(uplink[0]), "Stationary reacquisition lost its fix"
         elif absolute:
             await_wire(lambda: bool(fixes and headings and any(gga)))
             heading = headings[-1]
@@ -209,6 +196,8 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
         firmware.wait(timeout=5)
         await_wire(lambda: not telemetry[-1].left_esc.status_valid and not telemetry[-1].charger.available, seconds=7)
         assert math.isnan(telemetry[-1].mower_esc.rpm) and math.isnan(telemetry[-1].charger.battery_voltage)
+        if nmea:
+            await_wire(lambda: not localization[-1].position_valid and not gga[-1], seconds=7)
 
 
 def test_v1(serial, bridge, comms, path):
@@ -264,7 +253,7 @@ def main():
     path = Path(tempfile.mkdtemp(prefix="v2-telemetry-", dir=opt.artifacts))
     rclpy.init()
     try:
-        for mode in ("absolute", "local", "nmea"):
+        for mode in ("absolute", "local", "nmea_absolute", "nmea_local"):
             test_v2(mode, wire, comms, ntrip, reference, path)
         if opt.bridge:
             test_v1(serial, opt.bridge, comms, path)

@@ -195,6 +195,19 @@ def test_legacy_gamepad_is_imported_and_modern_config_can_disable_it(tmp_path, m
         runtime(cfg, tmp_path / "data")
 
 
+@pytest.mark.parametrize(("protocol", "nmea"), [("UBX", False), ("nmea", True), ("invalid", None)])
+def test_gnss_protocol_selection(tmp_path, protocol, nmea):
+    from openmower_bringup.runtime import runtime
+
+    cfg = read_yaml(REPO / "ros2/src/openmower_bringup/config/simulation.yaml")
+    cfg["parameters"]["ll"]["services"]["gps"]["protocol"] = protocol
+    if nmea is None:
+        with pytest.raises(ConfigError, match="UBX or NMEA"):
+            runtime(cfg, tmp_path)
+    else:
+        assert runtime(cfg, tmp_path)["mower_comms"]["gps_nmea"] is nmea
+
+
 def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
     from openmower_bringup.runtime import runtime
 
