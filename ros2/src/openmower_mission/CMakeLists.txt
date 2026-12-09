@@ -84,6 +84,11 @@ if(BUILD_TESTING)
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_tracking_test PROPERTIES TIMEOUT 40 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=90")
+  add_test(NAME mission_blade_rest_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_blade_rest_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  set_tests_properties(mission_blade_rest_test PROPERTIES TIMEOUT 55 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=91")
   add_test(NAME mission_editor_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_editor_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml"

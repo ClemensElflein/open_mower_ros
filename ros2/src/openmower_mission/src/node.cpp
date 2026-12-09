@@ -63,6 +63,7 @@ std::string message_for(std::string_view code) {
     return "Acknowledge the emergency before giving a separate command.";
   if (code == "PREVIOUS_GOAL_NOT_IDLE") return "Wait for the previous action to stop.";
   if (code == "LOCALIZATION_NOT_READY") return "Wait for a usable pose and heading.";
+  if (code == "MAP_UNAVAILABLE") return "Wait for the map service to report a current map revision.";
   if (code == "NO_MOWING_AREA") return "Record an active mowing area.";
   if (code == "JOB_AREA_UNAVAILABLE") return "Restore the job's map and active area, or explicitly restart an area.";
   if (code == "PASSIVE_STATE_ACTIVE") return "Wait for the current passive behavior or pause it.";
@@ -539,6 +540,13 @@ bool MissionNode::blade_stopped() const {
          hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm) && std::abs(hardware_->blade_rpm) <= 5.;
 }
 
+bool MissionNode::blade_off_motion_ready() const {
+  if (checkpoint_.blade_rest_required) return false;
+  const bool measured = hardware_fresh() && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
+                        hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm);
+  return !measured || blade_stopped();
+}
+
 void MissionNode::choose_blade_direction(bool new_job, bool manual) {
   if (new_job) job_blade_reverse_.reset();
   if (manual || !job_blade_reverse_) {
@@ -582,6 +590,7 @@ Conditions MissionNode::conditions() const {
       location && pose_fresh() && (localization_->heading_valid || (c.dock_contact && localization_->dock_pose_valid));
   c.odometry_ready = location && localization_->odometry_valid && pose_fresh();
   const bool map_fresh = map_observed_ != Clock::time_point{} && Clock::now() - map_observed_ <= 5s;
+  c.map_available = map_fresh && !map_.revision().empty();
   c.has_dock = map_fresh && map_.dock().has_value();
   c.has_area = map_fresh && !map_.areas().empty();
   c.mower_enabled = get_parameter("enable_mower").as_bool();
@@ -644,13 +653,14 @@ void MissionNode::publish_outputs(bool inhibit) {
     const bool recovery_safe =
         (!is_recovery_state(state_) && !(goal_ && goal_->alignment)) ||
         (c.odometry_ready && !c.dock_contact && (blade_stopped() || (test_ && !c.blade_feedback)));
+    const bool blade_allows_navigation = state_ == State::Cutting ? blade_running() : blade_off_motion_ready();
     const bool navigation = c.navigation_ready && location_ok && !job_held && contact_fresh && recovery_safe &&
                             is_navigation_state(state_) && goal_ && goal_->accepted && goal_->owner == state_ &&
-                            fix_lost_since_ == Clock::time_point{} && (state_ != State::Cutting || blade_running());
+                            fix_lost_since_ == Clock::time_point{} && blade_allows_navigation;
     const bool manual_blade = blade_direction_ok && manual && manual_mowing_ && c.manual_input && !c.dock_contact &&
                               c.position_ready && c.heading_ready && c.mower_enabled && c.blade_feedback &&
                               !c.rain_hold && !c.power_hold && (!manual_blade_confirmed_ || blade_running());
-    if (manual && c.manual_input && (!manual_mowing_ || (manual_blade && blade_running()))) {
+    if (manual && c.manual_input && (manual_mowing_ ? manual_blade && blade_running() : blade_off_motion_ready())) {
       output.enable_drive = true;
       output.twist = manual_velocity_->twist;
     } else if (navigation && nav_velocity_ && fresh(nav_velocity_->header.stamp, nav_received_, 0.2)) {
@@ -668,8 +678,30 @@ void MissionNode::publish_outputs(bool inhibit) {
                                            (state_ == State::SpinUp || (state_ == State::Cutting && blade_running())));
   }
   if (output.enable_blade) {
+    // Journal the requirement before permitting power, including manual mowing.
+    if (!checkpoint_.blade_rest_required) {
+      checkpoint_.blade_rest_required = true;
+      if (!persist()) return;
+    }
+    blade_stop_after_.reset();
     output.reverse_blade = blade_reverse_;
     last_powered_blade_direction_ = blade_reverse_;
+  } else if (storage_ok_) {
+    if (!checkpoint_.blade_rest_required && !blade_off_motion_ready()) {
+      checkpoint_.blade_rest_required = true;
+      if (!persist()) return;
+    }
+    if (checkpoint_.blade_rest_required) {
+      if (!blade_stop_after_) {
+        blade_stop_after_ = rclcpp::Time(output.header.stamp);
+        blade_stop_requested_ = Clock::now();
+      } else if (blade_stopped() && hardware_received_ > blade_stop_requested_ &&
+                 rclcpp::Time(hardware_->header.stamp) > *blade_stop_after_) {
+        checkpoint_.blade_rest_required = false;
+        blade_stop_after_.reset();
+        if (!persist()) return;
+      }
+    }
   }
   actuator_pub_->publish(output);
 }
@@ -733,6 +765,8 @@ MissionNode::Snapshot MissionNode::snapshot() const {
     result.substate = "WaitingForQualifiedFix";
   else if (ack_pending_ || ack_confirm_after_)
     result.substate = "AcknowledgementPending";
+  else if (is_navigation_state(state_) && state_ != State::Cutting && !blade_off_motion_ready())
+    result.substate = "WaitingForBladeRest";
   else if (state_ == State::Recording && manual_mowing_)
     result.substate = manual_blade_confirmed_ ? "ManualMowing" : "ManualMowingSpinUp";
   else if (state_ == State::Recording && recording_)

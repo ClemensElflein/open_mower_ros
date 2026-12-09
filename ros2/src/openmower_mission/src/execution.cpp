@@ -232,6 +232,12 @@ void MissionNode::tick_run() {
   if (!storage_ok_ || !recovery_action_.empty() || cut_result_observation_) return;
   if (state_ == State::DockApproach && hold_for_contact()) return;
   if (goal_) return;
+  if (is_navigation_state(state_) && state_ != State::Cutting && !blade_off_motion_ready()) {
+    if (Clock::now() - entered_ > seconds(spinup_seconds_)) {
+      pause("BLADE_REST_UNCONFIRMED", "The blade has not been measured at rest for blade-off movement.");
+    }
+    return;
+  }
   const auto c = conditions();
   if ((state_ == State::DockApproach || state_ == State::Undocking) &&
       (!c.odometry_ready || localization_->gnss_enabled || localization_received_ <= entered_)) {
@@ -1030,7 +1036,8 @@ void MissionNode::verify_progress(const Follow::Feedback& feedback) {
     pause("TRACKING_FRAME_UNAVAILABLE", tracking_detail("Controller feedback accumulated without its map transform."));
     return;
   }
-  tracking_observations_.push_back({tracking.robot_pose, pose_observation(tracking.current_path_index), received});
+  tracking_observations_.push_back(
+      {tracking.robot_pose, tracking.header.stamp, pose_observation(tracking.current_path_index), received});
   drain_tracking_observations();
 }
 
@@ -1058,7 +1065,8 @@ void MissionNode::drain_tracking_observations() {
       // Later samples cannot bypass a controller pose whose transform is late.
       return;
     }
-    if (!fresh(sample.controller_pose.header.stamp, sample.received, 0.5) ||
+    if (!fresh(sample.tracking_stamp, sample.received, 0.5) ||
+        !fresh(sample.controller_pose.header.stamp, sample.received, 0.5) ||
         !(distance(point(robot_pose.pose), sample.independent.position) <= corridor_)) {
       pause("TRACKING_EVIDENCE_INVALID", tracking_detail("The controller pose disagreed with the measured map pose."));
       return;

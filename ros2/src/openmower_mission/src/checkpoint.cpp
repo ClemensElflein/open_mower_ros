@@ -18,7 +18,8 @@
 namespace openmower_mission {
 namespace {
 
-constexpr char kSchema[] = "openmower-mission-1";
+constexpr char kPreviousSchema[] = "openmower-mission-1";
+constexpr char kSchema[] = "openmower-mission-2";
 
 void check(bool success, const char* message) {
   if (!success) throw std::system_error(errno, std::generic_category(), message);
@@ -66,8 +67,16 @@ Checkpoint read_checkpoint(const std::filesystem::path& path) {
         std::quoted(value.plan_id) >> std::quoted(value.digest) >> std::quoted(value.segment_id) >>
         std::quoted(value.sample_id) >> std::quoted(value.pending_action) >> value.segment >> value.confirmed >>
         value.angle_offset >> value.skipped >> value.emergency_latched) ||
-      version != kSchema || !std::isfinite(value.angle_offset)) {
+      (version != kSchema && version != kPreviousSchema) || !std::isfinite(value.angle_offset)) {
     throw std::runtime_error("Cannot read mission checkpoint " + path.string());
+  }
+  if (version == kSchema) {
+    if (!(input >> value.blade_rest_required)) {
+      throw std::runtime_error("Missing blade interlock in mission checkpoint " + path.string());
+    }
+  } else {
+    value.blade_rest_required =
+        !value.job_id.empty() && (!value.digest.empty() || value.confirmed != 0 || !value.pending_action.empty());
   }
   input >> std::ws;
   if (!input.eof()) throw std::runtime_error("Unexpected checkpoint data in " + path.string());
@@ -83,7 +92,7 @@ void write_checkpoint(const std::filesystem::path& path, const Checkpoint& value
        << std::quoted(value.plan_id) << ' ' << std::quoted(value.digest) << ' ' << std::quoted(value.segment_id) << ' '
        << std::quoted(value.sample_id) << ' ' << std::quoted(value.pending_action) << ' ' << value.segment << ' '
        << value.confirmed << ' ' << std::setprecision(17) << value.angle_offset << ' ' << value.skipped << ' '
-       << value.emergency_latched << '\n';
+       << value.emergency_latched << ' ' << value.blade_rest_required << '\n';
   const auto content = data.str();
 
   auto parent = path.parent_path();

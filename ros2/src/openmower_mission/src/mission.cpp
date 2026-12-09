@@ -174,7 +174,7 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
     return "STOP_MISSION_FIRST";
   }
   if (!c.goal_idle) return "PREVIOUS_GOAL_NOT_IDLE";
-  if (command == Command::Record) return "";
+  if (command == Command::Record) return c.map_available ? "" : "MAP_UNAVAILABLE";
   if (!c.storage_ok) return "CHECKPOINT_UNAVAILABLE";
   if (!c.hardware_fresh) return "HARDWARE_STATUS_STALE";
   if (!c.emergency_clear) return "EMERGENCY_CAUSE_NOT_CLEAR";

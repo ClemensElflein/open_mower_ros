@@ -196,6 +196,12 @@ and requests a guarded return to the dock. Releasing it restores eligibility to
 start or resume. An already authorized automatic job still waits for the usual
 charging and start conditions.
 
+Before allowing the blade to run, the mission checkpoint records that future
+blade-off movement requires a measured stop. The requirement survives a
+process restart and clears when fresh hardware feedback confirms rest after
+blade power was withdrawn. The mission reads existing version 1 checkpoints
+and carries the new interlock in version 2 checkpoints.
+
 A nonzero `gps_timeout` holds a job while fresh odometry and estimator messages
 are available and the position or heading is temporarily unqualified.
 Localization loss immediately stops drive and blade permissions. The mission

@@ -200,14 +200,16 @@ class Fixture(Node):
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
                                   drive_ready=True, blade_feedback_valid=self.feedback_available,
                                   blade_reversible=self.blade_reversible,
-                                  blade_rpm=(-950.0 if self.output.reverse_blade else 950.0)
-                                  if active and self.output.enable_blade else 0.0,
+                                  blade_rpm=self.measured_blade_rpm(active),
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
         if self.publish_hardware:
             self.hardware_pub.publish(hardware)
         if self.manual_request is not None:
             self.velocity(self.manual_request, manual=True)
+
+    def measured_blade_rpm(self, active):
+        return (-950.0 if self.output.reverse_blade else 950.0) if active and self.output.enable_blade else 0.0
 
     def get_map(self, _request, reply):
         reply.success = True
@@ -569,7 +571,9 @@ def scenario(fixture, executable, chart, directory):
         assert offline.read_bytes() == journal_before_recovery.replace(journal.encode(), b"", 1)
 
         fixture.feedback_available = True
-        assert fixture.send("StartRecording", "record").accepted
+        fixture.await_state(lambda value: "StartRecording" in value.allowed_commands, "current map ready for recording")
+        recording_reply = fixture.send("StartRecording", "record")
+        assert recording_reply.accepted, recording_reply
         recording = fixture.await_state(lambda value: value.state == "Recording", "recording snapshot")
         assert math.isclose(recording.angle_offset_radians, math.pi / 12)
         assert not fixture.send("StartManualMowing", "no-input").accepted

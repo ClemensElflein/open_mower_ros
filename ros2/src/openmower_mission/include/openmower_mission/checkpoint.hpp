@@ -33,6 +33,7 @@ struct Checkpoint {
   double angle_offset{};
   bool skipped{};
   bool emergency_latched{};
+  bool blade_rest_required{};
 };
 
 std::string digest(std::string_view canonical_serialization);

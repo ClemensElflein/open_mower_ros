@@ -132,6 +132,7 @@ struct Conditions {
   bool heading_ready{false};
   bool odometry_ready{false};
   bool dock_contact{false};
+  bool map_available{false};
   bool has_dock{false};
   bool has_area{false};
   bool blade_feedback{false};

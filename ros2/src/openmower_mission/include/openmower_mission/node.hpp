@@ -86,6 +86,7 @@ class MissionNode final : public rclcpp::Node {
 
   struct TrackingObservation {
     geometry_msgs::msg::PoseStamped controller_pose;
+    builtin_interfaces::msg::Time tracking_stamp;
     Observation independent;
     Clock::time_point received;
   };
@@ -114,6 +115,7 @@ class MissionNode final : public rclcpp::Node {
   bool pose_fresh() const;
   bool blade_running() const;
   bool blade_stopped() const;
+  bool blade_off_motion_ready() const;
   void choose_blade_direction(bool new_job, bool manual);
   void publish_outputs(bool inhibit = false);
   void stop_manual_mowing(std::string code);
@@ -309,6 +311,8 @@ class MissionNode final : public rclcpp::Node {
   std::optional<rclcpp::Time> ack_confirm_after_;
   std::optional<std::int64_t> ack_request_id_;
   std::optional<rclcpp::Time> first_charge_stamp_;
+  std::optional<rclcpp::Time> blade_stop_after_;
+  Clock::time_point blade_stop_requested_{};
   std::optional<rclcpp::Time> outline_requested_after_;
   std::size_t last_controller_index_{};
   Clock::time_point recovery_last_cancel_{};

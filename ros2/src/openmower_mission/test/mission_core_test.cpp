@@ -27,7 +27,10 @@ int main() {
               !rejection(State::Cutting, Command::DeleteMaps, c).empty(),
           "Map clear must be a stopped operator action");
   require(!rejection(State::Ready, Command::Start, c).empty(), "Boot allowed movement");
-  require(rejection(State::Ready, Command::Record, c).empty(), "An unmapped mower cannot record");
+  require(rejection(State::Ready, Command::Record, c) == "MAP_UNAVAILABLE",
+          "Recording was advertised before the first map response");
+  c.map_available = true;
+  require(rejection(State::Ready, Command::Record, c).empty(), "An empty map cannot be edited");
   c.hardware_fresh = c.emergency_clear = c.drive_ready = c.position_ready = c.heading_ready = c.navigation_ready = true;
   c.has_dock = c.has_area = c.dock_contact = true;
   require(rejection(State::Docked, Command::Start, c) == "MOWER_DISABLED", "Mowing allowed while disabled");
@@ -122,6 +125,15 @@ int main() {
   require(!multi_vertex.observe({{.20, .20}, start + 200ms, 5}) && multi_vertex.confirmed() == 3,
           "A distant pose advanced the dense outline");
 
+  const std::vector<Point> short_endpoint{{0., 0.}, {.025, 0.}, {.05, 0.}};
+  Progress short_final(short_endpoint, 0, {{0., 0.}, start, 0}, .12, .08, .5);
+  require(short_final.observe({{.025, 0.}, start + 100ms, 1}) && short_final.confirmed() == 1,
+          "The dense predecessor was not verified");
+  require(short_final.observe({{.026, 0.}, start + 150ms, 1}) && !short_final.complete(),
+          "The end tolerance credited the final edge without travel");
+  require(short_final.observe({{.047, 0.}, start + 250ms, 1}) && short_final.complete(),
+          "Measured travel near a dense terminal sample did not finish");
+
   auto path = std::filesystem::temp_directory_path() / ("openmower-test-" + std::to_string(getpid()));
   struct Cleanup {
     std::filesystem::path path;
@@ -154,6 +166,7 @@ int main() {
   cp.sample_id = "sample id";
   cp.pending_action = "follow_path:01234";
   cp.emergency_latched = true;
+  cp.blade_rest_required = true;
   cp.skipped = true;
   write_checkpoint(checkpoint_path, cp);
   auto restored = read_checkpoint(checkpoint_path);
