@@ -201,8 +201,9 @@ are available and the position or heading is temporarily unqualified.
 Localization loss immediately stops drive and blade permissions. The mission
 waits for the owned action to terminate before reacquiring the last confirmed
 path sample. The timeout or stale estimator messages require a new command.
-`max_position_accuracy` bounds both the reported GNSS accuracy and fused
-horizontal position uncertainty.
+`max_position_accuracy` bounds the qualified receiver accuracy. A pose
+producer without a receiver metric must provide finite horizontal covariance
+within the same threshold.
 
 The stock chart uses bounded, collision-checked backup or forward motion after
 a failed segment approach. Each try targets the same confirmed sample.

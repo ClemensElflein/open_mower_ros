@@ -565,15 +565,18 @@ Conditions MissionNode::conditions() const {
   c.navigation_ready = navigation_ready();
   c.dock_contact = hardware && hardware_->dock_contact;
   if (location && localization_->position_valid && pose_fresh()) {
-    const auto& covariance = pose_->pose.covariance;
-    const auto variance = std::max(covariance[0], covariance[7]);
-    const bool fused_accuracy_ok = std::isfinite(covariance[0]) && std::isfinite(covariance[7]) &&
-                                   covariance[0] >= 0.0 && covariance[7] >= 0.0 &&
-                                   variance <= max_position_accuracy_ * max_position_accuracy_;
     const auto accuracy = localization_->position_accuracy;
-    c.position_ready =
-        fused_accuracy_ok && ((accuracy == -1.0 && variance > 0.0) ||
-                              (std::isfinite(accuracy) && accuracy > 0.0 && accuracy <= max_position_accuracy_));
+    if (accuracy == -1.0) {
+      // Older pose producers have no explicit receiver metric. Require a
+      // nonzero, finite horizontal confidence estimate from their fresh pose.
+      const auto& covariance = pose_->pose.covariance;
+      const auto variance = std::max(covariance[0], covariance[7]);
+      c.position_ready = std::isfinite(covariance[0]) && std::isfinite(covariance[7]) && covariance[0] >= 0.0 &&
+                         covariance[7] >= 0.0 && variance > 0.0 &&
+                         variance <= max_position_accuracy_ * max_position_accuracy_;
+    } else {
+      c.position_ready = std::isfinite(accuracy) && accuracy > 0.0 && accuracy <= max_position_accuracy_;
+    }
   }
   c.heading_ready =
       location && pose_fresh() && (localization_->heading_valid || (c.dock_contact && localization_->dock_pose_valid));

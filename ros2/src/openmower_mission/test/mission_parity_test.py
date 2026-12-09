@@ -29,6 +29,7 @@ class ParityFixture(Fixture):
     def __init__(self):
         super().__init__()
         self.x = 0.55
+        self.position_variance = 1.0004
         self.blade_reversible = True
         self.blade_directions = []
         self.contact_x = None

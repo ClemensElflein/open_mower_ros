@@ -50,6 +50,7 @@ class Fixture(Node):
         self.x = self.dock
         self.y = 0.0
         self.position_accuracy = 0.02
+        self.position_variance = 0.0
         self.last = time.monotonic()
         self.command_received = 0.0
         self.output = ActuatorCommand()
@@ -184,6 +185,7 @@ class Fixture(Node):
         location = PoseWithCovarianceStamped()
         location.header = pose.header
         location.pose.pose = pose.pose
+        location.pose.covariance[0] = location.pose.covariance[7] = self.position_variance
         self.pose_pub.publish(location)
         dock_contact = abs(self.x - self.dock) < 0.024
         if self.dock_contact_override is not None:
