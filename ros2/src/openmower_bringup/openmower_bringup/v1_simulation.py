@@ -11,9 +11,10 @@ DATUM_LONG = 9.0
 
 def apply_v1_profile(params):
     params['mower_comms'].update(
-        profile='v1', firmware_variant='Simulation', gps_absolute=True, gps_nmea=False,
+        profile='v1', firmware_variant='Simulation', gps_absolute=True,
         gps_baudrate=921600, gps_uart=0, enable_gps=True, bind_ip='127.0.0.1', peer_ip='127.0.0.1',
     )
+    params['mower_comms'].setdefault('gps_nmea', False)
     params['localization'].update(
         datum_set=True, datum_lat=DATUM_LAT, datum_long=DATUM_LONG, local_cartesian=False,
     )
@@ -41,7 +42,7 @@ def v1_simulation_actions(params, data, bridge_binary, backend="fast"):
     serial = Node(package='openmower_simulation', executable='serial_emulator', output='screen',
                   parameters=[params['simulation'], {key: comms[key] for key in (
                       'commissioned', 'enable_blade', 'wheel_distance_m', 'wheel_ticks_per_m',
-                      'linear_mps_per_duty', 'angular_rps_per_duty', 'gps_baudrate',
+                      'linear_mps_per_duty', 'angular_rps_per_duty', 'gps_baudrate', 'gps_nmea',
                   )}, {'blade_target': comms.get('blade_target', 0.65), 'bridge_config': path,
                        'plant_backend': backend,
                        'datum_lat': DATUM_LAT, 'datum_long': DATUM_LONG}])

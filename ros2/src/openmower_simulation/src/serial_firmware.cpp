@@ -15,6 +15,7 @@
 #include <iostream>
 #include <numbers>
 #include <rclcpp/rclcpp.hpp>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -79,7 +80,7 @@ class Tty {
 
   void send(Bytes bytes) {
     // These are periodic snapshots. Discard a frame on PTY backpressure and
-    // resynchronize on the next COBS delimiter or UBX sync word.
+    // resynchronize on the next COBS delimiter or receiver frame.
     const auto written = ::write(master_, bytes.data(), bytes.size());
     if (written < 0 && errno != EAGAIN && errno != EINTR) fail("write simulated serial device");
   }
@@ -305,7 +306,7 @@ static_assert(receiver_time_of_week(std::chrono::weeks(1) + 1ms) == 1);
 
 class Receiver {
  public:
-  Receiver(double lat, double lon) {
+  Receiver(double lat, double lon, bool nmea) : nmea_(nmea) {
     GeographicLib::UTMUPS::Forward(lat, lon, zone_, north_, east_, northing_);
   }
   const std::string& path() const {
@@ -319,6 +320,10 @@ class Receiver {
 
     double lat, lon;
     GeographicLib::UTMUPS::Reverse(zone_, north_, east_ + sample.x, northing_ + sample.y, lat, lon);
+    if (nmea_) {
+      report_nmea(lat, lon, sample.gps, now);
+      return;
+    }
     const auto east = sample.motion.forward * std::cos(sample.yaw) - sample.motion.lateral * std::sin(sample.yaw);
     const auto north = sample.motion.forward * std::sin(sample.yaw) + sample.motion.lateral * std::cos(sample.yaw);
     const auto course = std::atan2(east, north) * 180.0 / std::numbers::pi;
@@ -353,11 +358,50 @@ class Receiver {
   }
 
  private:
+  static std::string coordinate(double value, int degree_width, char positive, char negative) {
+    // Round the complete coordinate so minutes carry into degrees at 60.0000000.
+    constexpr int64_t resolution = 10'000'000;
+    const auto scaled_minutes = std::llround(std::abs(value) * 60 * resolution);
+    const auto degrees = scaled_minutes / (60 * resolution);
+    const auto minutes = scaled_minutes / resolution % 60;
+    std::ostringstream result;
+    result << std::setfill('0') << std::setw(degree_width) << degrees << std::setw(2) << minutes
+           << '.' << std::setw(7) << scaled_minutes % resolution << ',' << (std::signbit(value) ? negative : positive);
+    return result.str();
+  }
+
+  static std::string sentence(const std::string& payload) {
+    uint8_t checksum{};
+    for (const char byte : payload) checksum ^= static_cast<uint8_t>(byte);
+    constexpr char hex[] = "0123456789ABCDEF";
+    return '$' + payload + '*' + hex[checksum >> 4] + hex[checksum & 0x0f] + "\r\n";
+  }
+
+  void report_nmea(double lat, double lon, bool fixed, Clock::time_point now) {
+    using namespace std::chrono;
+    const auto captured = utc_start_ + duration_cast<milliseconds>(now - start_);
+    const hh_mm_ss time(captured - floor<days>(captured));
+    std::ostringstream utc;
+    utc << std::setfill('0') << std::setw(2) << time.hours().count()
+        << std::setw(2) << time.minutes().count() << std::setw(2) << time.seconds().count()
+        << '.' << std::setw(3) << time.subseconds().count();
+    const auto epoch = utc.str();
+    const auto position = "GPGGA," + epoch + ',' + coordinate(lat, 2, 'N', 'S') + ',' + coordinate(lon, 3, 'E', 'W');
+    const auto gga = position + (fixed ? ",4,12,0.8,0.0,M,0.0,M,," : ",5,12,2.0,0.0,M,0.0,M,,");
+    const auto gst = "GPGST," + epoch + (fixed ? ",0.03,0.02,0.02,0.0,0.02,0.02,0.03" :
+                                           ",1.0,1.0,1.0,0.0,1.0,1.0,1.0");
+    const auto frames = sentence(gga) + sentence(gst);
+    tty_.send(Bytes(reinterpret_cast<const uint8_t*>(frames.data()), frames.size()));
+  }
+
   Tty tty_;
+  bool nmea_;
   int zone_{};
   bool north_{};
   double east_{}, northing_{};
   const Clock::time_point start_{Clock::now()};
+  const std::chrono::sys_time<std::chrono::milliseconds> utc_start_{
+      std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now())};
   Clock::time_point next_{};
 };
 
@@ -368,7 +412,8 @@ class SerialFirmware {
         plant_(node.declare_parameter("plant_backend", std::string{"fast"}) == "gazebo", node.declare_parameter("dock_x", 0.0), node.declare_parameter("dock_y", 0.0),
                node.declare_parameter("dock_yaw", 0.0)),
         io_(node, plant_),
-        receiver_(node.declare_parameter("datum_lat", 50.0), node.declare_parameter("datum_long", 9.0)),
+        receiver_(node.declare_parameter("datum_lat", 50.0), node.declare_parameter("datum_long", 9.0),
+                  node.declare_parameter("gps_nmea", false)),
         separation_(node.declare_parameter("wheel_distance_m", 0.376)),
         ticks_per_m_(node.declare_parameter("wheel_ticks_per_m", 1600.0)),
         linear_scale_(node.declare_parameter("linear_mps_per_duty", 1.0)),
