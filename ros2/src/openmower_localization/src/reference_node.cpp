@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <nav_msgs/msg/odometry.hpp>
@@ -38,11 +40,18 @@ using Steady = std::chrono::steady_clock;
 constexpr double pi = 3.14159265358979323846;
 constexpr double course_motion_window = 0.15;
 constexpr double course_min_speed = 0.1;
+constexpr double course_max_yaw_rate = 0.15;
 
 struct Sample {
   double stamp = -1;
   Steady::time_point received{};
 };
+
+struct MotionSample {
+  Sample observation;
+  double value;
+};
+using MotionHistory = std::deque<MotionSample>;
 
 double seconds(const builtin_interfaces::msg::Time& time) {
   return rclcpp::Time(time).seconds();
@@ -130,8 +139,11 @@ class ReferenceNode : public rclcpp::Node {
             wheel_.stamp - previous.stamp > window ||
             std::chrono::duration<double>(wheel_.received - previous.received).count() > window) {
           course_motion_since_ = wheel_.stamp;
+          course_wheels_.clear();
         }
         speed_ = speed;
+        if (std::abs(speed_) >= course_min_speed) record_motion(course_wheels_, wheel_, speed_);
+        update_course();
       }
     });
     imu_sub_ = create_subscription<Imu>("hardware/imu", sensors, [this](const Imu& msg) { imu(msg); });
@@ -254,32 +266,56 @@ class ReferenceNode : public rclcpp::Node {
     }
     heading_ = sample;
   }
+  void record_motion(MotionHistory& history, const Sample& sample, double value) {
+    history.push_back({sample, value});
+    const double keep = 2 * std::min(max_age_, course_motion_window);
+    while (sample.stamp - history.front().observation.stamp > keep ||
+           std::chrono::duration<double>(sample.received - history.front().observation.received).count() > keep) {
+      history.pop_front();
+    }
+  }
+  std::optional<double> motion_at(const MotionHistory& history, double stamp, double window) const {
+    const auto after = std::lower_bound(history.begin(), history.end(), stamp, [](const auto& motion, double epoch) {
+      return motion.observation.stamp < epoch;
+    });
+    if (after == history.end() || after == history.begin()) return std::nullopt;
+    const auto before = std::prev(after);
+    const double elapsed = after->observation.stamp - before->observation.stamp;
+    if (elapsed > window || !fresh(before->observation, 2 * window) || !fresh(after->observation, window)) {
+      return std::nullopt;
+    }
+    return before->value + (after->value - before->value) * ((stamp - before->observation.stamp) / elapsed);
+  }
   void update_course() {
-    // The fix and course are published separately from one receiver epoch.
-    // Qualify either arrival order using the accepted RTK fix from that epoch.
-    if (!course_ || !fix_good_ || course_stamp_.stamp != fix_.stamp) return;
+    if (!course_) return;
+    const double stamp = course_stamp_.stamp;
+    const double window = std::min(max_age_, course_motion_window);
+    if (!fresh(course_stamp_, window) || stamp < last_fix_input_.stamp) {
+      course_.reset();
+      return;
+    }
+    // Both GNSS messages describe the same receiver epoch. A course may
+    // arrive before either its fix or the following encoder/gyro observation.
+    if (!fix_good_ || stamp != fix_.stamp || wheel_.stamp < stamp || imu_.stamp < stamp) return;
     const auto course = std::exchange(course_, std::nullopt);
-    const auto sample_age = std::min(max_age_, course_motion_window);
-    const auto aligned = [&](const Sample& motion) {
-      return fresh(motion, sample_age) && std::abs(motion.stamp - course_stamp_.stamp) <= sample_age;
-    };
     // A course standard deviation below atan(1/4) is the same directional
     // confidence required by the four-sigma GNSS velocity gate.
     constexpr double max_course_variance = 0.06;
-    // A delayed course belongs to the direction at capture, which may have
-    // been forward even while the latest wheel observation reports reverse.
-    if (course_stamp_.stamp - course_motion_since_ < sample_age ||
+    if (stamp - course_motion_since_ < window ||
         course->header.frame_id.empty() || course->header.frame_id != course_fix_frame_ ||
-        !fresh(course_stamp_, sample_age) || !aligned(wheel_) || !aligned(imu_) ||
         !std::isfinite(course->course_rad) || !std::isfinite(course->variance_rad2) ||
         !std::isfinite(course->speed_mps) || course->variance_rad2 <= 0 ||
-        course->variance_rad2 > max_course_variance || course->speed_mps < course_min_speed ||
-        std::abs(speed_) < course_min_speed || std::abs(omega_) > 0.15) return;
+        course->variance_rad2 > max_course_variance || course->speed_mps < course_min_speed) return;
+    // The encoder history restarts after a stop, reversal, or missing sample.
+    // Interpolate only inside that continuous direction and the low-rate gyro history.
+    const auto speed = motion_at(course_wheels_, stamp, window);
+    const auto omega = motion_at(course_gyros_, stamp, window);
+    if (!speed || !omega) return;
     // Remove the direction of antenna velocity in the body frame. This
     // accounts for the lever arm and reverses the course during backing up.
-    const double forward = speed_ - omega_ * offset_y_;
-    const double lateral = omega_ * offset_x_;
-    if (std::abs(forward) < course_min_speed || std::signbit(forward) != std::signbit(speed_)) return;
+    const double forward = *speed - *omega * offset_y_;
+    const double lateral = *omega * offset_x_;
+    if (std::abs(forward) < course_min_speed || std::signbit(forward) != std::signbit(*speed)) return;
     const double antenna_speed = std::hypot(forward, lateral);
     if (std::abs(course->speed_mps - antenna_speed) > std::max(0.05, 0.35 * antenna_speed)) return;
     heading(course->course_rad + course_grid_convergence_ - std::atan2(lateral, forward),
@@ -379,6 +415,8 @@ class ReferenceNode : public rclcpp::Node {
     const double prev = imu_.stamp;
     if (!accept(imu_, msg.header.stamp)) return;
     omega_ = angular;
+    if (std::abs(angular) <= course_max_yaw_rate) record_motion(course_gyros_, imu_, angular);
+    else course_gyros_.clear();
     const double dt = imu_.stamp - prev;
     if (prev < 0 || dt <= 0 || dt > max_age_ || !fresh(wheel_, max_age_)) {
       baseline_.reset();
@@ -387,6 +425,7 @@ class ReferenceNode : public rclcpp::Node {
     filter_.predict(speed_, angular, dt);
     travel_since_fix_ += dt * (std::abs(speed_) + std::abs(angular) * std::hypot(offset_x_, offset_y_));
     filter_.updateSpeed(speed_, angular, 0.01);
+    update_course();
     ox_ += speed_ * std::cos(oyaw_ + angular * dt / 2) * dt;
     oy_ += speed_ * std::sin(oyaw_ + angular * dt / 2) * dt;
     oyaw_ += angular * dt;
@@ -420,6 +459,7 @@ class ReferenceNode : public rclcpp::Node {
                                 state.y_pos() - std::sin(angle) * ox_ - std::cos(angle) * oy_, angle));
   }
   void publish_status() {
+    update_course();
     Status status;
     status.header.stamp = now();
     status.header.frame_id = "map";
@@ -445,6 +485,7 @@ class ReferenceNode : public rclcpp::Node {
   int zone_ = -1;
   Sample imu_, wheel_, last_fix_input_, fix_, heading_, velocity_, hardware_, dock_ref_, course_stamp_;
   std::optional<Course> course_;
+  MotionHistory course_wheels_, course_gyros_;
   std::string course_fix_frame_;
   double course_grid_convergence_{};
   double course_motion_since_{-1};
