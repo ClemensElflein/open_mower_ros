@@ -55,10 +55,15 @@ void MissionNode::tick() {
   const auto current = Clock::now();
   request_map();
   poll_navigation();
+  if (checkpoint_write_.valid() && checkpoint_write_.wait_for(0s) == std::future_status::ready &&
+      !finish_checkpoint_write()) {
+    pause("CHECKPOINT_UNAVAILABLE", "Could not durably record the active cut.");
+  }
   if (!recovery_action_.empty()) recover_goal();
   const auto c = conditions();
   if (state_ != State::Emergency && (!c.hardware_fresh || !c.emergency_clear) && current - started_ > 3s) {
-    trip("HARDWARE_STATUS_UNKNOWN", "The hardware status or physical emergency cause is unknown.");
+    trip("HARDWARE_STATUS_UNKNOWN", hardware_ ? "Check the freshness and emergency state of the hardware link."
+                                              : "No hardware status was received. Check that the hardware adapter is connected.");
   }
   if (state_ == State::Emergency && ack_pending_ && current > ack_deadline_) {
     if (ack_request_id_) ack_client_->remove_pending_request(*ack_request_id_);
@@ -162,12 +167,19 @@ void MissionNode::tick() {
     auto_return_ = !test_;
     pause(rain_hold_ ? "RAIN_RETURN" : "CHARGE_OR_COOLING_RETURN",
           "The mowing job is paused and will wait for safe conditions.");
-  } else if (state_ == State::Cutting && !cut_result_observation_ && !blade_running()) {
-    pause("BLADE_CONFIRMATION_LOST", "Measured blade motion fell below the configured threshold.");
+  } else if (const auto blade = state_ == State::Cutting && !cut_result_observation_ ?
+                       blade_running_issue() : std::string_view{};
+             !blade.empty()) {
+    pause("BLADE_CONFIRMATION_LOST", std::string(blade));
   } else if (state_ == State::Cutting && goal_ && goal_->accepted && current - last_tracking_feedback_ > 750ms) {
     pause("TRACKING_EVIDENCE_STALE", "Cutting stopped because path feedback was no longer fresh.");
   }
 
+  if (state_ == State::Cutting && goal_ && goal_->owner == state_ && goal_->submit && !checkpoint_write_.valid() &&
+      fix_lost_since_ == Clock::time_point{} && blade_running()) {
+    auto submit = std::exchange(goal_->submit, {});
+    submit();
+  }
   if (state_ == State::Cutting && (goal_ || cut_result_observation_) && !tracking_observations_.empty()) {
     drain_tracking_observations();
     if (state_ == State::Cutting && cut_result_observation_ && tracking_observations_.empty()) {
@@ -372,7 +384,6 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
     goal_->source = VelocitySource::Recovery;
   }
   goal_->alignment = std::is_same_v<Action, Spin>;
-  goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   typename rclcpp_action::Client<Action>::SendGoalOptions callbacks;
   callbacks.goal_response_callback = [this, token, client, action](typename Handle::SharedPtr handle) {
@@ -481,16 +492,37 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
       pause("ACTION_RESULT_INVALID", error.what());
     }
   };
-  try {
-    client->async_send_goal(request, callbacks);
-  } catch (const std::exception& error) {
-    // The transport can fail after submitting a request. Recover by its
-    // recorded UUID, following the same path as a restarted process.
-    if (!begin_recovery()) goal_.reset();
-    pause("ACTION_SEND_FAILED", error.what());
-    return false;
+  auto submit = [this, client, request, callbacks = std::move(callbacks), timeout] {
+    goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
+    try {
+      client->async_send_goal(request, callbacks);
+    } catch (const std::exception& error) {
+      // The transport can fail after submitting a request. Recover by its
+      // recorded UUID, following the same path as a restarted process.
+      if (!begin_recovery()) goal_.reset();
+      pause("ACTION_SEND_FAILED", error.what());
+      return false;
+    }
+    return true;
+  };
+  if constexpr (std::is_same_v<Action, Follow>) {
+    if (owner == State::Cutting) {
+      // Keep qualifying blade power while the exact goal UUID is written.
+      // Drive remains disabled until that durable goal is accepted.
+      checkpoint_.pending_action = action + ":" + uuid_text(follow_client_->reserve_goal_id());
+      if (!persist_async()) {
+        checkpoint_.pending_action.clear();
+        follow_client_->discard_reserved_goal();
+        goal_.reset();
+        pause("CHECKPOINT_UNAVAILABLE", "Could not record ownership of the cutting action.");
+        return false;
+      }
+      goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(action_ready_timeout_));
+      goal_->submit = std::move(submit);
+      return true;
+    }
   }
-  return true;
+  return submit();
 }
 
 void MissionNode::cancel_goal(bool reached_contact) {
@@ -498,6 +530,13 @@ void MissionNode::cancel_goal(bool reached_contact) {
   cut_result_observation_.reset();
   if (!goal_ || goal_->cancelling) return;
   publish_outputs(true);
+  if (goal_->submit) {
+    follow_client_->discard_reserved_goal();
+    goal_.reset();
+    checkpoint_.pending_action.clear();
+    persist();
+    return;
+  }
   goal_->cancelling = true;
   goal_->reached_contact = reached_contact;
   goal_->cancel_deadline = Clock::now() + 3s;
@@ -1034,11 +1073,26 @@ void MissionNode::verify_progress(const Follow::Feedback& feedback) {
     wait_for_global_fix();
     return;
   }
-  if (!progress_ || !blade_running() || !fresh(tracking.header.stamp, received, 0.5) ||
-      !fresh(tracking.robot_pose.header.stamp, received, 0.5) || tracking.robot_pose.header.frame_id.empty() ||
-      !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_) {
-    pause("TRACKING_EVIDENCE_INVALID",
-          tracking_detail("Independent pose, controller index and fresh blade feedback are required."));
+  if (const auto blade = blade_running_issue(); !blade.empty()) {
+    pause("BLADE_CONFIRMATION_LOST", tracking_detail(blade));
+    return;
+  }
+  std::string_view invalid;
+  if (!progress_) {
+    invalid = "The active cut has no verified progress state.";
+  } else if (!fresh(tracking.header.stamp, received, 0.5)) {
+    invalid = "The controller tracking feedback timestamp was stale or invalid.";
+  } else if (!fresh(tracking.robot_pose.header.stamp, received, 0.5)) {
+    invalid = "The controller pose timestamp was stale or invalid.";
+  } else if (tracking.robot_pose.header.frame_id.empty()) {
+    invalid = "The controller pose did not identify its coordinate frame.";
+  } else if (!std::isfinite(tracking.position_tracking_error)) {
+    invalid = "The controller did not report a finite tracking error.";
+  } else if (std::abs(tracking.position_tracking_error) > corridor_) {
+    invalid = "The controller tracking error exceeded the configured corridor.";
+  }
+  if (!invalid.empty()) {
+    pause("TRACKING_EVIDENCE_INVALID", tracking_detail(invalid));
     return;
   }
   if (tracking_observations_.size() == kMaxPendingTrackingObservations) {
@@ -1074,10 +1128,16 @@ void MissionNode::drain_tracking_observations() {
       // Later samples cannot bypass a controller pose whose transform is late.
       return;
     }
-    if (!fresh(sample.tracking_stamp, sample.received, 0.5) ||
-        !fresh(sample.controller_pose.header.stamp, sample.received, 0.5) ||
-        !(distance(point(robot_pose.pose), sample.independent.position) <= corridor_)) {
-      pause("TRACKING_EVIDENCE_INVALID", tracking_detail("The controller pose disagreed with the measured map pose."));
+    std::string_view invalid;
+    if (!fresh(sample.tracking_stamp, sample.received, 0.5)) {
+      invalid = "The controller tracking feedback expired while waiting for the map transform.";
+    } else if (!fresh(sample.controller_pose.header.stamp, sample.received, 0.5)) {
+      invalid = "The controller pose expired while waiting for the map transform.";
+    } else if (!(distance(point(robot_pose.pose), sample.independent.position) <= corridor_)) {
+      invalid = "The transformed controller pose disagreed with the measured map pose.";
+    }
+    if (!invalid.empty()) {
+      pause("TRACKING_EVIDENCE_INVALID", tracking_detail(invalid));
       return;
     }
     last_tracking_feedback_ = sample.received;
@@ -1093,7 +1153,7 @@ void MissionNode::drain_tracking_observations() {
     if (safe_suffix > checkpoint_.confirmed) {
       checkpoint_.confirmed = safe_suffix;
       checkpoint_.sample_id = segment.sample_ids.at(safe_suffix);
-      if (Clock::now() - last_checkpoint_ >= 2s && !persist()) {
+      if (Clock::now() - last_checkpoint_ >= 2s && !checkpoint_write_.valid() && !persist_async()) {
         pause("CHECKPOINT_UNAVAILABLE", "Failed to write the verified cutting progress.");
         return;
       }

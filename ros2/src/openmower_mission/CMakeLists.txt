@@ -84,6 +84,13 @@ if(BUILD_TESTING)
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_tracking_test PROPERTIES TIMEOUT 40 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=90")
+  add_library(checkpoint_delay SHARED test/checkpoint_delay.cpp)
+  target_link_libraries(checkpoint_delay PRIVATE openmower_mission_core ${CMAKE_DL_LIBS})
+  add_test(NAME mission_checkpoint_delay_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_tracking_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml" $<TARGET_FILE:checkpoint_delay>)
+  set_tests_properties(mission_checkpoint_delay_test PROPERTIES TIMEOUT 30 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=93")
   add_test(NAME mission_blade_rest_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_blade_rest_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
@@ -110,7 +117,7 @@ if(BUILD_TESTING)
   add_test(NAME mission_skip_map_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/skip_map_test.py" $<TARGET_FILE:mission_node>)
   set_tests_properties(mission_skip_map_test PROPERTIES TIMEOUT 45 ENVIRONMENT
-    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=87")
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
   add_test(NAME mission_active_skip_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/active_skip_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")

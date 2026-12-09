@@ -17,30 +17,6 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// Lyrical assigns an action UUID immediately before writing the send request.
-// Persist that exact UUID here. Even a process death before the goal response
-// leaves the next mission instance enough information to cancel only its goal.
-template <typename Action>
-class JournaledClient final : public rclcpp_action::Client<Action> {
- public:
-  using BeforeSend = std::function<void(const std::string&, const rclcpp_action::GoalUUID&)>;
-  JournaledClient(rclcpp::Node& node, const std::string& action, BeforeSend before_send)
-      : rclcpp_action::Client<Action>(node.get_node_base_interface(), node.get_node_graph_interface(),
-                                      node.get_node_logging_interface(), action),
-        action_(action),
-        before_send_(std::move(before_send)) {
-  }
-
- private:
-  rclcpp_action::GoalUUID generate_goal_id() override {
-    auto uuid = rclcpp_action::Client<Action>::generate_goal_id();
-    before_send_(action_, uuid);
-    return uuid;
-  }
-  std::string action_;
-  BeforeSend before_send_;
-};
-
 template <typename Action>
 auto journaled_client(rclcpp::Node& node, const std::string& action,
                       typename JournaledClient<Action>::BeforeSend before_send) {
@@ -534,8 +510,25 @@ bool MissionNode::pose_fresh() const {
 }
 
 bool MissionNode::blade_running() const {
-  return blade_status_matches(blade_power_request_, Hardware::BLADE_POWER_SENT) &&
-         hardware_->blade_rpm_after_power && std::abs(hardware_->blade_rpm) >= spinup_rpm_;
+  return blade_running_issue().empty();
+}
+
+std::string_view MissionNode::blade_running_issue() const {
+  if (!hardware_fresh() || !fresh(hardware_->header.stamp, hardware_received_, 0.5) ||
+      !hardware_->blade_feedback_valid || !std::isfinite(hardware_->blade_rpm)) {
+    return "Blade RPM feedback was missing or stale. Check the hardware link and the blade controller.";
+  }
+  if (blade_power_request_ == 0 || hardware_->blade_request_id != blade_power_request_ ||
+      hardware_->blade_request_state != Hardware::BLADE_POWER_SENT) {
+    return "The hardware did not confirm the active blade request. Check permit and hardware status delivery.";
+  }
+  if (!hardware_->blade_rpm_after_power) {
+    return "There was no RPM measurement after this blade request was sent.";
+  }
+  if (std::abs(hardware_->blade_rpm) < spinup_rpm_) {
+    return "Measured blade motion fell below the configured RPM threshold.";
+  }
+  return {};
 }
 
 bool MissionNode::blade_stopped() const {
@@ -1042,16 +1035,46 @@ void MissionNode::advance(Event event, std::string code, std::string detail, std
   dispatch_outcome(outcome(state_, event, conditions()), std::move(code), std::move(detail), completed_job);
 }
 
+void MissionNode::checkpoint_write_failed(const std::exception& error) {
+  storage_ok_ = false;
+  RCLCPP_ERROR(get_logger(), "Mission checkpoint write failed: %s", error.what());
+  publish_outputs(true);
+}
+
+bool MissionNode::finish_checkpoint_write() {
+  if (checkpoint_write_.valid()) {
+    try {
+      checkpoint_write_.get();
+    } catch (const std::exception& error) {
+      checkpoint_write_failed(error);
+    }
+  }
+  return storage_ok_;
+}
+
+bool MissionNode::persist_async() {
+  if (!storage_ok_ || checkpoint_write_.valid()) return false;
+  try {
+    checkpoint_write_ = std::async(std::launch::async, [path = checkpoint_path_, value = checkpoint_] {
+      write_checkpoint(path, value);
+    });
+    last_checkpoint_ = Clock::now();
+    return true;
+  } catch (const std::exception& error) {
+    checkpoint_write_failed(error);
+    return false;
+  }
+}
+
 bool MissionNode::persist() {
-  if (!storage_ok_) return false;
+  // A later safety transition must not be overwritten by a queued progress write.
+  if (!finish_checkpoint_write()) return false;
   try {
     write_checkpoint(checkpoint_path_, checkpoint_);
     last_checkpoint_ = Clock::now();
     return true;
   } catch (const std::exception& error) {
-    storage_ok_ = false;
-    RCLCPP_ERROR(get_logger(), "Mission checkpoint write failed: %s", error.what());
-    publish_outputs(true);
+    checkpoint_write_failed(error);
     return false;
   }
 }

@@ -4,6 +4,7 @@
 #include <action_msgs/srv/cancel_goal.hpp>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <functional>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
@@ -31,6 +32,7 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_listener.hpp>
+#include <utility>
 
 #include "openmower_mission/checkpoint.hpp"
 #include "openmower_mission/graph.hpp"
@@ -40,6 +42,38 @@
 namespace openmower_mission {
 
 class Receipts;
+
+// Lyrical assigns an action UUID immediately before writing the send request.
+// Persist that exact UUID here. Even a process death before the goal response
+// leaves the next mission instance enough information to cancel only its goal.
+template <typename Action>
+class JournaledClient final : public rclcpp_action::Client<Action> {
+ public:
+  using BeforeSend = std::function<void(const std::string&, const rclcpp_action::GoalUUID&)>;
+  JournaledClient(rclcpp::Node& node, const std::string& action, BeforeSend before_send)
+      : rclcpp_action::Client<Action>(node.get_node_base_interface(), node.get_node_graph_interface(),
+                                      node.get_node_logging_interface(), action),
+        action_(action),
+        before_send_(std::move(before_send)) {
+  }
+
+  rclcpp_action::GoalUUID reserve_goal_id() {
+    return prepared_id_.emplace(rclcpp_action::Client<Action>::generate_goal_id());
+  }
+
+  void discard_reserved_goal() { prepared_id_.reset(); }
+
+ private:
+  rclcpp_action::GoalUUID generate_goal_id() override {
+    if (prepared_id_) return *std::exchange(prepared_id_, std::nullopt);
+    auto uuid = rclcpp_action::Client<Action>::generate_goal_id();
+    before_send_(action_, uuid);
+    return uuid;
+  }
+  std::string action_;
+  BeforeSend before_send_;
+  std::optional<rclcpp_action::GoalUUID> prepared_id_;
+};
 
 class MissionNode final : public rclcpp::Node {
  public:
@@ -76,6 +110,7 @@ class MissionNode final : public rclcpp::Node {
     Clock::time_point deadline{};
     Clock::time_point cancel_deadline{};
     std::function<void()> cancel;
+    std::function<bool()> submit;
     bool accepted{false};
     VelocitySource source{VelocitySource::Navigation};
     bool cancelling{false};
@@ -120,6 +155,7 @@ class MissionNode final : public rclcpp::Node {
   bool hardware_fresh() const;
   bool pose_fresh() const;
   bool blade_running() const;
+  std::string_view blade_running_issue() const;
   bool blade_stopped() const;
   bool blade_off_motion_ready() const;
   bool blade_status_matches(std::uint64_t request, std::uint8_t evidence) const;
@@ -143,6 +179,9 @@ class MissionNode final : public rclcpp::Node {
   void pause(std::string code, std::string detail);
   void trip(std::string code, std::string detail);
   bool persist();
+  bool persist_async();
+  bool finish_checkpoint_write();
+  void checkpoint_write_failed(const std::exception& error);
   void receive_hardware(const Hardware& status);
   void receive_velocity(const Velocity& velocity, VelocitySource source);
   void request_map();
@@ -234,6 +273,7 @@ class MissionNode final : public rclcpp::Node {
   std::filesystem::path checkpoint_path_;
   std::unique_ptr<CheckpointLock> checkpoint_lock_;
   Checkpoint checkpoint_;
+  std::future<void> checkpoint_write_;
   bool storage_ok_{true};
   bool require_nav2_lifecycle_{true};
   bool navigation_active_{false};
@@ -391,7 +431,7 @@ class MissionNode final : public rclcpp::Node {
   rclcpp::Client<SaveMap>::SharedPtr save_client_;
   rclcpp::Client<Acknowledge>::SharedPtr ack_client_;
   rclcpp_action::Client<Coverage>::SharedPtr coverage_client_;
-  rclcpp_action::Client<Follow>::SharedPtr follow_client_;
+  std::shared_ptr<JournaledClient<Follow>> follow_client_;
   rclcpp_action::Client<Follow>::SharedPtr perimeter_client_;
   rclcpp_action::Client<Navigate>::SharedPtr navigate_client_;
   rclcpp_action::Client<Spin>::SharedPtr spin_client_;

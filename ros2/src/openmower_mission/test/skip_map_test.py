@@ -2,7 +2,9 @@
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -18,6 +20,7 @@ from openmower_interfaces.srv import GetMap, MissionCommand
 import rclpy
 from rclpy.action import ActionServer, CancelResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.context import Context
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -42,8 +45,9 @@ def checkpoint(path, area):
 
 
 class Sample(Node):
-    def __init__(self):
-        super().__init__('skip_map_fixture')
+    def __init__(self, domain, context):
+        super().__init__('skip_map_fixture', context=context)
+        self.domain = domain
         self.state = MissionState()
         self.map = None
         self.reads = 0
@@ -55,7 +59,7 @@ class Sample(Node):
         self.create_subscription(MissionState, 'mission/state', self.set_state, qos)
         self.service = self.create_service(GetMap, 'map/get', self.get_map)
         self.control = self.create_client(MissionCommand, 'mission/command')
-        self.hardware = self.create_publisher(HardwareStatus, 'hardware/status', qos_profile_sensor_data)
+        self.hardware = self.create_publisher(HardwareStatus, 'hardware/status', qos)
         self.pose = self.create_publisher(PoseWithCovarianceStamped, 'localization/pose', qos_profile_sensor_data)
         self.localization = self.create_publisher(LocalizationStatus, 'localization/status', qos_profile_sensor_data)
         self.create_timer(0.04, self.publish_hardware)
@@ -121,7 +125,8 @@ class Sample(Node):
         current_reads = self.reads
         with subprocess.Popen([executable, '--ros-args', '-p', f'checkpoint_path:={data}',
                                '-p', 'publish_yasmin_viewer:=false', '-p', 'require_nav2_lifecycle:=false',
-                               '-p', 'enable_mower:=true']) as process:
+                               '-p', 'enable_mower:=true'],
+                              env={**os.environ, 'ROS_DOMAIN_ID': str(self.domain)}) as process:
             try:
                 self.wait(lambda: self.control.service_is_ready() and self.state.state == 'Paused' and
                           self.reads > current_reads, 'restored job and map query')
@@ -133,20 +138,14 @@ class Sample(Node):
                     process.wait(timeout=5)
 
 
-def unrecognized_map(fixture, executable, directory):
-    for tag, response in (
-        ('missing', None),
-        ('replaced', ('replacement', map_data('west', 'east'))),
-        ('absent-area', ('original', map_data('east'))),
-    ):
-        fixture.map = response
-        path = directory / tag
-        original = checkpoint(path, 'west')
-        with fixture.mission(executable, path):
-            decision = fixture.send('SkipArea')
-            assert not decision.accepted and decision.reason_code == UNAVAILABLE, decision
-            assert path.read_text() == original
-
+def unrecognized_map(fixture, executable, directory, tag, response):
+    fixture.map = response
+    path = directory / tag
+    original = checkpoint(path, 'west')
+    with fixture.mission(executable, path):
+        decision = fixture.send('SkipArea')
+        assert not decision.accepted and decision.reason_code == UNAVAILABLE, decision
+        assert path.read_text() == original
 
 def stale_map(fixture, executable, directory):
     fixture.map = ('original', map_data('west', 'east'))
@@ -202,26 +201,42 @@ def known_areas(fixture, executable, directory):
         assert shlex.split(path.read_text().splitlines()[1])[:3] == ['', '', '']
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mission')
-    configuration = parser.parse_args()
-    rclpy.init()
-    fixture = Sample()
-    executor = MultiThreadedExecutor(num_threads=3)
+@contextmanager
+def isolated_sample(domain):
+    context = Context()
+    rclpy.init(context=context, domain_id=domain)
+    fixture = Sample(domain, context)
+    executor = MultiThreadedExecutor(num_threads=3, context=context)
     executor.add_node(fixture)
     worker = Thread(target=executor.spin)
     worker.start()
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            for run in (unrecognized_map, stale_map, skip_after_recheck, known_areas):
-                run(fixture, configuration.mission, Path(directory))
+        yield fixture
     finally:
         fixture.end_goal.set()
         executor.shutdown()
         worker.join(timeout=3)
         fixture.destroy_node()
-        rclpy.shutdown()
+        rclpy.shutdown(context=context)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mission')
+    configuration = parser.parse_args()
+    cases = (
+        partial(unrecognized_map, tag='missing', response=None),
+        partial(unrecognized_map, tag='replaced', response=('replacement', map_data('west', 'east'))),
+        partial(unrecognized_map, tag='absent-area', response=('original', map_data('east'))),
+        stale_map, skip_after_recheck, known_areas,
+    )
+    # Each case launches a new mission with separate DDS discovery. A rapidly
+    # relaunched participant can take longer than the mission's startup interlock
+    # to match the long-lived hardware fixture in a reused domain.
+    with tempfile.TemporaryDirectory() as directory:
+        for domain, scenario in enumerate(cases, start=174):
+            with isolated_sample(domain) as fixture:
+                scenario(fixture, configuration.mission, Path(directory))
 
 
 if __name__ == '__main__':

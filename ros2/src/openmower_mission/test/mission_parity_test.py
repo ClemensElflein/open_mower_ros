@@ -117,14 +117,14 @@ class ParityFixture(Fixture):
 
 
 @contextmanager
-def mission(executable, chart, path, *settings):
+def mission(executable, chart, path, *settings, env=None):
     args = [executable, "--ros-args", "-p", f"chart_path:={chart}", "-p", f"checkpoint_path:={path}",
             "-p", "publish_yasmin_viewer:=false", "-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20",
             "-p", "gps_timeout:=3.0", "-p", "docking_extra_time:=0.5",
             "-p", "randomize_mow_motor_direction:=true"]
     for setting in settings:
         args.extend(("-p", setting))
-    process = subprocess.Popen(args)
+    process = subprocess.Popen(args, env=env)
     try:
         yield process
     finally:

@@ -1,12 +1,15 @@
 """A delayed TF can resolve the original cutting observation or stop the cut."""
 
+import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import threading
 import time
 
 from geometry_msgs.msg import TransformStamped
+from openmower_interfaces.msg import HardwareStatus
 import rclpy
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
@@ -49,6 +52,25 @@ class TrackingFixture(Fixture):
         return pose
 
 
+class StorageFixture(TrackingFixture):
+    def __init__(self):
+        super().__init__()
+        self.mode = "map"
+        self.checkpoint = None
+        self.wrong_blade_request = False
+
+    def blade_evidence(self, hardware, active):
+        super().blade_evidence(hardware, active)
+        if self.wrong_blade_request and hardware.blade_request_state == HardwareStatus.BLADE_POWER_SENT:
+            hardware.blade_request_id = 0
+
+    def follow(self, goal):
+        if goal.request.goal_checker_id == "cut_goal_checker":
+            identity = shlex.split(self.checkpoint.read_text().splitlines()[1])[9]
+            assert identity == f"follow_path:{bytes(goal.goal_id.uuid).hex()}", identity
+        return super().follow(goal)
+
+
 def scenario(fixture):
     fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                         "ready with live RTK and odometry")
@@ -72,10 +94,36 @@ def scenario(fixture):
     assert not any(event.reason_code == "JOB_VERIFIED_COMPLETE" for event in fixture.events)
 
 
+def storage_scenario(fixture, markers):
+    def seen(marker):
+        return markers.exists() and marker in markers.read_text().splitlines()
+
+    fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
+                        "ready with live RTK and odometry")
+    assert fixture.send("StartMowing", "slow-checkpoint").accepted
+    until(lambda: seen("ownership begin"), "cutting action ownership write began")
+    assert not fixture.cut_starts and not fixture.output.enable_drive
+    until(lambda: seen("ownership end") and fixture.cut_starts, "durable action ownership and accepted goal")
+    until(lambda: seen("progress begin"), "periodic progress write began")
+    assert fixture.output.enable_blade
+    fixture.await_state(lambda value: value.state == "Cutting" and value.confirmed_index >= 9 and seen("progress end"),
+                        "continued tracking after a checkpoint write longer than the permit lease")
+    assert fixture.output.enable_blade
+    assert not any(event.reason_code in ("TRACKING_EVIDENCE_INVALID", "BLADE_CONFIRMATION_LOST")
+                   for event in fixture.events)
+
+    fixture.wrong_blade_request = True
+    stopped = fixture.await_state(lambda value: value.reason_code == "BLADE_CONFIRMATION_LOST",
+                                  "uncorrelated blade status correctly classified")
+    assert stopped.state == "Paused" and "active blade request" in stopped.detail
+    until(lambda: not fixture.output.enable_blade and not fixture.output.enable_drive,
+          "blade and drive revoked after request mismatch")
+
+
 def main():
-    executable, chart = map(Path, sys.argv[1:])
+    executable, chart, *delay = map(Path, sys.argv[1:])
     rclpy.init()
-    fixture = TrackingFixture()
+    fixture = StorageFixture() if delay else TrackingFixture()
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(fixture)
     worker = threading.Thread(target=executor.spin)
@@ -83,8 +131,18 @@ def main():
     worker.start()
     firmware.start()
     try:
-        with tempfile.TemporaryDirectory() as temporary, mission(executable, chart, Path(temporary) / "tracking"):
-            scenario(fixture)
+        with tempfile.TemporaryDirectory() as temporary:
+            checkpoint = Path(temporary) / "tracking"
+            if delay:
+                fixture.checkpoint = checkpoint
+                markers = Path(temporary) / "checkpoint-delays"
+                env = {**os.environ, "LD_PRELOAD": str(delay[0]), "OPENMOWER_TEST_DELAY_CHECKPOINT": str(checkpoint),
+                       "OPENMOWER_TEST_DELAY_MARKERS": str(markers)}
+                with mission(executable, chart, checkpoint, env=env):
+                    storage_scenario(fixture, markers)
+            else:
+                with mission(executable, chart, checkpoint):
+                    scenario(fixture)
     finally:
         fixture.finish_plant.set()
         firmware.join(timeout=3)
