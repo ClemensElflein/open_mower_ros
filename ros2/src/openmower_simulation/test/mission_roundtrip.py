@@ -67,6 +67,7 @@ class Scenario:
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
+        self.observed_counts = {}
         self.transitions = []
         self.motion = None
         self.motion_permits = 0
@@ -78,13 +79,17 @@ class Scenario:
             (HardwareStatus, "hardware/status", "hardware", qos_profile_sensor_data),
             (PoseWithCovarianceStamped, "localization/pose", "pose", qos_profile_sensor_data),
         ]:
-            self.node.create_subscription(kind, topic, lambda m, key=attr: setattr(self, key, m), qos)
+            self.node.create_subscription(kind, topic, lambda m, key=attr: self.observe(key, m), qos)
         self.node.create_subscription(ActuatorCommand, "hardware/command", self.actuator_command, 10)
         self.node.create_subscription(MissionState, "mission/transitions", self.transitions.append, 128)
         self.node.create_subscription(String, "gateway/status", self.gateway_status, snapshots)
         self.node.create_subscription(Odometry, "simulation/observed_odom", self.physical_pose, 30)
         self.command = self.node.create_client(MissionCommand, "mission/command")
         self.trip = self.node.create_client(SetBool, "simulation/stop")
+
+    def observe(self, key, message):
+        setattr(self, key, message)
+        self.observed_counts[key] = self.observed_counts.get(key, 0) + 1
 
     def gateway_status(self, message):
         self.broker_connected = json.loads(message.data).get("local_connected") is True

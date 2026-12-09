@@ -2,6 +2,7 @@
 """Verify signed-motion heading acquisition through the V1 bridge in the serial plant."""
 
 import argparse
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -11,7 +12,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import NavSatFix, NavSatStatus
+from sensor_msgs.msg import Imu, NavSatFix, NavSatStatus
 import yaml
 
 from mission_roundtrip import Scenario, prepare
@@ -30,17 +31,70 @@ def prove_heading(scenario):
     odom = []
     fix = []
     course = []
+    imu = []
     local_gnss = []
     node = scenario.node
-    for message, topic, samples in (
+    observations = (
         (LocalizationStatus, 'localization/status', status),
         (TwistStamped, 'hardware/twist', wheel),
         (Odometry, 'odom', odom),
         (NavSatFix, 'hardware/fix', fix),
         (GnssCourse, 'hardware/gnss_course', course),
+        (Imu, 'hardware/imu', imu),
         (PoseWithCovarianceStamped, 'hardware/gnss_local', local_gnss),
-    ):
+    )
+    for message, topic, samples in observations:
         node.create_subscription(message, topic, samples.append, qos_profile_sensor_data)
+
+    def record(stage):
+        latest = {
+            topic: (len(samples), samples[-1] if samples else None) for _, topic, samples in observations
+        }
+        latest['hardware/status'] = (scenario.observed_counts.get('hardware', 0), scenario.hardware)
+        latest['localization/pose'] = (scenario.observed_counts.get('pose', 0), scenario.pose)
+        stamp = node.get_clock().now().nanoseconds
+        report = {'stage': stage, 'nodes': sorted(node.get_node_names()), 'topics': {}}
+        for topic, (count, sample) in latest.items():
+            row = {
+                'count': count,
+                'publishers': [
+                    {'node': info.node_name, 'namespace': info.node_namespace}
+                    for info in node.get_publishers_info_by_topic('/' + topic)
+                ],
+            }
+            if sample is not None:
+                header = sample.header
+                observed = header.stamp.sec * 10**9 + header.stamp.nanosec
+                row.update(stamp_ns=observed, age_ms=round((stamp - observed) / 10**6, 1),
+                           frame_id=header.frame_id)
+            report['topics'][topic] = row
+        if status:
+            sample = status[-1]
+            report['localization'] = {
+                key: getattr(sample, key) for key in
+                ('position_valid', 'heading_valid', 'odometry_valid', 'dock_pose_valid', 'gnss_enabled', 'fault_code')
+            }
+        if scenario.hardware:
+            report['hardware'] = {
+                key: getattr(scenario.hardware, key) for key in ('profile', 'online', 'drive_ready', 'dock_contact')
+            }
+        if fix:
+            sample = fix[-1]
+            report['fix'] = {'status': sample.status.status, 'covariance_type': sample.position_covariance_type,
+                             'horizontal_variance': float(sample.position_covariance[0])}
+        (scenario.work / f'{stage}-observations.json').write_text(json.dumps(report, indent=2) + '\n')
+        return report
+
+    def wait(test, what, timeout):
+        try:
+            scenario.wait(test, what, timeout=timeout)
+        except RuntimeError as error:
+            report = record('failed')
+            counts = {topic: row['count'] for topic, row in report['topics'].items()}
+            raise RuntimeError(
+                f'{what} failed. Received {counts}. Localization {report.get("localization")}. '
+                f'Hardware {report.get("hardware")}. See {scenario.work / "failed-observations.json"}.'
+            ) from error
 
     # This fixture starts the production hardware adapter and estimator with
     # no mission, so the estimator receives no dock heading reference.
@@ -49,11 +103,12 @@ def prove_heading(scenario):
         'start_mission:=false', 'start_gateway:=false', 'start_diagnostics:=false',
         'simulation_firmware:=v1', f'v1_bridge_binary:={scenario.bridge}',
     ])
-    scenario.wait(
+    wait(
         lambda: scenario.hardware and scenario.hardware.online and scenario.hardware.drive_ready and
         scenario.pose and status and status[-1].position_valid and status[-1].odometry_valid and odom and wheel and fix,
         'V1 UBX fix, calibrated encoder feedback and local odometry', timeout=30,
     )
+    record('stationary')
     assert scenario.hardware.profile == 'v1' and scenario.hardware.dock_contact
     assert fix[-1].status.status == NavSatStatus.STATUS_GBAS_FIX
     assert not status[-1].heading_valid and not status[-1].dock_pose_valid
@@ -79,7 +134,7 @@ def prove_heading(scenario):
 
     timer = node.create_timer(0.05, send)
     try:
-        scenario.wait(
+        wait(
             lambda: status[-1].heading_valid and not scenario.hardware.dock_contact
             and wheel[-1].twist.linear.x < -0.1 and course and course[-1].speed_mps >= 0.1
             and any(row.header.stamp == course[-1].header.stamp for row in fix[-3:]),
@@ -92,7 +147,7 @@ def prove_heading(scenario):
         q = scenario.pose.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         assert abs(math.remainder(yaw - initial_yaw, 2 * math.pi)) < 0.12, yaw
-        scenario.wait(
+        wait(
             lambda: scenario.pose.pose.pose.position.x < -0.4 and scenario.pose.pose.pose.position.y < -0.2,
             'measured reverse displacement along the acquired heading', timeout=4,
         )
@@ -105,8 +160,9 @@ def prove_heading(scenario):
             send()
         node.destroy_timer(timer)
 
-    scenario.wait(lambda: abs(wheel[-1].twist.linear.x) < 0.01 and abs(wheel[-1].twist.angular.z) < 0.03,
-                  'measured encoder stop', timeout=4)
+    wait(lambda: abs(wheel[-1].twist.linear.x) < 0.01 and abs(wheel[-1].twist.angular.z) < 0.03,
+         'measured encoder stop', timeout=4)
+    record('stopped')
     print(f'V1 acquired {yaw:.3f} rad from signed reverse encoders and measured UBX course with continuous odometry.')
 
 
