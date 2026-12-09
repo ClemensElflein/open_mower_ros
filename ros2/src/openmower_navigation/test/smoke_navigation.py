@@ -20,7 +20,7 @@ from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import (
     BackUp, ComputePathThroughPoses, ComputePathToPose, DockRobot, DriveOnHeading,
-    FollowPath, NavigateToPose, UndockRobot,
+    FollowPath, NavigateToPose, Spin, UndockRobot,
 )
 from nav2_msgs.msg import Costmap
 from nav2_msgs.srv import ManageLifecycleNodes
@@ -45,6 +45,7 @@ NAVIGATION_ACTIONS = {
     'follow_path': FollowPath,
     'backup': BackUp,
     'drive_on_heading': DriveOnHeading,
+    'spin': Spin,
     'navigate_to_pose': NavigateToPose,
     'dock_robot': DockRobot,
     'undock_robot': UndockRobot,
@@ -289,6 +290,13 @@ def verify_outline_and_recovery(node):
     forward.time_allowance.sec = 5
     node.action(DriveOnHeading, 'drive_on_heading', forward)
     assert abs(node.x - start) < 0.05
+    pivot = Spin.Goal(target_yaw=math.pi / 2)
+    pivot.time_allowance.sec = 10
+    node.action(Spin, 'spin', pivot)
+    assert abs(node.yaw - math.pi / 2) < 0.15 and abs(node.x - start) < 0.05
+    pivot.target_yaw = -node.yaw
+    node.action(Spin, 'spin', pivot)
+    assert abs(node.yaw) < 0.15
 
     node.x, node.y = 6.60, 5.0
     first = time.monotonic()

@@ -27,7 +27,7 @@ from .fields2cover import VERSION as FIELDS2COVER_VERSION, plan_fields2cover
 from .geometry import (MAX_SAMPLES, MAX_SEGMENTS, TRACKING_MARGIN, Settings, authorize_area,
                        stable_id, validate_path)
 from .planners import (EXAMPLE_VERSION, SLIC3R_VERSION, PlanCanceled, check_running,
-                       plan_example, plan_slic3r, sample_line)
+                       plan_example, plan_slic3r, sample_line, split_at_sharp_turns)
 
 
 def settings_of(request):
@@ -194,10 +194,15 @@ class CoverageServer(Node):
         segments = []
         count = 0
         for line, is_outline in lines:
-            check_running(canceled, deadline)
-            points = sample_line(line, sample_limit=MAX_SAMPLES - count)
-            if len(points) > 1:
+            legs = split_at_sharp_turns(line) if self.provider == 'slic3r' and is_outline else [line]
+            for leg in legs:
+                check_running(canceled, deadline)
+                points = sample_line(leg, sample_limit=MAX_SAMPLES - count)
+                if len(points) <= 1:
+                    continue
                 count += len(points)
+                if len(segments) >= MAX_SEGMENTS:
+                    raise ValueError('coverage exceeds the segment limit after splitting sharp corners')
                 segment = build_segment(points, request)
                 segment.outline_classification = segment.OUTLINE if is_outline else segment.INFILL
                 segment.id = stable_id((request.map_revision, request.area_id, len(segments), points))

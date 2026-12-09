@@ -12,6 +12,7 @@
 #include <nav2_msgs/action/drive_on_heading.hpp>
 #include <nav2_msgs/action/follow_path.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <nav2_msgs/action/spin.hpp>
 #include <openmower_interfaces/msg/actuator_command.hpp>
 #include <openmower_interfaces/msg/hardware_status.hpp>
 #include <openmower_interfaces/msg/localization_status.hpp>
@@ -61,6 +62,7 @@ class MissionNode final : public rclcpp::Node {
   using DriveOnHeading = nav2_msgs::action::DriveOnHeading;
   using Follow = nav2_msgs::action::FollowPath;
   using Navigate = nav2_msgs::action::NavigateToPose;
+  using Spin = nav2_msgs::action::Spin;
   using Segment = openmower_interfaces::msg::CoverageSegment;
   using GoalStatus = action_msgs::msg::GoalStatusArray;
   using Cancel = action_msgs::srv::CancelGoal;
@@ -78,6 +80,7 @@ class MissionNode final : public rclcpp::Node {
     bool cancelling{false};
     bool reached_contact{false};
     bool retry_on_timeout{false};
+    bool alignment{false};
   };
 
   struct PendingSkip {
@@ -147,6 +150,8 @@ class MissionNode final : public rclcpp::Node {
   std::string canonical_digest(const Coverage::Result& result) const;
   void start_navigation(const geometry_msgs::msg::Pose& goal);
   bool segment_start_aligned() const;
+  bool is_outline_corner() const;
+  bool align_outline_corner();
   void start_recovery_motion();
   void retry_approach(const std::string& detail);
   bool wait_for_global_fix();
@@ -160,6 +165,7 @@ class MissionNode final : public rclcpp::Node {
   void finish_segment();
   void dock_failed(const std::string& detail);
   void verify_progress(const Follow::Feedback& feedback);
+  std::string tracking_detail(std::string_view reason) const;
   void cancel_goal(bool reached_contact = false);
   bool begin_recovery();
   void recover_goal();
@@ -271,6 +277,7 @@ class MissionNode final : public rclcpp::Node {
   std::string coverage_action_;
   std::string perimeter_action_;
   std::string backup_action_;
+  std::string spin_action_;
   std::string forward_action_;
   std::string follow_controller_;
   std::string path_handler_;
@@ -359,6 +366,7 @@ class MissionNode final : public rclcpp::Node {
   rclcpp_action::Client<Follow>::SharedPtr follow_client_;
   rclcpp_action::Client<Follow>::SharedPtr perimeter_client_;
   rclcpp_action::Client<Navigate>::SharedPtr navigate_client_;
+  rclcpp_action::Client<Spin>::SharedPtr spin_client_;
   rclcpp_action::Client<BackUp>::SharedPtr backup_client_;
   rclcpp_action::Client<DriveOnHeading>::SharedPtr forward_client_;
   rclcpp::TimerBase::SharedPtr timer_;

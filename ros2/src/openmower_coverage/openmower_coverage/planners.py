@@ -8,10 +8,10 @@ from shapely.affinity import rotate
 from shapely.geometry import LineString
 from shapely.ops import unary_union
 
-from .geometry import MAX_SAMPLES, MAX_SEGMENTS, polygons, requested_area
+from .geometry import MAX_SAMPLES, MAX_SEGMENTS, angle_error, polygons, requested_area
 
 
-SLIC3R_VERSION = '026c1380e0ad12176dd2fc8cdf8f6f181deeb071/openmower-1'
+SLIC3R_VERSION = '026c1380e0ad12176dd2fc8cdf8f6f181deeb071/openmower-2'
 EXAMPLE_VERSION = '1'
 
 
@@ -126,6 +126,19 @@ def plan_example(outline, holes, settings, canceled, deadline):
                 if len(lines) > MAX_SEGMENTS:
                     raise ValueError('example provider segment count exceeds the supported limit')
     return lines
+
+
+def split_at_sharp_turns(points):
+    """Preserve each vertex while giving independently executed legs an incoming and outgoing heading."""
+    start = 0
+    for index in range(1, len(points) - 1):
+        previous, current, following = points[index - 1:index + 2]
+        incoming = math.atan2(current[1] - previous[1], current[0] - previous[0])
+        outgoing = math.atan2(following[1] - current[1], following[0] - current[0])
+        if angle_error(incoming, outgoing) > math.pi / 6:
+            yield points[start:index + 1]
+            start = index
+    yield points[start:]
 
 
 def sample_line(points, spacing=0.10, sample_limit=MAX_SAMPLES):

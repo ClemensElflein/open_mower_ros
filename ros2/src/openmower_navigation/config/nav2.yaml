@@ -130,7 +130,12 @@ behavior_server:
     global_costmap_topic: global_costmap/costmap_raw
     local_footprint_topic: local_costmap/published_footprint
     global_footprint_topic: global_costmap/published_footprint
-    behavior_plugins: [backup, drive_on_heading]
+    behavior_plugins: [backup, drive_on_heading, spin]
+    spin:
+      plugin: nav2_behaviors::Spin
+    max_rotational_vel: 0.50
+    min_rotational_vel: 0.15
+    rotational_acc_lim: 0.6
     backup:
       plugin: nav2_behaviors::BackUp
       acceleration_limit: 0.3

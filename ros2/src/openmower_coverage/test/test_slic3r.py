@@ -6,7 +6,7 @@ import pytest
 from shapely.geometry import LineString, Polygon
 
 from openmower_coverage.geometry import validate_path
-from openmower_coverage.planners import plan_slic3r, sample_line
+from openmower_coverage.planners import plan_slic3r, sample_line, split_at_sharp_turns
 from test_coverage import HOLE, OUTLINE, SETTINGS, samples
 
 
@@ -43,3 +43,11 @@ def test_legacy_outline_range_keeps_the_footprint_inside_the_authorized_boundary
         line = LineString(path)
         assert area.covers(line)
         assert line.distance(area.boundary) >= settings.clearance - 1e-5
+
+
+def test_sharp_outline_corners_preserve_the_vertex_while_rounded_corners_stay_continuous():
+    source = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.99, 1.025), (0.97, 1.05), (0.94, 1.075)]
+    legs = list(split_at_sharp_turns(source))
+    assert legs == [source[:2], source[1:]]
+    assert legs[0][-1] == legs[1][0]
+    assert sample_line(legs[0])[-1] == sample_line(legs[1])[0]

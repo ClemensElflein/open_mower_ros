@@ -262,6 +262,7 @@ void MissionNode::tick_run() {
     case State::Transit: {
       if (index >= segments_.size()) throw std::logic_error("No segment for transit");
       const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+      if (align_outline_corner()) break;
       publish_outline_approach();
       if (outline_approach_active_ && !outline_approach_applied_) {
         if (Clock::now() - entered_ >= seconds(action_ready_timeout_)) {
@@ -345,9 +346,11 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
   goal_->token = token;
   goal_->owner = owner;
   if (action == perimeter_action_) goal_->source = VelocitySource::Perimeter;
-  if constexpr (std::is_same_v<Action, BackUp> || std::is_same_v<Action, DriveOnHeading>) {
+  if constexpr (std::is_same_v<Action, BackUp> || std::is_same_v<Action, DriveOnHeading> ||
+                std::is_same_v<Action, Spin>) {
     goal_->source = VelocitySource::Recovery;
   }
+  goal_->alignment = std::is_same_v<Action, Spin>;
   goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   typename rclcpp_action::Client<Action>::SendGoalOptions callbacks;
@@ -498,7 +501,7 @@ void MissionNode::recover_goal() {
   if (separator == std::string::npos) return;
   const auto action = recovery_action_.substr(0, separator);
   if (action != coverage_action_ && action != follow_action_ && action != navigate_action_ &&
-      action != perimeter_action_ && action != backup_action_ && action != forward_action_)
+      action != perimeter_action_ && action != backup_action_ && action != forward_action_ && action != spin_action_)
     return;
   const auto uuid = std::string_view(recovery_action_).substr(separator + 1);
   // A zero UUID would address every goal. An incomplete legacy journal or a
@@ -691,7 +694,8 @@ void MissionNode::start_recovery_motion() {
 void MissionNode::publish_outline_approach() {
   const auto index = test_ ? test_segment_ : checkpoint_.segment;
   const auto suffix = test_ ? 0 : checkpoint_.confirmed;
-  const bool active = add_fake_obstacle_ && state_ == State::Transit && fix_lost_since_ == Clock::time_point{} &&
+  const bool active = add_fake_obstacle_ && state_ == State::Transit && !is_outline_corner() &&
+                      fix_lost_since_ == Clock::time_point{} &&
                       (!goal_ || (outline_approach_active_ && !goal_->cancelling)) && index < segments_.size() &&
                       segments_[index].outline_classification == Segment::OUTLINE &&
                       suffix < segments_[index].path.poses.size();
@@ -714,6 +718,47 @@ void MissionNode::publish_outline_approach() {
   outline_approach_pub_->publish(approach);
   last_outline_approach_ = current;
   outline_approach_active_ = active;
+}
+
+bool MissionNode::is_outline_corner() const {
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  if (!coverage_settings_.allow_pivot || index == 0 || index >= segments_.size() ||
+      (!test_ && checkpoint_.confirmed != 0)) {
+    return false;
+  }
+  const auto& previous = segments_[index - 1];
+  const auto& current = segments_[index];
+  return previous.outline_classification == Segment::OUTLINE && current.outline_classification == Segment::OUTLINE &&
+         distance(point(previous.path.poses.back().pose), point(current.path.poses.front().pose)) < 1e-5;
+}
+
+bool MissionNode::align_outline_corner() {
+  if (!is_outline_corner()) return false;
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  const auto& start = segments_[index].path.poses.front().pose;
+  if (!pose_fresh() || distance(point(pose_->pose.pose), point(start)) > 0.045) return false;
+  const auto c = conditions();
+  if (!c.odometry_ready || c.dock_contact) {
+    pause("OUTLINE_ALIGNMENT_INTERLOCK", "Aligning at an outline corner requires fresh odometry off the dock.");
+    return true;
+  }
+  if (!blade_stopped() && (!test_ || c.blade_feedback)) {
+    if (Clock::now() - entered_ >= seconds(spinup_seconds_)) {
+      pause("ALIGNMENT_BLADE_NOT_STOPPED", "The blade did not stop for outline alignment.");
+    }
+    return true;
+  }
+  const auto angle = std::remainder(yaw(start) - yaw(pose_->pose.pose), 2. * std::numbers::pi);
+  if (std::abs(angle) < 0.18) {
+    advance(Event::AtSegment, "AT_SEGMENT_START", {});
+    return true;
+  }
+  Spin::Goal request;
+  request.target_yaw = static_cast<float>(angle);
+  request.time_allowance.sec = 18;
+  request.disable_collision_checks = false;
+  send<Spin>(spin_client_, request, spin_action_, 20);
+  return true;
 }
 
 bool MissionNode::segment_start_aligned() const {
@@ -900,7 +945,10 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
       }
       if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.back().pose, endpoint_tolerance_) ||
           (owner == State::Cutting && (!progress_ || !progress_->complete() || !blade_running()))) {
-        pause("SEGMENT_ENDPOINT_UNVERIFIED", "The action result lacked independent evidence for the entire segment.");
+        pause("SEGMENT_ENDPOINT_UNVERIFIED",
+              owner == State::Cutting
+                  ? tracking_detail("The action result lacked independent evidence for the endpoint.")
+                  : "The action result lacked independent evidence for the endpoint.");
       } else {
         finish_segment();
       }
@@ -915,6 +963,22 @@ void MissionNode::dock_failed(const std::string& detail) {
   } else {
     pause("DOCK_FAILED", detail.empty() ? "Inspect the approach and charger contact." : detail);
   }
+}
+
+std::string MissionNode::tracking_detail(std::string_view reason) const {
+  const auto& segment = segments_.at(checkpoint_.segment);
+  const auto confirmed = progress_ ? progress_->confirmed() : checkpoint_.confirmed;
+  const auto sample = std::min(confirmed + 1, segment.path.poses.size() - 1);
+  const auto target = point(segment.path.poses[sample].pose);
+  std::ostringstream result;
+  result << reason << " Segment " << checkpoint_.segment << ", confirmed sample " << confirmed << ", next sample "
+         << sample << " (" << target.x << ", " << target.y << ')';
+  if (pose_) {
+    const auto actual = point(pose_->pose.pose);
+    result << ", observed (" << actual.x << ", " << actual.y << ')';
+  }
+  result << ", controller suffix index " << last_controller_index_ << '.';
+  return result.str();
 }
 
 void MissionNode::verify_progress(const Follow::Feedback& feedback) {
@@ -946,16 +1010,17 @@ void MissionNode::verify_progress(const Follow::Feedback& feedback) {
   if (!progress_ || !blade_running() || !fresh(tracking.header.stamp, Clock::now(), 0.5) ||
       !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_ ||
       !(distance(point(robot_pose.pose), point(pose_->pose.pose)) <= corridor_)) {
-    pause("TRACKING_EVIDENCE_INVALID", "Independent pose, controller index and fresh blade feedback are required.");
+    pause("TRACKING_EVIDENCE_INVALID",
+          tracking_detail("Independent pose, controller index and fresh blade feedback are required."));
     return;
   }
   last_tracking_feedback_ = Clock::now();
   last_controller_index_ = tracking.current_path_index;
+  const auto& segment = segments_.at(checkpoint_.segment);
   if (!progress_->observe({point(pose_->pose.pose), pose_received_, last_controller_index_})) {
-    pause("TRACKING_CONTINUITY_LOST", "The mower left the verified portion of the cutting path.");
+    pause("TRACKING_CONTINUITY_LOST", tracking_detail(progress_->failure()));
     return;
   }
-  const auto& segment = segments_.at(checkpoint_.segment);
   const auto safe_suffix = std::min(progress_->confirmed(), segment.path.poses.size() - 2);
   if (safe_suffix > checkpoint_.confirmed) {
     checkpoint_.confirmed = safe_suffix;

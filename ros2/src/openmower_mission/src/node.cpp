@@ -227,6 +227,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   }
   navigate_action_ = declare_parameter<std::string>("navigate_action", "navigate_to_pose");
   follow_action_ = declare_parameter<std::string>("follow_action", "follow_path");
+  spin_action_ = declare_parameter<std::string>("spin_action", "spin");
   backup_action_ = declare_parameter<std::string>("backup_action", "backup");
   forward_action_ = declare_parameter<std::string>("forward_action", "drive_on_heading");
   coverage_action_ = declare_parameter<std::string>("coverage_action", "coverage/plan");
@@ -236,9 +237,9 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   if (perimeter_signal_ < -2 || perimeter_signal_ > 2 || (perimeter_undock_ && perimeter_signal_ == 0)) {
     throw std::invalid_argument("Invalid perimeter signal or undocking configuration");
   }
-  const std::set<std::string> actions{navigate_action_,  follow_action_, coverage_action_,
-                                      perimeter_action_, backup_action_, forward_action_};
-  if (actions.size() != 6 || actions.contains("")) {
+  const std::set<std::string> actions{navigate_action_, follow_action_,  coverage_action_, perimeter_action_,
+                                      backup_action_,   forward_action_, spin_action_};
+  if (actions.size() != 7 || actions.contains("")) {
     throw std::invalid_argument("Mission actions must have distinct endpoints");
   }
   follow_controller_ = declare_parameter<std::string>("follow_controller_id", "FollowPath");
@@ -484,6 +485,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   follow_client_ = journaled_client<Follow>(*this, follow_action_, before_send);
   navigate_client_ = journaled_client<Navigate>(*this, navigate_action_, before_send);
   backup_client_ = journaled_client<BackUp>(*this, backup_action_, before_send);
+  spin_client_ = journaled_client<Spin>(*this, spin_action_, before_send);
   forward_client_ = journaled_client<DriveOnHeading>(*this, forward_action_, before_send);
   if (perimeter_signal_ != 0 || recovery_action_.starts_with(perimeter_action_ + ":")) {
     perimeter_client_ = journaled_client<Follow>(*this, perimeter_action_, before_send);
@@ -636,8 +638,9 @@ void MissionNode::publish_outputs(bool inhibit) {
     const bool job_held = c.manual_pause && is_job_state(state_) && !test_ && !redocking_;
     const bool contact_fresh =
         state_ != State::DockApproach || !c.dock_contact || fresh(hardware_->header.stamp, hardware_received_, 0.5);
-    const bool recovery_safe = !is_recovery_state(state_) || (c.odometry_ready && !c.dock_contact &&
-                                                              (blade_stopped() || (test_ && !c.blade_feedback)));
+    const bool recovery_safe =
+        (!is_recovery_state(state_) && !(goal_ && goal_->alignment)) ||
+        (c.odometry_ready && !c.dock_contact && (blade_stopped() || (test_ && !c.blade_feedback)));
     const bool navigation = c.navigation_ready && location_ok && !job_held && contact_fresh && recovery_safe &&
                             is_navigation_state(state_) && goal_ && goal_->accepted && goal_->owner == state_ &&
                             fix_lost_since_ == Clock::time_point{} && (state_ != State::Cutting || blade_running());
@@ -1008,12 +1011,15 @@ void MissionNode::receive_velocity(const Velocity& velocity, VelocitySource sour
   const auto received = Clock::now();
   const double speed_ratio =
       std::max(std::abs(velocity.twist.linear.x) / drive_limit_, std::abs(velocity.twist.angular.z) / turn_limit_);
+  const bool alignment = recovery && goal_->alignment;
   if ((!velocity.header.frame_id.empty() && velocity.header.frame_id != "base_link") ||
       !valid_velocity(velocity.twist) || !fresh(velocity.header.stamp, received, 0.2) || !std::isfinite(speed_ratio) ||
       ((manual || perimeter) && speed_ratio > 1.) ||
-      (recovery && (std::abs(velocity.twist.linear.x) > .10 || velocity.twist.angular.z != 0. ||
-                    (state_ == State::RecoveryBackup && velocity.twist.linear.x > 0.) ||
-                    (state_ == State::RecoveryForward && velocity.twist.linear.x < 0.)))) {
+      (alignment && (velocity.twist.linear.x != 0. || std::abs(velocity.twist.angular.z) > .55)) ||
+      (recovery && !alignment &&
+       (std::abs(velocity.twist.linear.x) > .10 || velocity.twist.angular.z != 0. ||
+        (state_ == State::RecoveryBackup && velocity.twist.linear.x > 0.) ||
+        (state_ == State::RecoveryForward && velocity.twist.linear.x < 0.)))) {
     if (manual) {
       manual_velocity_.reset();
       stop_manual_mowing("MANUAL_INPUT_INVALID");

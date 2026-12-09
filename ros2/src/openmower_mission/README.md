@@ -179,6 +179,15 @@ Every exit must qualify for every incoming authorization. A genuinely
 new motion request after an idle hook uses the existing guarded
 `mission/command` service.
 
+## Outline corners
+
+Slic3r splits sharp outline corners at the original coverage vertices. The
+first leg verifies its last sample before the mission moves to the next leg.
+At a shared vertex, Nav2 aligns to the outgoing heading with the blade stopped
+and footprint collision checking enabled. Rounded outlines preserve their
+source vertices and continue through one tracking action. Progress can cross
+multiple dense vertices when the independent pose proves the crossings in order.
+
 ## Legacy mission controls
 
 The mission accepts the ROS 1 mowing hold and position-quality settings as

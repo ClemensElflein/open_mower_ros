@@ -113,6 +113,13 @@ int main() {
   require(parallel.observe({{.21, .044}, start + 450ms, 2}) && parallel.confirmed() == 2,
           "Normal-plane tracking lost continuity at the following sample");
 
+  const std::vector<Point> rounded{{0, 0}, {.02, 0}, {.04, .002}, {.06, .005}, {.08, .01}, {.10, .016}};
+  Progress multi_vertex(rounded, 0, {{0, 0}, start, 0}, .12, .08, .5);
+  require(multi_vertex.observe({{.066, .006}, start + 175ms, 3}) && multi_vertex.confirmed() == 3,
+          "Ordered independent crossings on a dense rounded outline were lost");
+  require(!multi_vertex.observe({{.20, .20}, start + 200ms, 5}) && multi_vertex.confirmed() == 3,
+          "A distant pose advanced the dense outline");
+
   auto path = std::filesystem::temp_directory_path() / ("openmower-test-" + std::to_string(getpid()));
   struct Cleanup {
     std::filesystem::path path;
