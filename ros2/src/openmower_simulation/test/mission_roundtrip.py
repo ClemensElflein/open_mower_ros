@@ -181,6 +181,7 @@ class Scenario:
                 "/localization/pose",
                 "/simulation/observed_odom",
                 "/localization/status",
+                *(["/clock"] if self.backend == "gazebo" else []),
             ],
         )
         self.launch(

@@ -52,6 +52,9 @@ for firmware in v2 v1; do
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
       --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
 done
+export GZ_PARTITION="openmower-clock-$$"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_simulation/test/physics_startup.py" --artifacts "$work_dir/artifacts/physics-startup"
 export GZ_PARTITION="openmower-mission-$$"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \

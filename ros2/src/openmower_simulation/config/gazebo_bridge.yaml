@@ -18,8 +18,10 @@
   ros_type_name: nav_msgs/msg/Odometry
   gz_type_name: gz.msgs.Odometry
   direction: GZ_TO_ROS
+# Gazebo omits its global /clock publisher when that topic is already advertised.
 - ros_topic_name: /clock
-  gz_topic_name: /clock
+  gz_topic_name: /world/mower_yard/clock
+  qos_profile: CLOCK
   ros_type_name: rosgraph_msgs/msg/Clock
   gz_type_name: gz.msgs.Clock
   direction: GZ_TO_ROS

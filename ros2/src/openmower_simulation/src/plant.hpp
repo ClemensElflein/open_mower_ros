@@ -13,6 +13,7 @@ struct Observation {
   double battery{28.4};
   bool contact{}, charging{}, rain{}, gps{true}, live{};
   uint16_t reasons{};
+  int64_t physics_stamp{};
 };
 struct Target {
   double vx{}, wz{};
@@ -77,24 +78,36 @@ class Plant {
     std::lock_guard lock(mutex_);
     sample_.battery = low ? 22. : 28.4;
   }
-  void contact(bool touching) {
+  void observe_clock(int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
-    contact_ = touching;
-    contact_time_ = Clock::now();
+    if (!external_ || stamp <= 0) return;
+    if (stamp < physics_clock_.stamp) {
+      // A world reset invalidates all observations from the previous clock epoch.
+      physics_clock_ = pose_ = wheels_ = contact_sample_ = {};
+      sample_.live = false;
+      requested_ = {};
+      blade_ = false;
+    }
+    physics_clock_.advance(stamp, received);
   }
-  void observe_pose(double x, double y, double yaw) {
+  void contact(bool touching, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
-    if (!external_) return;
+    if (external_ && observe(contact_sample_, stamp, received)) contact_ = touching;
+  }
+  void observe_pose(double x, double y, double yaw, int64_t stamp, Clock::time_point received = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (!external_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) ||
+        !observe(pose_, stamp, received)) return;
     sample_.x = x;
     sample_.y = y;
     sample_.yaw = yaw;
-    feedback_time_ = Clock::now();
+    sample_.physics_stamp = stamp;
   }
-  void observe_wheels(double vx, double wz) {
+  void observe_wheels(double vx, double wz, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
+    if (!external_ || !std::isfinite(vx) || !std::isfinite(wz) || !observe(wheels_, stamp, received)) return;
     sample_.vx = vx;
     sample_.wz = wz;
-    wheel_time_ = Clock::now();
   }
   Observation snapshot() const {
     std::lock_guard lock(mutex_);
@@ -104,7 +117,8 @@ class Plant {
     std::lock_guard lock(mutex_);
     using namespace std::chrono_literals;
     sample_.reasons = latched_ | (stop_ ? stop_bit : 0) | (now - heartbeat_ > 1s ? heartbeat_bit : 0);
-    sample_.live = !external_ || (now - feedback_time_ < 500ms && now - wheel_time_ < 500ms);
+    sample_.live = !external_ || (physics_clock_.fresh(now) && pose_.matches(physics_clock_, now) &&
+                                  wheels_.matches(physics_clock_, now));
     if (sample_.reasons || !sample_.live) {
       requested_ = {};
       blade_ = false;
@@ -123,13 +137,37 @@ class Plant {
       sample_.contact = std::hypot(sample_.x - dock_x_, sample_.y - dock_y_) < 0.09 &&
                         std::abs(std::remainder(sample_.yaw - dock_yaw_, 2 * std::acos(-1.))) < 0.22;
     } else
-      sample_.contact = contact_ && now - contact_time_ < 500ms;
+      sample_.contact = sample_.live && contact_ && contact_sample_.matches(physics_clock_, now);
     sample_.charging = charger_ && sample_.contact;
     sample_.battery = std::clamp(sample_.battery + (sample_.charging ? 0.0008 : -0.0001) * dt, 20., 29.26);
     return target;
   }
 
  private:
+  struct PhysicsSample {
+    int64_t stamp{};
+    Clock::time_point received{};
+
+    bool advance(int64_t value, Clock::time_point arrival) {
+      if (value <= stamp) return false;
+      stamp = value;
+      received = arrival;
+      return true;
+    }
+    bool fresh(Clock::time_point now) const {
+      return stamp > 0 && now - received < std::chrono::milliseconds(500);
+    }
+    bool near(int64_t other) const { return std::abs(stamp - other) < 500'000'000; }
+    bool matches(const PhysicsSample& clock, Clock::time_point now) const {
+      return fresh(now) && clock.near(stamp);
+    }
+  };
+  bool observe(PhysicsSample& sample, int64_t stamp, Clock::time_point received) const {
+    // Reject delayed samples from before a reset without poisoning the new sequence.
+    return stamp > 0 && (!physics_clock_.fresh(received) || physics_clock_.near(stamp)) &&
+           sample.advance(stamp, received);
+  }
+
   // Wire bit positions are defined by services/emergency_service.json.
   static constexpr uint16_t latch = 1u, stop_bit = 1u << 2, heartbeat_bit = 1u << 6;
   mutable std::mutex mutex_;
@@ -138,6 +176,7 @@ class Plant {
   uint16_t latched_{};
   Observation sample_{};
   Target requested_{};
-  Clock::time_point heartbeat_{}, drive_time_{}, blade_time_{}, feedback_time_{}, wheel_time_{}, contact_time_{};
+  Clock::time_point heartbeat_{}, drive_time_{}, blade_time_{};
+  PhysicsSample physics_clock_, pose_, wheels_, contact_sample_;
 };
 }  // namespace openmower::sim
