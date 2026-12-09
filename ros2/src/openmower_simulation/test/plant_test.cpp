@@ -52,6 +52,7 @@ TEST(Plant, ExternalStartupRequiresRealClockPoseAndWheelObservations) {
   plant.observe_pose(2.1, 3, 0, 20'000'000, now);
   plant.observe_wheels(.2, 0, 20'000'000, now);
   plant.contact(true, 20'000'000, now);
+  plant.observe_clock(0, now + 10ms);
   plant.step(.02, now + 20ms);
   EXPECT_FALSE(plant.snapshot().live);
   EXPECT_FALSE(plant.snapshot().contact);
@@ -93,4 +94,52 @@ TEST(Plant, ResetClockNeedsFreshPhysicsBeforeRestoringFeedback) {
   EXPECT_TRUE(plant.snapshot().live);
   EXPECT_EQ(plant.snapshot().physics_stamp, 20'000'000);
   EXPECT_DOUBLE_EQ(plant.snapshot().x, 0);
+}
+
+TEST(Plant, RewindToZeroStopsImmediatelyAndDropsBufferedPhysics) {
+  Plant plant(true, 0, 0, 0);
+  plant.heartbeat(0, 0);
+  plant.drive(.3, 0);
+  plant.blade(true);
+  const auto now = Clock::now();
+  constexpr int64_t old_stamp = 2'000'000'000;
+  constexpr int64_t new_stamp = 20'000'000;
+  plant.observe_clock(old_stamp, now);
+  plant.observe_pose(5, 0, 0, old_stamp, now);
+  plant.observe_wheels(.3, 0, old_stamp, now);
+  plant.contact(true, old_stamp, now);
+  ASSERT_DOUBLE_EQ(plant.step(.02, now).vx, .3);
+  ASSERT_TRUE(plant.snapshot().charging);
+  const auto previous_rpm = plant.snapshot().rpm;
+
+  plant.observe_clock(0, now + 20ms);
+  EXPECT_FALSE(plant.snapshot().live);
+  EXPECT_FALSE(plant.snapshot().contact);
+  EXPECT_FALSE(plant.snapshot().charging);
+  EXPECT_EQ(plant.snapshot().physics_stamp, 0);
+  EXPECT_DOUBLE_EQ(plant.step(.02, now + 20ms).vx, 0);
+  EXPECT_LT(plant.snapshot().rpm, previous_rpm);
+
+  plant.observe_pose(6, 0, 0, old_stamp + new_stamp, now + 21ms);
+  plant.observe_wheels(.4, 0, old_stamp + new_stamp, now + 21ms);
+  plant.contact(true, old_stamp + new_stamp, now + 21ms);
+  plant.observe_clock(0, now + 22ms);
+  EXPECT_EQ(plant.snapshot().physics_stamp, 0);
+  plant.observe_clock(new_stamp, now + 40ms);
+  EXPECT_DOUBLE_EQ(plant.step(.02, now + 40ms).vx, 0);
+  EXPECT_FALSE(plant.snapshot().live);
+
+  plant.observe_pose(0, 0, 0, new_stamp, now + 41ms);
+  plant.contact(true, new_stamp, now + 41ms);
+  plant.step(.02, now + 41ms);
+  EXPECT_FALSE(plant.snapshot().live);
+  EXPECT_FALSE(plant.snapshot().charging);
+
+  plant.observe_wheels(.1, 0, new_stamp, now + 42ms);
+  EXPECT_DOUBLE_EQ(plant.step(.02, now + 42ms).vx, 0);
+  EXPECT_TRUE(plant.snapshot().live);
+  EXPECT_TRUE(plant.snapshot().charging);
+  EXPECT_EQ(plant.snapshot().physics_stamp, new_stamp);
+  EXPECT_DOUBLE_EQ(plant.snapshot().x, 0);
+  EXPECT_DOUBLE_EQ(plant.snapshot().vx, .1);
 }

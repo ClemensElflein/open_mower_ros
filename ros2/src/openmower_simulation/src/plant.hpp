@@ -80,15 +80,19 @@ class Plant {
   }
   void observe_clock(int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
-    if (!external_ || stamp <= 0) return;
+    if (!external_ || stamp < 0) return;
     if (stamp < physics_clock_.stamp) {
       // A world reset invalidates all observations from the previous clock epoch.
       physics_clock_ = pose_ = wheels_ = contact_sample_ = {};
       sample_.live = false;
+      sample_.contact = false;
+      sample_.charging = false;
+      sample_.physics_stamp = 0;
       requested_ = {};
       blade_ = false;
+      waiting_for_clock_after_reset_ = true;
     }
-    physics_clock_.advance(stamp, received);
+    if (physics_clock_.advance(stamp, received)) waiting_for_clock_after_reset_ = false;
   }
   void contact(bool touching, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
@@ -164,7 +168,8 @@ class Plant {
   };
   bool observe(PhysicsSample& sample, int64_t stamp, Clock::time_point received) const {
     // Reject delayed samples from before a reset without poisoning the new sequence.
-    return stamp > 0 && (!physics_clock_.fresh(received) || physics_clock_.near(stamp)) &&
+    return !waiting_for_clock_after_reset_ && stamp > 0 &&
+           (!physics_clock_.fresh(received) || physics_clock_.near(stamp)) &&
            sample.advance(stamp, received);
   }
 
@@ -172,6 +177,7 @@ class Plant {
   static constexpr uint16_t latch = 1u, stop_bit = 1u << 2, heartbeat_bit = 1u << 6;
   mutable std::mutex mutex_;
   bool external_, stop_{}, charger_{true}, blade_{}, stalled_{}, stuck_{}, contact_{};
+  bool waiting_for_clock_after_reset_{};
   double dock_x_, dock_y_, dock_yaw_;
   uint16_t latched_{};
   Observation sample_{};
