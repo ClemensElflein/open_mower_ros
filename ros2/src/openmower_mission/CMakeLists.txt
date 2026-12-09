@@ -78,7 +78,7 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_editor_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml"
       "${CMAKE_CURRENT_SOURCE_DIR}/examples/extend_chart.py")
-  set_tests_properties(mission_editor_test PROPERTIES TIMEOUT 75 ENVIRONMENT
+  set_tests_properties(mission_editor_test PROPERTIES TIMEOUT 95 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=69")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=67")
@@ -91,6 +91,11 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/skip_map_test.py" $<TARGET_FILE:mission_node>)
   set_tests_properties(mission_skip_map_test PROPERTIES TIMEOUT 45 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=87")
+  add_test(NAME mission_active_skip_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/active_skip_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  set_tests_properties(mission_active_skip_test PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=88")
 endif()
 
 ament_package()

@@ -973,12 +973,13 @@ void MissionNode::finish_segment() {
 }
 
 void MissionNode::skip(bool area) {
-  if (!conditions().job_area_current) throw std::invalid_argument("The saved job area is no longer available.");
+  const auto current = conditions();
+  if (!current.job_area_current) throw std::invalid_argument("The saved job area is no longer available.");
+  const auto signal = outcome(state_, area ? Command::SkipArea : Command::SkipSegment, current);
   publish_outputs(true);
   cancel_goal();
   pending_skip_ = PendingSkip{area};
-  dispatch_outcome(outcome(state_, area ? Command::SkipArea : Command::SkipSegment, conditions()), "SKIP_REQUESTED",
-                   "Verifying the stopped action and the saved map before skipping.");
+  dispatch_outcome(signal, "SKIP_REQUESTED", "Verifying the stopped action and the saved map before skipping.");
 }
 
 void MissionNode::finish_pending_skip(Clock::time_point current) {

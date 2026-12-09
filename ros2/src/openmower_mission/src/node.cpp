@@ -834,6 +834,7 @@ void MissionNode::pause(std::string code, std::string detail) {
 void MissionNode::trip(std::string code, std::string detail) {
   publish_outputs(true);
   auto_armed_ = auto_return_ = resume_after_charge_ = false;
+  readiness_since_ = {};
   if (ack_request_id_) ack_client_->remove_pending_request(*ack_request_id_);
   ack_request_id_.reset();
   ack_pending_ = false;
@@ -850,6 +851,11 @@ void MissionNode::receive_hardware(const Hardware& status) {
   const bool session_changed = hardware_ && hardware_->session_id != status.session_id;
   if (!session_changed && hardware_ && rclcpp::Time(status.header.stamp) <= rclcpp::Time(hardware_->header.stamp))
     return;
+  const bool live_authority = is_job_state(state_) || is_dock_state(state_) || state_ == State::Recording ||
+                              state_ == State::Extension || goal_ || auto_armed_ || auto_return_ ||
+                              resume_after_charge_ || redock_armed_;
+  const bool authority_lost = session_changed && live_authority && state_ != State::Emergency;
+  if (authority_lost) publish_outputs(true);
   hardware_ = status;
   hardware_received_ = Clock::now();
   if (state_ == State::Emergency && (ack_pending_ || ack_confirm_after_) &&
@@ -863,9 +869,10 @@ void MissionNode::receive_hardware(const Hardware& status) {
   }
   if (state_ != State::Emergency && (status.emergency_active || status.emergency_latched)) {
     trip("HARDWARE_EMERGENCY", status.emergency_reason);
-  } else if (session_changed && state_ != State::Emergency &&
-             (is_job_state(state_) || is_dock_state(state_) || state_ == State::Recording)) {
-    trip("HARDWARE_SESSION_CHANGED", "The hardware command link restarted during the mission.");
+  } else if (authority_lost) {
+    // Movement authorized for the previous link cannot continue even if the
+    // replacement immediately reports healthy inputs.
+    trip("HARDWARE_SESSION_CHANGED", "The hardware command link changed after motion was authorized.");
   }
 }
 

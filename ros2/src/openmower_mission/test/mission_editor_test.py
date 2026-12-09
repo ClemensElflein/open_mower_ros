@@ -1,6 +1,7 @@
 """Load an editor round-trip and compare the guarded mission and YASMIN viewer states."""
 
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
@@ -116,7 +117,8 @@ def run_interrupted(executable, chart, directory):
     assert proc.returncode == 0
 
 
-def run_guarded_return(executable, chart, directory):
+@contextmanager
+def plant_mission(executable, chart, path, *settings):
     rclpy.init()
     fixture = Fixture()
     executor = MultiThreadedExecutor(num_threads=4)
@@ -125,18 +127,54 @@ def run_guarded_return(executable, chart, directory):
     firmware = threading.Thread(target=fixture.run_plant)
     worker.start()
     firmware.start()
-    proc = subprocess.Popen(args_for(executable, chart, directory / "return.checkpoint") +
-                            ["-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20"])
+    process = subprocess.Popen(args_for(executable, chart, path) +
+                               ["-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20", *settings])
     try:
         until(fixture.command_client.service_is_ready, "guarded-return command service")
         fixture.await_state(lambda value: value.state == "Emergency", "initial trip")
         fixture.emergency_active = False
         fixture.navigation_active = True
         fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "cause clear")
-        assert fixture.send("AcknowledgeEmergency", "return-ack").accepted
+        assert fixture.send("AcknowledgeEmergency", "initial-ack").accepted
         fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
                             "job authorized by fresh prerequisites")
+        yield fixture
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        fixture.finish_plant.set()
+        firmware.join(timeout=3)
+        executor.shutdown()
+        worker.join(timeout=5)
+        fixture.destroy_node()
+        rclpy.shutdown()
+    assert process.returncode == 0
 
+
+def output_counts(fixture):
+    return fixture.enabled_drive_count, fixture.enabled_blade_count
+
+
+def assert_held(fixture, counts):
+    for _ in range(35):
+        fixture.velocity(0.35)
+        time.sleep(0.02)
+    assert output_counts(fixture) == counts, fixture.state
+    assert not fixture.output.enable_drive and not fixture.output.enable_blade
+
+
+def acknowledge_replacement(fixture, name, counts):
+    rejected = fixture.send("Dock", f"{name}-before-ack")
+    assert not rejected.accepted and rejected.reason_code == "EMERGENCY_ACKNOWLEDGEMENT_REQUIRED", rejected
+    fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "fresh replacement evidence")
+    assert fixture.send("AcknowledgeEmergency", f"{name}-ack").accepted
+    fixture.await_state(lambda value: value.state in ("Ready", "Docked"), "acknowledged without permission")
+    assert_held(fixture, counts)
+
+
+def run_guarded_return(executable, chart, directory):
+    with plant_mission(executable, chart, directory / "return.checkpoint") as fixture:
         assert fixture.send("StartMowing", "return-job").accepted
         fixture.await_state(lambda value: value.state == "InspectIdle" and not fixture.output.enable_drive,
                             "authorized return passing through plug-in")
@@ -148,21 +186,61 @@ def run_guarded_return(executable, chart, directory):
         fixture.await_state(lambda value: value.state == "InspectIdle" and not fixture.output.enable_drive,
                             "second authorized return entering plug-in")
         fixture.navigation_active = False
-        drive_count = fixture.enabled_drive_count
+        counts = output_counts(fixture)
         fixture.await_state(lambda value: value.state == "Paused", "continuation blocked after navigation readiness loss")
-        assert any(event.reason_code == "PASSIVE_STATE_GUARD_REJECTED" for event in fixture.events)
+        until(lambda: any(event.reason_code == "PASSIVE_STATE_GUARD_REJECTED" for event in fixture.events),
+              "passive readiness rejection")
         assert not fixture.output.enable_drive and not fixture.output.enable_blade
-        assert fixture.enabled_drive_count == drive_count
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
-        fixture.finish_plant.set()
-        firmware.join(timeout=3)
-        executor.shutdown()
-        worker.join(timeout=5)
-        fixture.destroy_node()
-        rclpy.shutdown()
-    assert proc.returncode == 0
+        assert output_counts(fixture) == counts
+
+        fixture.navigation_active = True
+        fixture.await_state(lambda value: "StartMowing" in value.allowed_commands, "fresh navigation prerequisites")
+        assert fixture.send("StartMowing", "passive-replacement-job").accepted
+        fixture.await_state(lambda value: value.state == "InspectIdle" and not fixture.output.enable_drive,
+                            "third authorized return entering plug-in")
+        counts = output_counts(fixture)
+        fixture.hardware_link = ("replacement-passive", True)
+        fixture.await_state(lambda value: value.state == "Emergency" and value.reason_code == "HARDWARE_SESSION_CHANGED",
+                            "passive return rejected on a healthy replacement link")
+        assert_held(fixture, counts)
+        acknowledge_replacement(fixture, "passive", counts)
+        fixture.await_state(lambda value: "Dock" in value.allowed_commands, "guarded returns available")
+        assert fixture.send("Dock", "separate-return-after-passive").accepted
+        fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+                            "new operator-authorized return")
+        assert fixture.enabled_drive_count > counts[0] and fixture.enabled_blade_count == counts[1]
+
+
+def run_automatic_replacement(executable, chart, directory):
+    with plant_mission(executable, chart, directory / "automatic.checkpoint",
+                       "-p", "mode:=auto", "-p", "charge_ready_seconds:=0.30") as fixture:
+        fixture.battery_full = False
+        assert fixture.send("StartMowing", "arm-automatic-job").accepted
+        fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+                            "automatic job returned and is waiting to recharge")
+        counts = output_counts(fixture)
+        fixture.hardware_link = ("replacement-auto", True)
+        fixture.await_state(lambda value: value.state == "Emergency" and value.reason_code == "HARDWARE_SESSION_CHANGED",
+                            "armed automatic departure rejected on a replacement link")
+        fixture.battery_full = True
+        acknowledge_replacement(fixture, "automatic", counts)
+
+
+def run_redock_replacement(executable, chart, directory):
+    with plant_mission(executable, chart, directory / "redock.checkpoint",
+                       "-p", "docking_redock:=true") as fixture:
+        assert fixture.send("Dock", "qualify-redock").accepted
+        fixture.await_state(lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+                            "qualified dock and armed redock")
+        counts = output_counts(fixture)
+        fixture.hardware_link = ("replacement-redock", False)
+        fixture.await_state(lambda value: value.state == "Emergency" and value.reason_code == "HARDWARE_SESSION_CHANGED",
+                            "armed redock rejected on an unqualified replacement link")
+        failed = fixture.send("AcknowledgeEmergency", "redock-unqualified")
+        assert not failed.accepted and failed.reason_code == "HARDWARE_STATUS_STALE", failed
+        fixture.dock_contact_override = False
+        fixture.hardware_link = ("replacement-redock", True)
+        acknowledge_replacement(fixture, "redock", counts)
 
 
 def main():
@@ -215,6 +293,8 @@ def main():
         authorized = directory / "guarded_return.xml"
         composed.write(authorized)
         run_guarded_return(cli.executable, authorized, directory)
+        run_automatic_replacement(cli.executable, cli.chart, directory)
+        run_redock_replacement(cli.executable, cli.chart, directory)
 
 
 if __name__ == "__main__":

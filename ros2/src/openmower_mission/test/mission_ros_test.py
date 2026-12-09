@@ -68,6 +68,9 @@ class Fixture(Node):
         self.cancel_responses = []
         self.goal_states = {}
         self.publish_hardware = True
+        self.hardware_link = ("test-hardware", True)
+        self.battery_full = True
+        self.dock_contact_override = None
         self.saved_map = None
         group = ReentrantCallbackGroup()
         self.io = (
@@ -175,15 +178,18 @@ class Fixture(Node):
         location.pose.pose = pose.pose
         self.pose_pub.publish(location)
         dock_contact = abs(self.x - self.dock) < 0.024
+        if self.dock_contact_override is not None:
+            dock_contact = self.dock_contact_override
         status = LocalizationStatus(position_valid=self.gnss_enabled, heading_valid=self.gnss_enabled,
                                     odometry_valid=True, dock_pose_valid=dock_contact, gnss_enabled=self.gnss_enabled)
         status.header = location.header
         self.localization_pub.publish(status)
-        hardware = HardwareStatus(session_id="test-hardware", profile="test", online=True, emergency_known=True,
+        session_id, online = self.hardware_link
+        hardware = HardwareStatus(session_id=session_id, profile="test", online=online, emergency_known=True,
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
                                   drive_ready=True, blade_feedback_valid=self.feedback_available,
                                   blade_rpm=950.0 if active and self.output.enable_blade else 0.0,
-                                  dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact)
+                                  dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
         if self.publish_hardware:
             self.hardware_pub.publish(hardware)
@@ -214,7 +220,8 @@ class Fixture(Node):
         return reply
 
     def acknowledge(self, request, reply):
-        reply.accepted = request.session_id == "test-hardware" and not self.emergency_active
+        session_id, online = self.hardware_link
+        reply.accepted = request.session_id == session_id and online and not self.emergency_active
         if reply.accepted:
             self.emergency_latched = False
         return reply
