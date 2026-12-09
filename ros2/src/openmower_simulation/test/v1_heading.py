@@ -19,7 +19,7 @@ from openmower_interfaces.msg import ActuatorCommand, LocalizationStatus
 
 
 def prove_heading(scenario):
-    source, data, _ = prepare(scenario.work, 'v1')
+    source, data, _ = prepare(scenario.work, scenario.firmware, scenario.backend)
     config = yaml.safe_load(source.read_text())
     initial_yaw = 0.65
     config['nodes']['simulation'] = {'dock_yaw': initial_yaw}
@@ -108,7 +108,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix='v1-heading-', dir=args.artifacts))
     print(f'Heading acquisition artifacts in {work}', flush=True)
     rclpy.init()
-    scenario = Scenario(work, 'v1', args.bridge)
+    scenario = Scenario(work, 'v1', args.bridge, 'fast')
     try:
         prove_heading(scenario)
     finally:
