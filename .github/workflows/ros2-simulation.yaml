@@ -43,8 +43,11 @@ jobs:
           persist-credentials: false
       - name: Build ROS 2 toolchain
         run: docker build -f ros2/docker/Dockerfile --tag openmower-ros2-ci:local .
-      - name: Verify the owner telemetry review
-        run: node --test ros2/src/openmower_gateway/test/owner_consent.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify owner settings and telemetry consent
+        run: node --test ros2/src/openmower_gateway/test/owner_*.test.mjs
       - name: Build hardware, mission and simulation
         run: |
           mkdir -p "$RUNNER_TEMP/mower-build"
@@ -80,10 +83,6 @@ jobs:
           ref: 8b4ac09da47f91e5d99322027e734b391f84f8b8
           path: .ci/modern-app
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        if: matrix.runner == 'ubuntu-24.04'
-        with:
-          node-version: '24'
       - name: Verify the modern app schemas and generated RPCs
         if: matrix.runner == 'ubuntu-24.04'
         run: |
