@@ -34,7 +34,7 @@ def main():
         start_new_session=True,
     )
 
-    def emit(seconds, *, fixed=True, frame="map", variance=0.0009, lag=0.0, heading_first=False):
+    def emit(seconds, *, fixed=True, frame="map", variance=0.0009, lag=0.0, heading_first=False, wheel_yaw=0.0):
         start = len(status)
         stop = time.monotonic() + seconds
         while time.monotonic() < stop:
@@ -45,6 +45,7 @@ def main():
             imu_pub.publish(imu)
             wheel = TwistStamped()
             wheel.header.stamp = stamp
+            wheel.twist.angular.z = wheel_yaw
             wheel_pub.publish(wheel)
             fix = NavSatFix()
             fix.header.stamp = stamp
@@ -85,6 +86,8 @@ def main():
         expired = emit(0.55, variance=None)[-1]
         assert expired.position_valid and not expired.heading_valid
         assert emit(0.5)[-1].heading_valid, "Heading did not recover when fix arrived first"
+        independent = emit(0.6, wheel_yaw=math.nan)[-1]
+        assert independent.odometry_valid and independent.position_valid and independent.heading_valid
         lost = emit(0.4, fixed=False, variance=None)[-1]
         assert not lost.position_valid and not lost.heading_valid and lost.position_accuracy == -1.0
     finally:

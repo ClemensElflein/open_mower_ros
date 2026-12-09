@@ -8,6 +8,7 @@ import sys
 import time
 
 from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
+from nav_msgs.msg import Odometry
 from openmower_interfaces.msg import HardwareStatus, LocalizationStatus
 import rclpy
 from rclpy.duration import Duration
@@ -27,9 +28,10 @@ def main():
     wheels = node.create_publisher(TwistStamped, "hardware/twist", qos_profile_sensor_data)
     gyros = node.create_publisher(Imu, "hardware/imu", qos_profile_sensor_data)
     hardware = node.create_publisher(HardwareStatus, "hardware/status", qos_profile_sensor_data)
-    status, poses = [], []
+    status, poses, odometry = [], [], []
     node.create_subscription(LocalizationStatus, "localization/status", status.append, 10)
     node.create_subscription(PoseWithCovarianceStamped, "localization/pose", poses.append, 10)
+    node.create_subscription(Odometry, "odom", odometry.append, 10)
     estimator = subprocess.Popen(
         [
             sys.argv[1], "--ros-args", "-r", "__ns:=" + namespace,
@@ -46,7 +48,8 @@ def main():
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
 
     def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False,
-             dock_variance=None, fix=True, repeated_fix=None, repeated_wheel=None, repeated_gyro=None):
+             dock_variance=None, fix=True, absolute=False, repeated_fix=None,
+             repeated_wheel=None, repeated_gyro=None):
         nonlocal x, y, yaw
         last = time.monotonic()
         stop = last + duration
@@ -80,8 +83,10 @@ def main():
                 position.header.stamp = repeated_fix or stamp.to_msg()
                 position.pose.pose.position.x, position.pose.pose.position.y = x, y
                 position.pose.covariance[0] = position.pose.covariance[7] = 0.0004 if fix else -1.0
-                position.pose.covariance[35] = -1.0
+                position.pose.covariance[35] = 0.0009 if absolute else -1.0
                 position.pose.pose.orientation.w = 1.0
+                if absolute:
+                    orientation(position.pose.pose)
                 fixes.publish(position)
                 if dock_variance is not None:
                     position.header.stamp = stamp.to_msg()
@@ -141,6 +146,22 @@ def main():
         assert emit(0.3)[-1].heading_valid
         uncertain = emit(1.15, gyro=0.06)[-1]
         assert uncertain.position_valid and not uncertain.heading_valid, "Accumulated disagreement never spent confidence"
+
+        assert emit(0.5, contact=True, dock_variance=0.0064)[-1].dock_pose_valid
+        unknown_rate = emit(0.55, wheel=math.nan, contact=True, dock_variance=0.0064)[-1]
+        assert unknown_rate.position_valid and unknown_rate.odometry_valid, "Unknown yaw disabled linear odometry"
+        assert not unknown_rate.dock_pose_valid and not unknown_rate.heading_valid
+        unsupported = emit(1.15, speed=-0.34, wheel=math.nan)[-1]
+        assert unsupported.position_valid and not unsupported.heading_valid, "Unknown yaw qualified a motion baseline"
+        assert math.isclose(odometry[-1].twist.twist.linear.x, -0.34), "Wheel speed was lost with wheel yaw"
+        direct = emit(0.55, wheel=math.nan, absolute=True, gyro=0.4, turn=0.4)[-1]
+        assert direct.odometry_valid and direct.position_valid and direct.heading_valid
+        assert math.isclose(odometry[-1].twist.twist.angular.z, 0.4), "Measured gyro was lost with wheel yaw"
+        check_yaw()
+        resumed = emit(0.55)[-1]
+        assert resumed.position_valid and not resumed.heading_valid, "Restored wheel rate revived an old heading"
+        assert emit(1.1, speed=0.34)[-1].heading_valid, "Restored wheel rate did not qualify a new motion baseline"
+        check_yaw()
     finally:
         if estimator.poll() is None:
             os.killpg(estimator.pid, signal.SIGINT)

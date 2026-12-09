@@ -136,8 +136,9 @@ class ReferenceNode : public rclcpp::Node {
           const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
           if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(norm) || std::abs(norm - 1) > 0.001) return;
           const double yaw = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
-          if (!fresh(wheel_, heading_window()) || !fresh(imu_, heading_window()) ||
-              std::abs(speed_) > 0.03 || std::abs(omega_) > 0.08 || std::abs(wheel_omega_) > 0.08) return;
+          if (!wheel_yaw_available(dock_ref_.stamp) || !fresh(imu_, heading_window()) ||
+              std::abs(speed_) > 0.03 || std::abs(omega_) > 0.08 ||
+              std::abs(heading_wheels_.back().value) > 0.08) return;
           filter_.setState(p.x, p.y, yaw, 0, 0);
           seeded_ = dock_aligned_ = true;
           heading_seeded_ = true;
@@ -152,8 +153,7 @@ class ReferenceNode : public rclcpp::Node {
       const auto speed = msg.twist.linear.x;
       const auto angular = msg.twist.angular.z;
       const auto previous = wheel_;
-      if (std::isfinite(speed) && std::abs(speed) <= max_speed_ && std::isfinite(angular) && std::abs(angular) <= 12.0 &&
-          accept(wheel_, msg.header.stamp)) {
+      if (std::isfinite(speed) && std::abs(speed) <= max_speed_ && accept(wheel_, msg.header.stamp)) {
         const bool changed_direction = (speed > 0) != (speed_ > 0);
         if (changed_direction || std::abs(speed) < 0.03) baseline_.reset();
         const double window = std::min(max_age_, course_motion_window);
@@ -164,11 +164,21 @@ class ReferenceNode : public rclcpp::Node {
           course_wheels_.clear();
         }
         speed_ = speed;
-        wheel_omega_ = angular;
-        if (std::abs(angular) > course_max_yaw_rate || !continuous(previous, wheel_, heading_window()))
+        if (!std::isfinite(angular) || std::abs(angular) > 12.0) {
+          // A board with unknown wheel yaw units can still report measured forward speed.
+          heading_wheels_.clear();
+          tracked_heading_.reset();
           baseline_.reset();
-        record_motion(heading_wheels_, wheel_, angular);
-        update_tracked_heading();
+          dock_aligned_ = false;
+        } else {
+          if (!continuous(previous, wheel_, heading_window())) {
+            heading_wheels_.clear();
+            baseline_.reset();
+          }
+          if (std::abs(angular) > course_max_yaw_rate) baseline_.reset();
+          record_motion(heading_wheels_, wheel_, angular);
+          update_tracked_heading();
+        }
         if (std::abs(speed_) >= course_min_speed) record_motion(course_wheels_, wheel_, speed_);
         update_course();
       }
@@ -339,13 +349,18 @@ class ReferenceNode : public rclcpp::Node {
   }
   double heading_window() const { return std::min(max_age_, heading_motion_window); }
 
+  bool wheel_yaw_available(double stamp) const {
+    return !heading_wheels_.empty() && stamp >= heading_wheels_.front().observation.stamp &&
+           fresh(heading_wheels_.back().observation, heading_window());
+  }
+
   bool continuous(const Sample& before, const Sample& after, double window) const {
     return before.stamp >= 0 && after.stamp - before.stamp <= window &&
            std::chrono::duration<double>(after.received - before.received).count() <= window;
   }
 
   void anchor_heading(double yaw, double variance, const Sample& sample) {
-    if (!fresh(sample, heading_window()) || !std::isfinite(variance) ||
+    if (!fresh(sample, heading_window()) || !wheel_yaw_available(sample.stamp) || !std::isfinite(variance) ||
         variance <= 0 || variance >= max_heading_uncertainty * max_heading_uncertainty) return;
     heading_seeded_ = true;
     tracked_heading_ = TrackedHeading{sample, yaw, std::sqrt(variance)};
@@ -501,10 +516,10 @@ class ReferenceNode : public rclcpp::Node {
     recovery_.reset();
     fix_good_ = true;
     const double window = heading_window();
-    if (fresh(wheel_, window) && fresh(imu_, window) && std::abs(fix_.stamp - wheel_.stamp) <= window &&
+    if (wheel_yaw_available(fix_.stamp) && fresh(imu_, window) && std::abs(fix_.stamp - wheel_.stamp) <= window &&
         std::abs(fix_.stamp - imu_.stamp) <= window && fix_.stamp - course_motion_since_ >= window &&
         std::abs(speed_) >= course_min_speed && std::abs(omega_) <= course_max_yaw_rate &&
-        std::abs(wheel_omega_) <= course_max_yaw_rate) {
+        std::abs(heading_wheels_.back().value) <= course_max_yaw_rate) {
       if (!baseline_ || std::abs(oyaw_ - baseline_->yaw) > 0.08)
         baseline_ = Anchor{x, y, variance, oyaw_, signed_distance_};
       const double dx = x - baseline_->x, dy = y - baseline_->y;
@@ -618,7 +633,7 @@ class ReferenceNode : public rclcpp::Node {
   std::optional<Heading> vehicle_heading_;
   Sample vehicle_heading_stamp_;
   Sample absolute_heading_;
-  double wheel_omega_{}, signed_distance_{};
+  double signed_distance_{};
   MotionHistory heading_wheels_, heading_gyros_;
   std::optional<TrackedHeading> tracked_heading_;
   double position_accuracy_{NAN};
