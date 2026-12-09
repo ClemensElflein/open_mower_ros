@@ -23,6 +23,8 @@ constexpr auto kRecoverySlowInterval = 4s;
 constexpr auto kRecoveryReplyTimeout = 1s;
 constexpr unsigned kFastRecoveryAttempts = 5;
 constexpr unsigned kRecoveryAttempts = 12;
+constexpr auto kTrackingTransformWait = 200ms;
+constexpr std::size_t kMaxPendingTrackingObservations = 16;
 constexpr double kRecoveryDistance = 0.18;
 constexpr double kRecoverySpeed = 0.08;
 
@@ -155,12 +157,18 @@ void MissionNode::tick() {
     auto_return_ = !test_;
     pause(rain_hold_ ? "RAIN_RETURN" : "CHARGE_OR_COOLING_RETURN",
           "The mowing job is paused and will wait for safe conditions.");
-  } else if (state_ == State::Cutting && !blade_running()) {
+  } else if (state_ == State::Cutting && !cut_result_observation_ && !blade_running()) {
     pause("BLADE_CONFIRMATION_LOST", "Measured blade motion fell below the configured threshold.");
   } else if (state_ == State::Cutting && goal_ && goal_->accepted && current - last_tracking_feedback_ > 750ms) {
     pause("TRACKING_EVIDENCE_STALE", "Cutting stopped because path feedback was no longer fresh.");
   }
 
+  if (state_ == State::Cutting && (goal_ || cut_result_observation_) && !tracking_observations_.empty()) {
+    drain_tracking_observations();
+    if (state_ == State::Cutting && cut_result_observation_ && tracking_observations_.empty()) {
+      goal_finished(State::Cutting, true, false, {});
+    }
+  }
   finish_pending_skip(current);
   tick_schedule();
   if (state_ != State::Emergency && fix_lost_since_ == Clock::time_point{}) tick_run();
@@ -221,7 +229,7 @@ void MissionNode::tick_schedule() {
 }
 
 void MissionNode::tick_run() {
-  if (!storage_ok_ || !recovery_action_.empty()) return;
+  if (!storage_ok_ || !recovery_action_.empty() || cut_result_observation_) return;
   if (state_ == State::DockApproach && hold_for_contact()) return;
   if (goal_) return;
   const auto c = conditions();
@@ -394,9 +402,8 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
           const auto& segment = segments_.at(checkpoint_.segment);
           std::vector<Point> samples;
           for (const auto& pose : segment.path.poses) samples.push_back(point(pose.pose));
-          progress_.emplace(std::move(samples), checkpoint_.confirmed,
-                            Observation{point(pose_->pose.pose), pose_received_, 0}, corridor_, endpoint_tolerance_,
-                            max_cut_speed_);
+          progress_.emplace(std::move(samples), checkpoint_.confirmed, pose_observation(0), corridor_,
+                            endpoint_tolerance_, max_cut_speed_);
         } catch (const std::exception& error) {
           pause("TRACKING_START_UNVERIFIED", error.what());
         }
@@ -473,6 +480,8 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
 }
 
 void MissionNode::cancel_goal(bool reached_contact) {
+  tracking_observations_.clear();
+  cut_result_observation_.reset();
   if (!goal_ || goal_->cancelling) return;
   publish_outputs(true);
   goal_->cancelling = true;
@@ -782,8 +791,8 @@ void MissionNode::start_follow(nav_msgs::msg::Path path, const std::string& cont
       throw std::runtime_error("Fresh pose and measured blade motion are required.");
     std::vector<Point> points;
     for (const auto& pose : path.poses) points.push_back(point(pose.pose));
-    progress_.emplace(std::move(points), checkpoint_.confirmed, Observation{point(pose_->pose.pose), pose_received_, 0},
-                      corridor_, endpoint_tolerance_, max_cut_speed_);
+    progress_.emplace(std::move(points), checkpoint_.confirmed, pose_observation(0), corridor_, endpoint_tolerance_,
+                      max_cut_speed_);
   }
   if (is_job_state(state_) && !test_ && state_ != State::Undocking) {
     path.poses.erase(path.poses.begin(), path.poses.begin() + static_cast<std::ptrdiff_t>(checkpoint_.confirmed));
@@ -938,13 +947,28 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
       break;
     case State::Cutting:
     case State::Transfer:
-    case State::NavigationTest:
-      if (owner == State::Cutting && progress_ && blade_running() && Clock::now() - last_tracking_feedback_ < 750ms) {
-        const auto verified = progress_->observe({point(pose_->pose.pose), pose_received_, last_controller_index_});
-        if (!verified) progress_.reset();
+    case State::NavigationTest: {
+      if (owner == State::Cutting && !tracking_observations_.empty() && blade_running()) {
+        // The terminal result already revoked drive and blade permissions.
+        // Old controller evidence may finish resolving against the pose and
+        // blade observations captured before the result.
+        cut_result_observation_ = pose_observation(0);
+        return;
+      }
+      const auto terminal = std::exchange(cut_result_observation_, {});
+      const bool blade_confirmed = terminal || blade_running();
+      if (owner == State::Cutting && progress_ && blade_confirmed && tracking_observations_.empty() &&
+          Clock::now() - last_tracking_feedback_ < 750ms) {
+        auto final_pose = terminal.value_or(pose_observation(0));
+        final_pose.controller_index = last_controller_index_;
+        if (!progress_->observe(final_pose)) {
+          pause("SEGMENT_ENDPOINT_UNVERIFIED", tracking_detail(progress_->failure()));
+          return;
+        }
       }
       if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.back().pose, endpoint_tolerance_) ||
-          (owner == State::Cutting && (!progress_ || !progress_->complete() || !blade_running()))) {
+          (owner == State::Cutting &&
+           (!progress_ || !progress_->complete() || !blade_confirmed || !tracking_observations_.empty()))) {
         pause("SEGMENT_ENDPOINT_UNVERIFIED",
               owner == State::Cutting
                   ? tracking_detail("The action result lacked independent evidence for the endpoint.")
@@ -953,6 +977,7 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
         finish_segment();
       }
       break;
+    }
     default: break;
   }
 }
@@ -981,52 +1006,80 @@ std::string MissionNode::tracking_detail(std::string_view reason) const {
   return result.str();
 }
 
+Observation MissionNode::pose_observation(std::size_t controller_index) const {
+  return {point(pose_->pose.pose), std::chrono::nanoseconds(rclcpp::Time(pose_->header.stamp).nanoseconds()),
+          controller_index};
+}
+
 void MissionNode::verify_progress(const Follow::Feedback& feedback) {
   const auto& tracking = feedback.tracking_feedback;
-  auto robot_pose = tracking.robot_pose;
-  try {
-    if (robot_pose.header.frame_id != "map") {
-      try {
-        robot_pose = tf_buffer_->transform(robot_pose, "map");
-      } catch (const tf2::ExtrapolationException&) {
-        // The controller and estimator run on independent clocks. A current
-        // controller observation can precede delivery of the next TF sample.
-        // Only use a transform within one observation period of its timestamp.
-        const auto latest = tf_buffer_->lookupTransform("map", robot_pose.header.frame_id, tf2::TimePointZero);
-        const auto skew = rclcpp::Time(robot_pose.header.stamp) - rclcpp::Time(latest.header.stamp);
-        if (std::abs(skew.seconds()) > 0.1) throw;
-        tf2::doTransform(tracking.robot_pose, robot_pose, latest);
-      }
-    }
-  } catch (const tf2::TransformException& error) {
-    pause("TRACKING_FRAME_UNAVAILABLE", error.what());
-    return;
-  }
+  const auto received = Clock::now();
   const auto c = conditions();
   if (!c.position_ready || !c.heading_ready) {
     wait_for_global_fix();
     return;
   }
-  if (!progress_ || !blade_running() || !fresh(tracking.header.stamp, Clock::now(), 0.5) ||
-      !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_ ||
-      !(distance(point(robot_pose.pose), point(pose_->pose.pose)) <= corridor_)) {
+  if (!progress_ || !blade_running() || !fresh(tracking.header.stamp, received, 0.5) ||
+      !fresh(tracking.robot_pose.header.stamp, received, 0.5) || tracking.robot_pose.header.frame_id.empty() ||
+      !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_) {
     pause("TRACKING_EVIDENCE_INVALID",
           tracking_detail("Independent pose, controller index and fresh blade feedback are required."));
     return;
   }
-  last_tracking_feedback_ = Clock::now();
-  last_controller_index_ = tracking.current_path_index;
-  const auto& segment = segments_.at(checkpoint_.segment);
-  if (!progress_->observe({point(pose_->pose.pose), pose_received_, last_controller_index_})) {
-    pause("TRACKING_CONTINUITY_LOST", tracking_detail(progress_->failure()));
+  if (tracking_observations_.size() == kMaxPendingTrackingObservations) {
+    pause("TRACKING_FRAME_UNAVAILABLE", tracking_detail("Controller feedback accumulated without its map transform."));
     return;
   }
-  const auto safe_suffix = std::min(progress_->confirmed(), segment.path.poses.size() - 2);
-  if (safe_suffix > checkpoint_.confirmed) {
-    checkpoint_.confirmed = safe_suffix;
-    checkpoint_.sample_id = segment.sample_ids.at(safe_suffix);
-    if (Clock::now() - last_checkpoint_ >= 2s && !persist()) {
-      pause("CHECKPOINT_UNAVAILABLE", "Failed to write the verified cutting progress.");
+  tracking_observations_.push_back({tracking.robot_pose, pose_observation(tracking.current_path_index), received});
+  drain_tracking_observations();
+}
+
+void MissionNode::drain_tracking_observations() {
+  while (!tracking_observations_.empty()) {
+    const auto& sample = tracking_observations_.front();
+    if (Clock::now() - sample.received >= kTrackingTransformWait) {
+      pause("TRACKING_FRAME_UNAVAILABLE",
+            tracking_detail("The original controller pose transform missed its deadline."));
+      return;
+    }
+    auto robot_pose = sample.controller_pose;
+    try {
+      if (robot_pose.header.frame_id != "map") {
+        try {
+          robot_pose = tf_buffer_->transform(robot_pose, "map");
+        } catch (const tf2::ExtrapolationException&) {
+          const auto latest = tf_buffer_->lookupTransform("map", robot_pose.header.frame_id, tf2::TimePointZero);
+          const auto skew = rclcpp::Time(robot_pose.header.stamp) - rclcpp::Time(latest.header.stamp);
+          if (std::abs(skew.seconds()) > 0.1) throw;
+          tf2::doTransform(sample.controller_pose, robot_pose, latest);
+        }
+      }
+    } catch (const tf2::TransformException&) {
+      // Later samples cannot bypass a controller pose whose transform is late.
+      return;
+    }
+    if (!fresh(sample.controller_pose.header.stamp, sample.received, 0.5) ||
+        !(distance(point(robot_pose.pose), sample.independent.position) <= corridor_)) {
+      pause("TRACKING_EVIDENCE_INVALID", tracking_detail("The controller pose disagreed with the measured map pose."));
+      return;
+    }
+    last_tracking_feedback_ = sample.received;
+    last_controller_index_ = sample.independent.controller_index;
+    if (!progress_->observe(sample.independent)) {
+      pause("TRACKING_CONTINUITY_LOST", tracking_detail(progress_->failure()));
+      return;
+    }
+    tracking_observations_.pop_front();
+
+    const auto& segment = segments_.at(checkpoint_.segment);
+    const auto safe_suffix = std::min(progress_->confirmed(), segment.path.poses.size() - 2);
+    if (safe_suffix > checkpoint_.confirmed) {
+      checkpoint_.confirmed = safe_suffix;
+      checkpoint_.sample_id = segment.sample_ids.at(safe_suffix);
+      if (Clock::now() - last_checkpoint_ >= 2s && !persist()) {
+        pause("CHECKPOINT_UNAVAILABLE", "Failed to write the verified cutting progress.");
+        return;
+      }
     }
   }
 }

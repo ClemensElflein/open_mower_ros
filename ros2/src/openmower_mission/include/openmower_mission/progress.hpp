@@ -18,7 +18,7 @@ double distance(Point first, Point second);
 
 struct Observation {
   Point position;
-  Clock::time_point sampled;
+  std::chrono::nanoseconds sampled;
   std::size_t controller_index{};
 };
 

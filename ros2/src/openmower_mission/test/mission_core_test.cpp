@@ -84,7 +84,7 @@ int main() {
   require(varying.back().position.y > 0. && varying.back().heading < 0.,
           "The sampled negative undock angle did not shape the exit");
 
-  const auto start = Clock::now();
+  const auto start = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch());
   const std::vector<Point> samples{{0, 0}, {0.25, 0}, {0.5, 0}, {0.75, 0}};
   Progress tracker(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
   require(tracker.observe({{.1, 0}, start + 250ms, 0}), "First tracking sample rejected");
@@ -100,6 +100,8 @@ int main() {
   require(resume.observe({{.62, 0}, start + 750ms, 1}), "Second edge observation rejected");
   require(resume.observe({{.75, 0}, start + 1s, 1}) && resume.complete(), "Verified suffix did not finish");
 
+  Progress bunched(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
+  require(!bunched.observe({{.10, 0}, start + 1ms, 0}), "A one millisecond measurement jump earned progress");
   Progress sparse(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);
   require(!sparse.observe({{.24, 0}, start + 1s, 0}), "A tracking gap earned progress");
   Progress crossing(samples, 0, {{0, 0}, start, 0}, .12, .08, .5);

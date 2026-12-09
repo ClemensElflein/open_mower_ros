@@ -266,6 +266,9 @@ class Fixture(Node):
             self.cut_starts.append(samples[0])
         return self.drive(goal, samples, FollowPath)
 
+    def tracking_pose(self):
+        return self.pose(self.x)
+
     def drive(self, goal, samples, action):
         end = time.monotonic() + 10.0
         target = samples[-1]
@@ -282,7 +285,7 @@ class Fixture(Node):
             if action is FollowPath:
                 feedback = FollowPath.Feedback()
                 tracking = feedback.tracking_feedback
-                tracking.robot_pose = self.pose(self.x)
+                tracking.robot_pose = self.tracking_pose()
                 tracking.header = tracking.robot_pose.header
                 if samples[0] < target:
                     tracking.current_path_index = max(

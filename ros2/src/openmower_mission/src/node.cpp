@@ -593,7 +593,7 @@ Conditions MissionNode::conditions() const {
                        std::ranges::find(map_.areas(), checkpoint_.area_id) != map_.areas().end();
   c.resumable = !restart_required_ && (checkpoint_.map_revision.empty() || checkpoint_.map_revision == map_.revision());
   c.has_segment = !checkpoint_.digest.empty() && checkpoint_.segment < segments_.size();
-  c.goal_idle = !goal_ && recovery_action_.empty();
+  c.goal_idle = !goal_ && !cut_result_observation_ && recovery_action_.empty();
   c.return_pending = auto_return_;
   c.writing = ack_pending_ || ack_confirm_after_ || recording_pending_ || pending_skip_.has_value() || graph_trip_pending_ ||
               (has_idle_extension_ && idle_entry_pending_ && state_ == State::Ready);
@@ -630,7 +630,7 @@ void MissionNode::publish_outputs(bool inhibit) {
   output.sequence = ++sequence_;
   const auto c = conditions();
   const bool safe = !inhibit && storage_ok_ && state_ != State::Emergency && c.hardware_fresh && c.emergency_clear &&
-                    recovery_action_.empty() && (!goal_ || !goal_->cancelling);
+                    recovery_action_.empty() && !cut_result_observation_ && (!goal_ || !goal_->cancelling);
   if (safe && c.drive_ready) {
     if (wait_for_blade_stop_ && blade_stopped()) wait_for_blade_stop_ = false;
     const bool blade_direction_ok = !wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible);
@@ -817,7 +817,11 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
 
     nav_velocity_.reset();
     first_charge_stamp_.reset();
-    if (next != State::Cutting) progress_.reset();
+    if (next != State::Cutting) {
+      progress_.reset();
+      tracking_observations_.clear();
+      cut_result_observation_.reset();
+    }
     if (next == State::Recording) {
       manual_velocity_.reset();
       manual_armed_after_ = now();

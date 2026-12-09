@@ -2,6 +2,7 @@
 
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <action_msgs/srv/cancel_goal.hpp>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -81,6 +82,12 @@ class MissionNode final : public rclcpp::Node {
     bool reached_contact{false};
     bool retry_on_timeout{false};
     bool alignment{false};
+  };
+
+  struct TrackingObservation {
+    geometry_msgs::msg::PoseStamped controller_pose;
+    Observation independent;
+    Clock::time_point received;
   };
 
   struct PendingSkip {
@@ -165,6 +172,8 @@ class MissionNode final : public rclcpp::Node {
   void finish_segment();
   void dock_failed(const std::string& detail);
   void verify_progress(const Follow::Feedback& feedback);
+  void drain_tracking_observations();
+  Observation pose_observation(std::size_t controller_index) const;
   std::string tracking_detail(std::string_view reason) const;
   void cancel_goal(bool reached_contact = false);
   bool begin_recovery();
@@ -308,6 +317,8 @@ class MissionNode final : public rclcpp::Node {
   std::int8_t recovery_status_{};
   std::optional<Goal> goal_;
   std::optional<Progress> progress_;
+  std::deque<TrackingObservation> tracking_observations_;
+  std::optional<Observation> cut_result_observation_;
   std::optional<geometry_msgs::msg::Pose> recovery_start_;
   std::optional<geometry_msgs::msg::Pose> undock_start_;
   std::optional<geometry_msgs::msg::Pose> undock_end_;
