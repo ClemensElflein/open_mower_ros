@@ -26,6 +26,11 @@ class History:
             CREATE TABLE IF NOT EXISTS points(
                 seq INTEGER PRIMARY KEY, stamp INTEGER, job TEXT, attrs TEXT, x REAL, y REAL);
             CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, stamp REAL);
+            CREATE TABLE IF NOT EXISTS legacy_history_sources(name TEXT PRIMARY KEY, digest TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS legacy_events(seq INTEGER PRIMARY KEY, day TEXT, payload TEXT);
+            CREATE TABLE IF NOT EXISTS legacy_jobs(job TEXT PRIMARY KEY, stamp INTEGER);
+            CREATE TABLE IF NOT EXISTS legacy_segments(
+                seq INTEGER PRIMARY KEY, job TEXT REFERENCES legacy_jobs(job), payload TEXT);
         ''')
 
     def close(self):
@@ -70,22 +75,27 @@ class History:
         if date is None:
             date = datetime.datetime.now().strftime('%Y%m%d')
         return [decode(row[0]) for row in self.db.execute(
+            'SELECT payload FROM legacy_events WHERE day = ? ORDER BY seq', (date,),
+        )] + [decode(row[0]) for row in self.db.execute(
             'SELECT payload FROM events WHERE day = ? ORDER BY seq', (date,),
         )]
 
     def dates(self):
-        return [row[0] for row in self.db.execute('SELECT DISTINCT day FROM events ORDER BY day DESC')]
+        return [row[0] for row in self.db.execute('SELECT day FROM events UNION SELECT day FROM legacy_events ORDER BY day DESC')]
 
     def jobs(self):
         return [{'job_id': job, 'timestamp': stamp} for job, stamp in self.db.execute(
-            'SELECT job, MIN(stamp) AS start FROM points GROUP BY job ORDER BY start DESC',
+            'SELECT job, MIN(stamp) AS start FROM (SELECT job, stamp FROM points UNION ALL '
+            'SELECT job, stamp FROM legacy_jobs) GROUP BY job ORDER BY start DESC, job',
         )]
 
     def track(self, job):
         if not job:
             jobs = self.jobs()
             job = jobs[0]['job_id'] if jobs else ''
-        segments = []
+        segments = [decode(row[0]) for row in self.db.execute(
+            'SELECT payload FROM legacy_segments WHERE job = ? ORDER BY seq', (job,),
+        )]
         previous = None
         for stamp, raw, x, y in self.db.execute(
             'SELECT stamp, attrs, x, y FROM points WHERE job = ? ORDER BY seq', (job,),
@@ -94,27 +104,25 @@ class History:
                 segments.append({'attributes': decode(raw), 'started_at': stamp, 'points': []})
                 previous = raw
             segments[-1]['points'].append([x, y])
-        if job and not segments:
+        if job and not segments and not self.db.execute('SELECT 1 FROM legacy_jobs WHERE job = ?', (job,)).fetchone():
             return {'error': 'not found'}
         return {'segments': segments, 'buffer': []}
 
     def delete_events(self, date):
         with self.db:
-            if date is None:
-                rows = self.db.execute('SELECT COUNT(DISTINCT day) FROM events').fetchone()[0]
-                self.db.execute('DELETE FROM events')
-            else:
-                rows = int(self.db.execute('DELETE FROM events WHERE day = ?', (date,)).rowcount > 0)
-        return {'deleted': rows}
+            self.db.execute('BEGIN IMMEDIATE')
+            selected = self.dates()
+            if date is not None:
+                selected = [day for day in selected if day == date]
+            for table in ('events', 'legacy_events'):
+                self.db.executemany(f'DELETE FROM {table} WHERE day = ?', ((day,) for day in selected))
+        return {'deleted': len(selected)}
 
     def delete_track(self, job, current_job):
         with self.db:
-            if job is None:
-                rows = self.db.execute('SELECT COUNT(DISTINCT job) FROM points WHERE job != ?',
-                                       (current_job,)).fetchone()[0]
-                self.db.execute('DELETE FROM points WHERE job != ?', (current_job,))
-            elif job != current_job:
-                rows = int(self.db.execute('DELETE FROM points WHERE job = ?', (job,)).rowcount > 0)
-            else:
-                rows = 0
-        return {'deleted': rows}
+            self.db.execute('BEGIN IMMEDIATE')
+            selected = [entry['job_id'] for entry in self.jobs()
+                        if entry['job_id'] != current_job and (job is None or entry['job_id'] == job)]
+            for table in ('points', 'legacy_segments', 'legacy_jobs'):
+                self.db.executemany(f'DELETE FROM {table} WHERE job = ?', ((key,) for key in selected))
+        return {'deleted': len(selected)}

@@ -14,6 +14,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../services/sound_service.json"
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(config_import test/test_configuration.py)
+  ament_add_pytest_test(legacy_history test/test_legacy_history.py)
   ament_add_pytest_test(sound_supervisor test/test_sound_sync.py)
 endif()
 ament_package()

@@ -39,7 +39,7 @@ def main(args=None):
     load = command.add_parser("restore")
     load.add_argument("archive", type=Path)
     load.add_argument("destination", type=Path)
-    migrate = command.add_parser("import-data", help="Import a copy of the old map and job data")
+    migrate = command.add_parser("import-data", help="Import a copy of the old map, job and MQTT history")
     migrate.add_argument("directory", type=Path)
     opts = parser.parse_args(args)
     try:
@@ -64,11 +64,16 @@ def main(args=None):
         elif opts.operation == "import-data":
             from openmower_map.import_bag import import_map
 
+            from .legacy_history import import_history
+
             if (opts.directory / "map.json").exists() or (opts.directory / "map.bag").exists():
                 print(import_map(opts.directory))
             marker = import_checkpoint(opts.directory)
             if marker:
                 print("Unverified ROS 1 job preserved. Select RestartArea or DiscardJob.")
+            counts = import_history(opts.directory)
+            if counts is not None:
+                print(f"Imported {counts['events']} events and {counts['points']} position points.")
         else:
             restore(opts.archive, opts.destination)
             print("Restored into a separate directory. Review before selecting it for bringup.")
