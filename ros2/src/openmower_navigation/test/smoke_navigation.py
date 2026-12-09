@@ -31,6 +31,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rcl_interfaces.srv import GetParameters
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from transit_progress import verify_transit_progress
 
 
 OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
@@ -57,6 +58,7 @@ class Plant(Node):
     def __init__(self):
         super().__init__('navigation_smoke_plant')
         self.x, self.y, self.yaw = 2.0, 2.0, 0.0
+        self.linear_response = self.angular_response = 1.0
         self.command = None
         self.command_time = 0.0
         self.last = time.monotonic()
@@ -99,8 +101,8 @@ class Plant(Node):
         forward = 0.0
         yaw_rate = 0.0
         if self.command is not None and now - self.command_time <= 0.2:
-            forward = self.command.linear.x
-            yaw_rate = self.command.angular.z
+            forward = self.command.linear.x * self.linear_response
+            yaw_rate = self.command.angular.z * self.angular_response
         self.yaw += dt * yaw_rate
         self.x += dt * forward * math.cos(self.yaw)
         self.y += dt * forward * math.sin(self.yaw)
@@ -305,6 +307,7 @@ def smoke(node, provider, coverage_only=False):
             client.destroy()
     print(f'Discovered all {len(NAVIGATION_ACTIONS)} Nav2 action servers', flush=True)
     assert_costmaps(node, '', STOCK_FOOTPRINT, (0.01, 0.01), (0.55, 0.60))
+    verify_transit_progress(node)
 
     node.action(NavigateToPose, 'navigate_to_pose', NavigateToPose.Goal(pose=node.pose(3.0, 2.0)))
     indices = []

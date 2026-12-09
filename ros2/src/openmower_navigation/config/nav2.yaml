@@ -16,13 +16,18 @@ controller_server:
     odom_topic: odom
     costmap_update_timeout: 1.0
     failure_tolerance: 0.3
-    progress_checker_plugins: [progress_checker]
+    progress_checker_plugins: [progress_checker, transit_progress_checker]
     goal_checker_plugins: [general_goal_checker, cut_goal_checker]
     path_handler_plugins: [PathHandler]
     controller_plugins: [FollowPath, DockPath]
     progress_checker:
       plugin: nav2_controller::SimpleProgressChecker
       required_movement_radius: 0.08
+      movement_time_allowance: 8.0
+    transit_progress_checker:
+      plugin: nav2_controller::PoseProgressChecker
+      required_movement_radius: 0.08
+      required_movement_angle: 0.20
       movement_time_allowance: 8.0
     general_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
