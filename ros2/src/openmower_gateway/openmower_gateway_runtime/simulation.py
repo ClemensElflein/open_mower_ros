@@ -17,7 +17,8 @@ CONTROLS = {
 }
 TWIST = 'sim.twist.set'
 JOY = 'sim.joy_override.set'
-LEGACY_EMERGENCY_BITS = {'HARDWARE_ESTOP': 1, 'LIFTED': 2, 'BUMP': 4}
+EMERGENCY_LATCH = 1
+EMERGENCY_STOP = 4
 
 
 def number(params, key, low, high, default=None):
@@ -62,13 +63,17 @@ class Simulation:
             raise RpcError(-32001, 'Simulator observations are unavailable')
         if not math.isfinite(battery.voltage) or not math.isfinite(battery.percentage):
             raise RpcError(-32001, 'Simulator battery observations are unavailable')
+        telemetry = self.gateway.fresh(self.gateway.telemetry, now)
+        emergency_mask = telemetry.emergency_reason_mask if telemetry and telemetry.emergency_reason_valid else 0
+        if hw.emergency_latched:
+            emergency_mask |= EMERGENCY_LATCH
         linear, angular = self.gateway.sim_twist or (0.0, 0.0)
         available = [name for name, client in self.clients.items() if client.service_is_ready()]
         if self.gateway.manual_permitted(now):
             available.append(TWIST)
         return {
             'emergency_active': hw.emergency_active, 'emergency_latch': hw.emergency_latched,
-            'emergency_reason': LEGACY_EMERGENCY_BITS.get(hw.emergency_reason, 0),
+            'emergency_reason': emergency_mask,
             'movement_allowed': self.movement_allowed, 'gps_good': bool(location and location.position_valid),
             'battery_volts': battery.voltage, 'battery_voltage': battery.voltage,
             'battery_percentage': max(0.0, min(1.0, battery.percentage)),
@@ -134,7 +139,8 @@ class Simulation:
             if name == 'sim.movement.set':
                 ready = lambda state: state['movement_allowed'] == value
             elif name == 'sim.emergency.set':
-                ready = lambda state: state['emergency_active'] == value
+                ready = lambda state: (self.gateway.telemetry.received > started
+                                       and bool(state['emergency_reason'] & EMERGENCY_STOP) == value)
             elif name == 'sim.gps.set':
                 ready = lambda state: state['gps_good'] == value
             elif name == 'sim.battery.set':

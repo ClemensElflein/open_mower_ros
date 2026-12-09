@@ -225,6 +225,7 @@ def test_home_assistant_registry_automation_and_mower_state_survive_upgrade(tmp_
         assert api.registry(client.connect) == registry
         for entity, state in {
             'sensor.wireyard_version': 'fixture-ros2', 'sensor.wireyard_battery': '75',
+            'sensor.wireyard_gps_percentage': '88',
             'binary_sensor.wireyard_is_raining': 'on', 'binary_sensor.wireyard_emergency': 'off',
             'binary_sensor.wireyard_is_charging': 'on',
         }.items():

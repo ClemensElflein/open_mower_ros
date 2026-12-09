@@ -274,6 +274,8 @@ class Supervisor final {
         if (!temperature_supported) telemetry.mower_esc.temperature_motor = NAN;
         telemetry.charger = charger_telemetry(sample.power, linked && sample.claimed[POWER] && power_sample);
         telemetry.bms = bms_telemetry(sample, now, linked && sample.claimed[BMS]);
+        telemetry.emergency_reason_valid = linked && sample.claimed[EMERGENCY] && emergency_sample;
+        if (telemetry.emergency_reason_valid) telemetry.emergency_reason_mask = sample.emergency;
         telemetry_->publish(telemetry);
         next_telemetry = now + 250ms;
       }

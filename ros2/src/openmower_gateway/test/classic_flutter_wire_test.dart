@@ -97,7 +97,7 @@ void main() {
       expect(state.isConnected, isTrue);
       expect(state.currentState, 'IDLE');
       expect(state.batteryPercent, 0.75);
-      expect(state.gpsPercent, 1.0);
+      expect(state.gpsPercent, 0.5);
       expect(state.isCharging, isTrue);
       expect(state.rainDetected, isTrue);
       expect(state.isEmergency, isFalse);

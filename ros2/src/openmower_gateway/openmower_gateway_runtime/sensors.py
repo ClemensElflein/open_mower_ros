@@ -33,6 +33,21 @@ def finite_number(value):
     return type(value) in (float, int) and abs(value) <= 1e30
 
 
+def blade_rpm(hardware, telemetry):
+    if hardware and hardware.online:
+        if telemetry and finite_number(telemetry.mower_esc.rpm):
+            return telemetry.mower_esc.rpm
+        if hardware.blade_feedback_valid and finite_number(hardware.blade_rpm):
+            return hardware.blade_rpm
+    return None
+
+
+def measured_accuracy(localization):
+    if localization and localization.position_valid and 0 <= localization.position_accuracy < math.inf:
+        return localization.position_accuracy
+    return None
+
+
 def metadata(sensor_id, name, unit, description, kind, limits):
     limits = {key: float(value) for key, value in limits.items() if key in LIMITS and finite_number(value)}
     return {'sensor_id': sensor_id, 'sensor_name': name, 'value_type': kind, 'value_description': description,
@@ -90,15 +105,15 @@ class Sensors:
                 self.sampled.pop(name, None)
         return fresh
 
-    def report(self, now, hardware, telemetry, battery, localization, pose):
+    def report(self, now, hardware, telemetry, battery, localization, pose, rpm):
         readings = {}
         if hardware and hardware.online:
             if battery:
                 readings.update(om_v_battery=battery.voltage, om_charge_current=battery.current)
                 if 0 <= battery.percentage <= 1:
                     readings['battery_percentage'] = battery.percentage * 100
-            if hardware.blade_feedback_valid:
-                readings['om_mow_motor_rpm'] = hardware.blade_rpm
+            if rpm is not None:
+                readings['om_mow_motor_rpm'] = rpm
             readings['om_charge_state'] = 'Charging' if hardware.charging else 'Not charging'
             if telemetry:
                 charger = telemetry.charger
@@ -113,8 +128,9 @@ class Sensors:
                     readings['om_charge_current'] = charger.charge_current
                 if charger.available and charger.status:
                     readings['om_charge_state'] = charger.status
-        if localization and localization.position_valid:
-            readings['om_gps_accuracy'] = localization.position_accuracy
+        accuracy = measured_accuracy(localization)
+        if accuracy is not None:
+            readings['om_gps_accuracy'] = accuracy
         catalogue = {**self.stock, **{name: sample[2] for name, sample in self.custom.items()}}
         custom = self.expire(now)
         available = {name for name, value in readings.items() if isinstance(value, str) or finite_number(value)}

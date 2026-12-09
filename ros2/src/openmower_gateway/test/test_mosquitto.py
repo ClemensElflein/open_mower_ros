@@ -119,12 +119,21 @@ class Mower(Node):
         self.sim_requests = []
         self.voltage = 26.0
         self.blade_off = False
+        self.blade_rpm = 100.0
+        self.blade_feedback_valid = True
+        self.accuracy = 0.1
+        self.reason_code = ''
+        self.area_id = ''
+        self.stop_active = False
+        self.stop_latched = False
+        self.battery_low = False
         self.telemetry_online = True
         self.supply_custom_sensor = False
         self.movement = self.create_publisher(Bool, 'simulation/movement_allowed', LATCHED)
         self.movement.publish(Bool(data=True))
         self.telemetry = self.create_publisher(HardwareTelemetry, 'hardware/telemetry', LATCHED)
         self.sensor = self.create_publisher(SensorReading, 'sensors/readings', qos_profile_sensor_data)
+        self.create_service(SetBool, 'simulation/stop', self.sim_stop)
         self.create_service(SetSimulationVoltage, 'simulation/set_battery_voltage', self.sim_voltage)
         self.create_service(DisplaceSimulation, 'simulation/displace', self.sim_displace)
         self.create_service(Trigger, 'simulation/move_to_dock', self.sim_dock)
@@ -151,6 +160,12 @@ class Mower(Node):
         response.success = True
         return response
 
+    def sim_stop(self, request, response):
+        self.stop_active = request.data
+        self.stop_latched |= request.data
+        response.success = True
+        return response
+
     def sim_voltage(self, request, response):
         self.voltage = request.voltage
         response.success = True
@@ -171,7 +186,8 @@ class Mower(Node):
             observation = HardwareTelemetry(
                 charger=ChargerTelemetry(available=True, status='Charging', charge_voltage=31.5, charge_current=0.5),
                 left_esc=EscTelemetry(temperature_pcb=41.0), right_esc=EscTelemetry(temperature_pcb=42.0),
-                mower_esc=EscTelemetry(temperature_pcb=45.0, temperature_motor=50.0, current=1.5),
+                mower_esc=EscTelemetry(temperature_pcb=45.0, temperature_motor=50.0, current=1.5, rpm=self.blade_rpm),
+                emergency_reason_valid=True, emergency_reason_mask=int(self.stop_latched) | (4 if self.stop_active else 0),
             )
             observation.header.stamp = stamp
             self.telemetry.publish(observation)
@@ -196,17 +212,20 @@ class Mower(Node):
         stamp = self.get_clock().now().to_msg()
         msg = MissionState(state=self.state, revision=self.revision, allowed_commands=self.allowed,
                            command_rejections=['AcknowledgeEmergency=EMERGENCY_CAUSE_NOT_CLEAR'],
-                           job_id='test-job', session_id='test-session', blade_off_test=self.blade_off, current_area=0)
+                           job_id='test-job', session_id='test-session', blade_off_test=self.blade_off, current_area=0,
+                           reason_code=self.reason_code, area_id=self.area_id)
         msg.header.stamp = stamp
         if hasattr(msg, 'angle_offset_radians'):
             msg.angle_offset_radians = 0.25
         self.pub.publish(msg)
         hw = HardwareStatus(online=True, emergency_known=True, drive_ready=True, rain=True,
-                            charging=True, dock_contact=True, blade_feedback_valid=True, blade_rpm=100.0)
+                            charging=True, dock_contact=True, blade_feedback_valid=self.blade_feedback_valid,
+                            blade_rpm=self.blade_rpm, battery_low=self.battery_low,
+                            emergency_active=self.stop_active, emergency_latched=self.stop_latched)
         hw.header.stamp = stamp
         self.hw.publish(hw)
         self.publish_telemetry(stamp)
-        loc = LocalizationStatus(position_valid=True, heading_valid=True, position_accuracy=0.024)
+        loc = LocalizationStatus(position_valid=True, heading_valid=True, position_accuracy=self.accuracy)
         loc.header.stamp = stamp
         self.loc.publish(loc)
         pose = PoseWithCovarianceStamped()
@@ -262,7 +281,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
     fixture.document['docking_stations'] = [
         {'id': 'dock', 'position': {'x': 1, 'y': 2}, 'heading': 0, 'properties': {'serial': 42}},
     ]
-    fixture.document['areas'][0]['properties']['custom'] = {'x': 7, 'extra': True}
+    fixture.document['areas'][0]['properties'].update(custom={'x': 7, 'extra': True}, name='Front lawn')
     executor.add_node(gateway)
     executor.add_node(fixture)
 
@@ -301,7 +320,7 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert state['current_state'] == 'IDLE'
         assert (state['battery_percentage'], state['rain_detected'], state['is_charging']) == (0.75, 1, 1)
         assert state['pose']['x'] == 2 and state['pose']['y'] == 4
-        assert type(state['gps_percentage']) is int
+        assert state['gps_percentage'] == pytest.approx(0.5)
         assert not started.retain
         assert not fixture.commands
         def has_start(msg):
@@ -484,19 +503,67 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert reply(local, 'read-map')['result']['revision'] == 'r1'
         local.rpc('map.replace', 'bad-map', {'map': fixture.document, 'expected_revision': 'old'})
         assert reply(local, 'bad-map')['error']['data']['revision'] == 'r1'
-        local.rpc('map.replace', 'save-map', [{'areas': [], 'docking_stations': []}])
-        assert reply(local, 'save-map')['result'] == 'Successfully stored map (0 areas)'
-        assert fixture.document['custom'] == {'preserved': True}
+        # A recoverable job ID still appears while docked but only sorties earn track points.
+        fixture.state, fixture.allowed, fixture.revision = 'Docked', ['StartMowing'], 44
+        time_docked = time.monotonic()
+        position = json.loads(message(local, 'position/json', lambda msg: msg.timestamp > time_docked).payload)
+        assert position['attributes']['job_id'] == 'test-job' and position['attributes']['session_id'] == ''
+        local.rpc('position.history', 'docked-track', {'job_id': 'test-job'})
+        assert reply(local, 'docked-track')['result'] == {'error': 'not found'}
+
+        fixture.state, fixture.allowed, fixture.revision = 'Undocking', [], 45
+        fixture.area_id = 'lawn'
+        initial = json.loads(message(local, 'position/json', lambda msg: json.loads(msg.payload)[
+            'attributes']['session_id'] != '').payload)
+        session = initial['attributes']['session_id']
+        assert session != 'test-session'
+        area = json.loads(message(local, 'events/json', lambda msg: json.loads(msg.payload)['type'] == 'AREA').payload)
+        assert area['area_name'] == 'Front lawn' and (area['x'], area['y']) == (2.0, 4.0)
+        fixture.state, fixture.revision = 'Transit', 46
+        fixture.blade_feedback_valid, fixture.blade_rpm = False, 250.0
+        fixture.telemetry_online = True
+        time_coasting = time.monotonic()
+        message(local, 'sensors/om_mow_motor_rpm/data', lambda msg: msg.payload == b'250.0')
+        position = json.loads(message(local, 'position/json', lambda msg: msg.timestamp > time_coasting).payload)
+        assert position['attributes'] == {'job_id': 'test-job', 'session_id': session, 'blades': True}
         local.rpc('position.history', 'track', {'job_id': 'test-job'})
         assert reply(local, 'track')['result']['segments'][0]['points'][0] == [2.0, 4.0]
 
-        fixture.state, fixture.allowed, fixture.revision = 'Ready', ['StartNavigationTest'], 44
+        fixture.reason_code, fixture.revision = 'RAIN_RETURN', 47
+        rain = json.loads(message(local, 'events/json', lambda msg: json.loads(msg.payload).get('reason') ==
+                                  'Rain detected').payload)
+        assert rain['type'] == 'DOCKING' and (rain['x'], rain['y']) == (2.0, 4.0)
+        fixture.battery_low = True
+        spin_until(lambda: gateway.hardware.message and gateway.hardware.message.battery_low)
+        fixture.reason_code, fixture.revision = 'CHARGE_OR_COOLING_RETURN', 48
+        battery_return = json.loads(message(local, 'events/json', lambda msg: json.loads(msg.payload).get(
+            'reason_code') == 'CHARGE_OR_COOLING_RETURN' and json.loads(msg.payload)['type'] == 'DOCKING').payload)
+        assert battery_return['reason'] == 'Battery low'
+        fixture.state, fixture.reason_code, fixture.revision = 'Docked', '', 49
+        time_docked = time.monotonic()
+        message(local, 'robot_state/json', lambda msg: msg.timestamp > time_docked and json.loads(msg.payload)[
+            'current_state'] == 'IDLE')
+        pump(0.5)
+        parked_points = gateway.history.db.execute('SELECT COUNT(*) FROM points').fetchone()[0]
+        pump(0.6)
+        assert gateway.history.db.execute('SELECT COUNT(*) FROM points').fetchone()[0] == parked_points
+        time_unknown = time.monotonic()
+        fixture.state, fixture.revision, fixture.accuracy = 'RecoveryBackup', 50, -1.0
+        subsequent = json.loads(message(local, 'position/json', lambda msg: json.loads(msg.payload)[
+            'attributes']['session_id'] not in ('', session)).payload)
+        assert subsequent['attributes']['session_id'] != session
+        message(local, 'sensors/om_gps_accuracy/availability', lambda msg: msg.timestamp > time_unknown
+                and msg.payload == b'offline')
+        unknown = json.loads(message(local, 'robot_state/json', lambda msg: msg.timestamp > time_unknown
+                                    and json.loads(msg.payload)['gps_percentage'] == 0).payload)
+        assert unknown['pose']['pos_accuracy'] >= 0
+        fixture.state, fixture.allowed, fixture.revision = 'Ready', ['StartNavigationTest'], 51
         test_action = 'mower_logic:idle/start_navigation_test'
         message(local, 'actions/json', lambda msg: any(row['action_id'] == test_action and row['enabled']
                                                        for row in json.loads(msg.payload)))
         local.send('action', test_action)
         spin_until(lambda: fixture.commands[-1].command == 'StartNavigationTest')
-        fixture.state, fixture.allowed, fixture.revision = 'Transit', ['Dock', 'Pause'], 45
+        fixture.state, fixture.allowed, fixture.revision = 'Transit', ['Dock', 'Pause'], 52
         fixture.blade_off = True
         test_state = json.loads(message(local, 'robot_state/json', lambda msg: json.loads(msg.payload)[
             'current_state'] == 'NAVIGATION_TEST').payload)
@@ -504,6 +571,10 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         snapshot = json.loads(message(local, 'mission/state/json', lambda msg: (json.loads(msg.payload)[
             'mission'] or {}).get('blade_off_test') is True).payload)
         assert snapshot['mission']['state'] == 'Transit' and snapshot['mission']['current_area'] == 0
+
+        local.rpc('map.replace', 'save-map', [{'areas': [], 'docking_stations': []}])
+        assert reply(local, 'save-map')['result'] == 'Successfully stored map (0 areas)'
+        assert fixture.document['custom'] == {'preserved': True}
 
         spin_until(fixture.register.service_is_ready)
         result = fixture.register.call_async(RegisterMethods.Request(node_id='fixture', methods=['fixture.echo']))
@@ -529,6 +600,13 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
             assert reply(restored, 'new-session')['result'] == 'pong'
         finally:
             restored.close()
+
+        owner.rpc('sim.emergency.set', 'stop', {'active': True})
+        asserted = reply(owner, 'stop')['result']
+        assert asserted['emergency_active'] and asserted['emergency_latch'] and asserted['emergency_reason'] == 5
+        owner.rpc('sim.emergency.set', 'release-stop', {'active': False})
+        released = reply(owner, 'release-stop')['result']
+        assert not released['emergency_active'] and released['emergency_latch'] and released['emergency_reason'] == 1
 
         fixture.timer.cancel()
         lost_at = time.monotonic()

@@ -31,7 +31,8 @@ from .owner import OwnerConfig
 from .owner_http import OwnerServer
 from .preview import Preview
 from .rpc import Rpc
-from .sensors import Sensors
+from .sensors import Sensors, blade_rpm, measured_accuracy
+from .settings import FIELDS
 from .simulation import Simulation
 from .transport import Broker, RemoteSocket
 from .wire import (
@@ -43,6 +44,11 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
 FRESH_SECONDS = 1.5
 COMMAND_SECONDS = 1.0
+GPS_ACCURACY = '/mower_logic/max_position_accuracy'
+DOCKING_REASONS = {
+    'DOCK_REQUESTED': 'Return to dock requested', 'RAIN_RETURN': 'Rain detected',
+    'MANUAL_MOWING_HOLD': 'Mowing held by the operator', 'CHARGE_OR_COOLING_RETURN': 'Battery low or motor hot',
+}
 
 
 @dataclass
@@ -74,6 +80,9 @@ class Gateway(Node):
         self.logs = deque(maxlen=500)
         self.ingress = queue.Queue(maxsize=64)
         self.mission = Observation()
+        self.outing_session = ''
+        gps_field = FIELDS['max_position_accuracy']
+        self.position_accuracy_limit = gps_field.validate(param('position_accuracy_limit', gps_field.default))
         self.hardware = Observation()
         self.location = Observation()
         self.pose = Observation()
@@ -99,6 +108,7 @@ class Gateway(Node):
         self.broker_generation = {}
         self.last_state_report = 0.0
         self.last_events = {}
+        self.docking_transitions = deque(maxlen=32)
         self.active_plan = None
         self.recording_overlay = []
         self.external_overlay = []
@@ -147,6 +157,7 @@ class Gateway(Node):
         self.create_service(RegisterMethods, 'xbot/rpc/register', self.rpc.register)
         self.create_subscription(RpcResponse, 'xbot/rpc/response', self.rpc.provider_response, 20)
         self.create_subscription(MissionState, 'mission/state', self.receive_mission, LATCHED)
+        self.create_subscription(MissionState, 'mission/transitions', self.receive_transition, 128)
         self.create_subscription(HardwareStatus, 'hardware/status',
                                  lambda msg: self.observe(self.hardware, msg), qos_profile_sensor_data)
         self.create_subscription(LocalizationStatus, 'localization/status',
@@ -288,6 +299,28 @@ class Gateway(Node):
             self.manual_ready_at = self.mission.received
         if prior is not None and prior.session_id != msg.session_id:
             self.legacy_edges.clear()
+        if (msg.blade_off_test or not msg.job_id or msg.state in ('Ready', 'Docked', 'Recording', 'Emergency')
+                or (prior and (prior.job_id != msg.job_id or prior.session_id != msg.session_id))):
+            self.outing_session = ''
+        if not self.outing_session and msg.job_id and not msg.blade_off_test and legacy_state(msg) in ('MOWING', 'UNDOCKING'):
+            self.outing_session = uuid.uuid4().hex
+        self.receive_transition(msg)
+
+    def receive_transition(self, msg):
+        reason = DOCKING_REASONS.get(msg.reason_code)
+        key = (msg.session_id, msg.revision)
+        now = self.received_stamp(msg)
+        if reason is None or now is None or key in self.docking_transitions:
+            return
+        self.docking_transitions.append(key)
+        hardware = self.fresh(self.hardware, now)
+        if msg.reason_code == 'CHARGE_OR_COOLING_RETURN' and hardware:
+            if hardware.motor_hot:
+                reason = 'Mow motor over temperature'
+            elif hardware.battery_low:
+                reason = 'Battery low'
+        self.event('DOCKING', reason=reason, reason_code=msg.reason_code, job_id=msg.job_id,
+                   session_id=self.outing_session, **self.event_coordinates(now))
 
     def receive_pose(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
@@ -528,13 +561,20 @@ class Gateway(Node):
         covariance = pose.pose.covariance
         xy_cov = max(covariance[0], covariance[7], 0)
         yaw_cov = max(covariance[35], 0)
+        accuracy = measured_accuracy(localization)
         return {'x': p.x, 'y': p.y,
                 'heading': math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
-                'pos_accuracy': localization.position_accuracy
-                if localization and math.isfinite(localization.position_accuracy)
-                else (math.sqrt(xy_cov) if math.isfinite(xy_cov) else 0.0),
+                'pos_accuracy': accuracy if accuracy is not None else (math.sqrt(xy_cov) if math.isfinite(xy_cov) else 0.0),
                 'heading_accuracy': math.sqrt(yaw_cov) if math.isfinite(yaw_cov) else 0.0,
                 'heading_valid': int(bool(localization and localization.heading_valid))}
+
+    def event_coordinates(self, now):
+        pose = self.fresh(self.pose, now)
+        localization = self.fresh(self.location, now)
+        if not (pose and localization and localization.position_valid):
+            return {}
+        position = pose.pose.pose.position
+        return {'x': position.x, 'y': position.y}
 
     def report(self, now):
         mission = self.fresh(self.mission, now)
@@ -553,9 +593,16 @@ class Gateway(Node):
         state = legacy_state(mission)
         pose_view = self.pose_data(self.pose.message, localization if pose else None)
         estop = self.hardware.message
-        blades = bool(hardware and hardware.blade_feedback_valid and abs(hardware.blade_rpm) > 1)
+        telemetry = self.fresh(self.telemetry, now)
+        rpm = blade_rpm(hardware, telemetry)
+        blades = rpm is not None and abs(rpm) > 1
         attributes = {'job_id': mission.job_id if mission else '',
-                      'session_id': mission.session_id if mission else '', 'blades': blades}
+                      'session_id': self.outing_session if mission else '', 'blades': blades}
+        effective_limit = (self.owner.live or {}).get(GPS_ACCURACY, self.position_accuracy_limit)
+        accuracy = measured_accuracy(localization)
+        gps_qualified = (fresh_position and localization.heading_valid and accuracy is not None
+                         and accuracy < effective_limit)
+        gps_quality = 1.0 - accuracy / effective_limit if gps_qualified else 0.0
         percent = battery.percentage if battery and math.isfinite(battery.percentage) else -1
         area_index = mission.current_area if mission else -1
         progress = 0.0
@@ -566,7 +613,7 @@ class Gateway(Node):
                 progress = min(1.0, (mission.segment_index + mission.confirmed_index / samples) / len(segments))
         legacy = {
             'battery_percentage': min(1.0, max(0.0, percent)), 'battery_known': percent >= 0,
-            'gps_percentage': int(fresh_position), 'current_action_progress': progress,
+            'gps_percentage': gps_quality, 'current_action_progress': progress,
             'current_state': state, 'current_sub_state': mission.substate if mission else '',
             'current_area': area_index, 'current_path': mission.segment_index if mission and mission.plan_id else -1,
             'current_path_index': mission.confirmed_index if mission and mission.plan_id else -1,
@@ -623,18 +670,23 @@ class Gateway(Node):
                 self.history.point(position['x'], position['y'], attributes)
             except sqlite3.Error:
                 self.get_logger().warning('Could not write position history', throttle_duration_sec=10)
-        self.sensors.report(now, hardware, self.fresh(self.telemetry, now), battery, localization,
-                            pose_view if fresh_position else None)
-        changes = {'STATE': {'state': state, 'blade_off_test': bool(legacy['blade_off_test'])}, 'GPS': {'available': fresh_position},
+        self.sensors.report(now, hardware, telemetry, battery, localization,
+                            pose_view if fresh_position else None, rpm)
+        changes = {'STATE': {'state': state, 'blade_off_test': bool(legacy['blade_off_test'])}, 'GPS': {'available': gps_qualified},
                    'EMERGENCY': {'active': bool(legacy['emergency']), 'known': legacy['emergency_known']},
                    'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
                    'mission_reason': mission.reason_code if mission else ''}}
-        if mission and mission.area_id:
-            changes['AREA'] = {'area_id': mission.area_id, 'area_name': mission.area_id}
+        if mission and mission.area_id and attributes['session_id']:
+            areas = self.map_document['areas'] if self.map_document else []
+            name = next((area.get('properties', {}).get('name') for area in areas if area['id'] == mission.area_id), None)
+            changes['AREA'] = {'area_id': mission.area_id, 'area_name': name or mission.area_id}
+        else:
+            self.last_events.pop('AREA', None)
+        coordinates = self.event_coordinates(now)
         for kind, detail in changes.items():
             value = (detail, attributes['job_id'], attributes['session_id'])
             if self.last_events.get(kind) != value:
-                self.event(kind, **detail, job_id=attributes['job_id'], session_id=attributes['session_id'])
+                self.event(kind, **detail, **coordinates, job_id=attributes['job_id'], session_id=attributes['session_id'])
                 self.last_events[kind] = value
         gateway_status = {
             'schema': 1, 'schema_version': 1, 'stamp_unix': time.time(),

@@ -343,6 +343,7 @@ def runtime(config, data_dir):
         "max_drive_speed": float(result["mission"].get("max_drive_speed", 0.75)),
         "max_turn_speed": float(result["mission"].get("max_turn_speed", 1.5)),
     }
+    result["gateway"]["position_accuracy_limit"] = float(result["mission"].get("max_position_accuracy", 0.2))
     for key in ("max_drive_speed", "max_turn_speed"):
         result["gateway"][key] = result["teleop"][key]
     return result
