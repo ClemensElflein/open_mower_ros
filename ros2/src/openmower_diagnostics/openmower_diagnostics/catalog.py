@@ -71,6 +71,14 @@ _register("BLADE_DIRECTION_WAIT_TIMEOUT BLADE_REST_UNCONFIRMED", "operator",
           "The motor controller has not confirmed that the blade can safely move to its next phase.",
           "blade and travel", "Keep clear. Check the blade RPM reading and ESC link with the mower powered down.",
           "Fresh feedback confirms standstill, the direction guard clears and the operator resumes.")
+_register("HARDWARE_BLADE_TIMING_UNVERIFIED", "operator",
+          "The installed controller has no verified timing for confirming blade standstill.", "cutting",
+          "Check the reported board and firmware revision against the supported profile. Use the blade-off test for navigation.",
+          "The identified controller supports a verified blade stop interval and reports measured RPM.")
+_register("HARDWARE_BLADE_DUTY_ZERO", "operator",
+          "The configured blade duty is zero.", "cutting",
+          "Use the blade-off test for navigation. For mowing, check the calibrated blade duty for this mower model.",
+          "The commissioned profile supplies a valid blade duty and the ESC confirms rotation.")
 _register("HARDWARE_MOTOR_TEMPERATURE_UNKNOWN", "operator",
           "Cutting is blocked because the blade motor temperature is unavailable.", "cutting",
           "With the mower powered down and the blade isolated, check the configured motor sensor and controller wiring.",
