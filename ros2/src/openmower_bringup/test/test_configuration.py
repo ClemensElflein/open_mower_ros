@@ -148,7 +148,8 @@ def test_v1_tcp_shell_import_and_retired_positioning(tmp_path):
         import_legacy(tmp_path, "YardForce500", "v1", "xesc_mini", resource, shell)
 
 
-def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
+@pytest.mark.parametrize("has_job_id", [False, True])
+def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path, has_job_id):
     import json
     from rosbags.rosbag1 import Writer
     from rosbags.typesys import Stores, get_typestore, get_types_from_msg
@@ -157,8 +158,11 @@ def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
     types = get_typestore(Stores.ROS1_NOETIC)
     name = "mower_logic/msg/CheckPoint"
     schema = (REPO / "src/mower_logic/msg/CheckPoint.msg").read_text()
+    if not has_job_id:
+        schema = '\n'.join(line for line in schema.splitlines() if line.strip() != 'string job_id')
     types.register(get_types_from_msg(schema, name))
-    job = types.types[name]("synthetic-job", 1, 0, 7, "unverifiable-old-pose-hash", 15.0)
+    args = ['synthetic-job'] if has_job_id else []
+    job = types.types[name](*args, 1, 0, 7, "unverifiable-old-pose-hash", 15.0)
     bag = tmp_path / "checkpoint.bag"
     with Writer(bag) as writer:
         channel = writer.add_connection("checkpoint", name, typestore=types)
@@ -166,7 +170,7 @@ def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
     original = bag.read_bytes()
     marker = import_checkpoint(tmp_path)
     saved = json.loads(marker.read_text())
-    assert saved["verified"] is False and saved["job_id"] == job.job_id
+    assert saved["verified"] is False and saved["job_id"] == ("synthetic-job" if has_job_id else "")
     assert saved["area_index"] == 0 and saved["path_index"] == 1 and saved["progress_index"] == 7
     assert saved["plan_digest"] == job.currentMowingPlanDigest
     assert import_checkpoint(tmp_path) == marker and bag.read_bytes() == original

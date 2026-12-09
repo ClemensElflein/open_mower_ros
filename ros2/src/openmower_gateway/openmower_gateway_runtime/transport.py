@@ -37,6 +37,7 @@ class Broker:
         self.ingress = ingress
         self.generation = 0
         self.connected = False
+        self.large_reply = None
         self.topics = {self.prefix + topic: topic for topic in (
             'action', '/action', 'teleop', '/teleop', 'rpc/request',
         )}
@@ -91,6 +92,7 @@ class Broker:
 
     def _disconnect(self, *_args):
         self.connected = False
+        self.large_reply = None
         if not self.connection_issue:
             self.connection_issue = 'MQTT_DISCONNECTED'
 
@@ -108,6 +110,19 @@ class Broker:
         return self.connected and self.client.publish(
             self.prefix + topic, payload, qos=int(retained), retain=retained,
         ).rc == mqtt.MQTT_ERR_SUCCESS
+
+    def can_publish_history(self):
+        pending = self.large_reply
+        return pending is None or pending.is_published()
+
+    def publish_history(self, topic, payload):
+        if not self.connected or not self.can_publish_history():
+            return False
+        pending = self.client.publish(self.prefix + topic, payload, qos=0)
+        if pending.rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        self.large_reply = pending
+        return True
 
     def close(self):
         if self.connected:

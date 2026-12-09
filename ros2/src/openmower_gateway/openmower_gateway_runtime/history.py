@@ -7,7 +7,7 @@ import sqlite3
 import time
 import uuid
 
-from .wire import decode, encode
+from .wire import MAX_HISTORY_RESPONSE, RpcError, decode, encode
 
 HISTORY_LIMIT = 5000
 REPLAY_LIMIT = 4096
@@ -60,7 +60,7 @@ class History:
         return event
 
     def point(self, x, y, attributes):
-        if attributes['job_id']:
+        if attributes['job_id'] and attributes['session_id']:
             with self.db:
                 self.db.execute('INSERT INTO points(stamp, job, attrs, x, y) VALUES (?, ?, ?, ?, ?)',
                                 (int(time.time()), attributes['job_id'], encode(attributes), x, y))
@@ -74,6 +74,12 @@ class History:
     def events(self, date):
         if date is None:
             date = datetime.datetime.now().strftime('%Y%m%d')
+        size = self.db.execute(
+            'SELECT SUM(length(CAST(payload AS BLOB)) + 1) FROM ('
+            'SELECT payload FROM legacy_events WHERE day = ? UNION ALL SELECT payload FROM events WHERE day = ?)',
+            (date, date),
+        ).fetchone()[0]
+        self.check_size(size)
         return [decode(row[0]) for row in self.db.execute(
             'SELECT payload FROM legacy_events WHERE day = ? ORDER BY seq', (date,),
         )] + [decode(row[0]) for row in self.db.execute(
@@ -93,6 +99,10 @@ class History:
         if not job:
             jobs = self.jobs()
             job = jobs[0]['job_id'] if jobs else ''
+        archive_size = self.db.execute(
+            'SELECT SUM(length(CAST(payload AS BLOB)) + 1) FROM legacy_segments WHERE job = ?', (job,),
+        ).fetchone()[0]
+        self.check_size(archive_size)
         segments = [decode(row[0]) for row in self.db.execute(
             'SELECT payload FROM legacy_segments WHERE job = ? ORDER BY seq', (job,),
         )]
@@ -107,6 +117,12 @@ class History:
         if job and not segments and not self.db.execute('SELECT 1 FROM legacy_jobs WHERE job = ?', (job,)).fetchone():
             return {'error': 'not found'}
         return {'segments': segments, 'buffer': []}
+
+    @staticmethod
+    def check_size(size):
+        if size and size > MAX_HISTORY_RESPONSE:
+            raise RpcError(-32004, 'History exceeds the maximum MQTT response size',
+                           {'reason_code': 'HISTORY_RESPONSE_TOO_LARGE'})
 
     def delete_events(self, date):
         with self.db:

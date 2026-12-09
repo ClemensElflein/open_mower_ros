@@ -45,7 +45,7 @@ def import_checkpoint(directory):
                     last = dict(
                         format=1,
                         verified=False,
-                        job_id=str(msg.job_id),
+                        job_id=str(getattr(msg, 'job_id', '')),
                         area_index=int(msg.currentMowingArea),
                         path_index=int(msg.currentMowingPath),
                         progress_index=int(msg.currentMowingPathIndex),

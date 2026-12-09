@@ -6,6 +6,7 @@ import struct
 from dataclasses import dataclass
 
 MAX_PACKET = 1024 * 1024
+MAX_HISTORY_RESPONSE = 8 * MAX_PACKET
 
 
 class RpcError(Exception):
@@ -199,7 +200,7 @@ ACTION_BY_ID = {action.id: action for action in ACTIONS}
 LEGACY_STATE = {
     'Ready': 'IDLE', 'Docked': 'IDLE', 'Recording': 'AREA_RECORDING',
     'Undocking': 'UNDOCKING', 'Acquire': 'MOWING', 'Planning': 'MOWING',
-    'Transit': 'MOWING', 'SpinUp': 'MOWING', 'Cutting': 'MOWING', 'Transfer': 'MOWING',
+    'Transit': 'MOWING', 'RecoveryBackup': 'MOWING', 'RecoveryForward': 'MOWING', 'SpinUp': 'MOWING', 'Cutting': 'MOWING', 'Transfer': 'MOWING',
     'NavigationTest': 'NAVIGATION_TEST', 'DockTransit': 'DOCKING', 'DockApproach': 'DOCKING',
     'DockSettle': 'DOCKING', 'DockReacquire': 'DOCKING', 'Paused': 'PAUSED',
     'Emergency': 'EMERGENCY',

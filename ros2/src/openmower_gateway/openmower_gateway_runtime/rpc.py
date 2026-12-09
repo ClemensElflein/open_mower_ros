@@ -12,12 +12,13 @@ from openmower_interfaces.srv import SaveMap
 
 from .owner import OWNER_METHODS, PRIVATE_WRITES
 from .simulation import TWIST
-from .wire import MAX_PACKET, RpcError, decode, encode, parse_rpc
+from .wire import MAX_HISTORY_RESPONSE, MAX_PACKET, RpcError, decode, encode, parse_rpc
 
 LEASE = 15
 RPC_TIMEOUT = 5.0
 MAX_PENDING = 32
 METHOD_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\Z')
+HISTORY_READS = {'events.history', 'position.history'}
 RESERVED = ('meta.', 'ext.', 'mission.', 'map.', 'rpc.', 'diagnostics.', 'telemetry.', 'params.')
 
 
@@ -132,9 +133,12 @@ class Rpc:
             if provider is not None:
                 self.forward(provider, method, params, packet, request_id)
             else:
+                history = method in HISTORY_READS
+                if history and not packet.source.can_publish_history():
+                    raise RpcError(-32001, 'A large history response is still being published')
                 result = handler(params, packet, request_id)
                 if result is not None:
-                    self.reply(packet, request_id, result)
+                    self.reply(packet, request_id, result, history=history)
         except RpcError as error:
             self.reply(packet, request_id, error=error)
         except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
@@ -143,7 +147,7 @@ class Rpc:
             self.reply(packet, request_id, error=RpcError(-32001, 'Local history or replay store unavailable'))
 
     @staticmethod
-    def reply(packet, request_id, result=None, error=None):
+    def reply(packet, request_id, result=None, error=None, *, history=False):
         if not packet.source.valid(packet.generation):
             return
         response = {'jsonrpc': '2.0', 'id': request_id}
@@ -153,15 +157,23 @@ class Rpc:
                 response['error']['data'] = error.data
         else:
             response['result'] = result
+        topic = 'owner/rpc/response' if packet.topic == 'owner/rpc/request' else 'rpc/response'
         try:
-            payload = encode(response)
-            if len(payload.encode()) > MAX_PACKET:
+            payload = encode(response).encode()
+            if len(payload) > (MAX_HISTORY_RESPONSE if history else MAX_PACKET):
+                if history:
+                    Rpc.reply(packet, request_id, error=RpcError(-32004, 'History exceeds the maximum MQTT response size',
+                              {'reason_code': 'HISTORY_RESPONSE_TOO_LARGE'}))
+                    return
                 raise ValueError('Response too large')
         except (ValueError, OverflowError, RecursionError):
             payload = encode({'jsonrpc': '2.0', 'id': request_id,
                               'error': {'code': -32603, 'message': 'Invalid or oversized RPC response'}})
-        topic = 'owner/rpc/response' if packet.topic == 'owner/rpc/request' else 'rpc/response'
-        packet.source.publish(topic, payload)
+        if history and len(payload) > MAX_PACKET:
+            if not packet.source.publish_history(topic, payload):
+                Rpc.reply(packet, request_id, error=RpcError(-32001, 'Could not publish the history response'))
+        else:
+            packet.source.publish(topic, payload)
 
     def call(self, client, request, done):
         if not client.service_is_ready() or len(self.pending) >= MAX_PENDING:
@@ -324,8 +336,12 @@ class Rpc:
     @staticmethod
     def parameter(params, name):
         if isinstance(params, list):
-            value = params[0] if len(params) == 1 else None
+            if len(params) > 1:
+                raise RpcError(-32602, f'Expected at most one {name}')
+            value = params[0] if params else None
         else:
+            if params.keys() - {name}:
+                raise RpcError(-32602, f'Invalid {name} parameters')
             value = params.get(name)
         if value is not None and (not isinstance(value, str) or len(value) > 128):
             raise RpcError(-32602, f'Invalid {name}')
