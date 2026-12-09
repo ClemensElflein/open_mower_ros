@@ -926,7 +926,7 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
       next == State::Emergency || code == "JOB_DISCARDED") {
     outing_sequence_ = 0;
     outing_job_id_.clear();
-  } else if (is_job_state(next) && !checkpoint_.job_id.empty() && outing_job_id_ != checkpoint_.job_id) {
+  } else if (!redocking_ && is_job_state(next) && !checkpoint_.job_id.empty() && outing_job_id_ != checkpoint_.job_id) {
     outing_sequence_ = revision_ + 1;
     outing_job_id_ = checkpoint_.job_id;
   }

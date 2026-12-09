@@ -243,6 +243,54 @@ def run_redock_replacement(executable, chart, directory):
         acknowledge_replacement(fixture, "redock", counts)
 
 
+def run_redock_with_retained_job(executable, chart, directory):
+    with plant_mission(executable, chart, directory / "redock-retained-job.checkpoint",
+                       "-p", "docking_redock:=true", "-p", "mode:=manual") as fixture:
+        assert fixture.send("StartMowing", "start-redock-job").accepted
+        cutting = fixture.await_state(lambda value: value.state == "Cutting", "mowing before redock")
+        assert cutting.job_id and cutting.outing_job_id == cutting.job_id and cutting.outing_sequence > 0
+        assert fixture.send("Pause", "pause-redock-job").accepted
+        fixture.await_state(lambda value: value.state == "Paused" and "Dock" in value.allowed_commands,
+                            "paused job with the return guard available")
+        assert fixture.send("Dock", "return-redock-job").accepted
+        docked = fixture.await_state(
+            lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED",
+            "qualified charging contact with an unfinished job",
+        )
+        assert docked.job_id == cutting.job_id
+        assert docked.outing_sequence == 0 and not docked.outing_job_id
+
+        blade_permits = fixture.enabled_blade_count
+        fixture.dock_contact_override = False
+        redock = fixture.await_state(
+            lambda value: value.state == "Undocking" and value.reason_code == "REDOCK_AUTHORIZED",
+            "contact loss qualified for automatic redock",
+        )
+        assert redock.job_id == cutting.job_id
+        assert redock.outing_sequence == 0 and not redock.outing_job_id, redock
+        until(lambda: fixture.x < fixture.dock - 0.06, "measured reverse movement during redock")
+        fixture.dock_contact_override = None
+        settled = fixture.await_state(
+            lambda value: value.state == "Docked" and value.reason_code == "DOCK_CHARGING_CONFIRMED"
+            and value.revision > redock.revision,
+            "automatic redock restored qualified charging contact",
+        )
+        until(lambda: any(event.revision == settled.revision for event in fixture.events), "redock transition history")
+        redock_events = [event for event in fixture.events if redock.revision <= event.revision <= settled.revision]
+        assert {event.state for event in redock_events} >= {"Undocking", "Acquire", "DockTransit", "Docked"}
+        assert all(event.job_id == cutting.job_id and event.outing_sequence == 0 and not event.outing_job_id
+                   for event in redock_events)
+        assert fixture.enabled_blade_count == blade_permits
+
+        fixture.await_state(lambda value: "StartMowing" in value.allowed_commands, "qualified mowing departure")
+        assert fixture.send("StartMowing", "resume-after-redock").accepted
+        departure = fixture.await_state(lambda value: value.state == "Undocking" and value.revision > settled.revision,
+                                       "authorized departure after redock")
+        assert departure.outing_sequence > cutting.outing_sequence
+        assert departure.job_id == departure.outing_job_id == cutting.job_id
+        until(lambda: fixture.x < fixture.dock - 0.06, "measured movement on the new mowing outing")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
@@ -295,6 +343,7 @@ def main():
         run_guarded_return(cli.executable, authorized, directory)
         run_automatic_replacement(cli.executable, cli.chart, directory)
         run_redock_replacement(cli.executable, cli.chart, directory)
+        run_redock_with_retained_job(cli.executable, cli.chart, directory)
 
 
 if __name__ == "__main__":
