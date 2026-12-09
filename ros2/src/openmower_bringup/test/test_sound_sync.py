@@ -12,9 +12,9 @@ def config(profile="v2", **settings):
     return {"hardware": {"profile": profile}, "parameters": {"ll": {"services": {"sound": settings}}}}
 
 
-def parameters(tmp, cfg, profile="v2"):
+def parameters(tmp, cfg, profile="v2", peer="192.0.2.2"):
     return sound_parameters(cfg, tmp / "config/mower.yaml", tmp / "data", tmp / "share",
-                            {"profile": profile, "bind_ip": "127.0.0.1"})
+                            {"profile": profile, "bind_ip": "192.0.2.1", "peer_ip": peer})
 
 
 def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
@@ -27,6 +27,7 @@ def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
     assert command[command.index("--sound-ids") + 1].endswith("/firmware/sound_service.json")
     assert command[command.index("--sound-path") + 1] == str(tmp_path / "share/sounds")
     assert command[command.index("--sounds-dir") + 1] == str(tmp_path / "data/sounds")
+    assert command[command.index("--peer-ip") + 1] == "192.0.2.2"
     assert command[-2:] == ["--volume", "0"]
 
 
@@ -45,6 +46,19 @@ def test_resolves_legacy_and_custom_config_paths(tmp_path):
         parameters(tmp_path, config(enabled=True, language="../outside"))
     with pytest.raises(ValueError):
         parameters(tmp_path, config(enabled=True, volume=101))
+
+
+def test_simulation_ignores_copied_physical_sound_settings(tmp_path):
+    cfg = config(enabled=True, volume=42)
+    assert parameters(tmp_path, cfg) is not None
+    cfg["hardware"].update(profile="simulation", simulation_firmware="v2")
+    assert parameters(tmp_path, cfg) is None
+
+
+@pytest.mark.parametrize("peer", ["", "127.0.0.1", "224.1.2.3", "0.0.0.0", "192.0.2.1", 42])
+def test_supervisor_requires_an_explicit_remote_peer(tmp_path, peer):
+    with pytest.raises(ValueError, match="remote mower_comms IPv4 peer"):
+        parameters(tmp_path, config(enabled=True), peer=peer)
 
 
 class Clock:

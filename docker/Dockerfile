@@ -67,6 +67,7 @@ FROM golang:1.27 AS gobuild
 ARG OM_SOFTWARE_VERSION=dev
 WORKDIR /src
 COPY utils/soundctl/go.mod utils/soundctl/go.sum ./
+COPY utils/soundctl/third_party/xbot-go/go.mod ./third_party/xbot-go/go.mod
 RUN go mod download
 COPY utils/soundctl/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/cli.version=${OM_SOFTWARE_VERSION}" -o /out/soundctl ./cmd/soundctl

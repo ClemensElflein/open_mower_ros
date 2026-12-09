@@ -32,6 +32,7 @@ RUN cargo build --release --locked --manifest-path /src/ohttp/Cargo.toml \
 FROM golang:1.27 AS sound-build
 WORKDIR /workspace/utils/soundctl
 COPY utils/soundctl/go.mod utils/soundctl/go.sum ./
+COPY utils/soundctl/third_party/xbot-go/go.mod ./third_party/xbot-go/go.mod
 RUN go mod download
 COPY utils/soundctl/ ./
 COPY services/sound_service.json /workspace/services/sound_service.json

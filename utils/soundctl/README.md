@@ -20,6 +20,8 @@ including how to run it against a checkout (see *Local use*).
 | `play` / `stop` | trigger a tone, sequence, MP3 or configured sound on a running robot                                                                                                                                                                                                          |
 | `discover`      | list the services the low level advertises (first thing to check when `sync` cannot reach it)                                                                                                                                                                                 |
 
+Pass `--bind <local-ip> --peer-ip <firmware-ip>` to `soundctl sync` to select one firmware on a shared discovery link. The pin covers the SoundService probe, the FileService claim and the SoundService reconnect for volume. ROS 2 bringup always supplies both addresses for physical V2 sound synchronization.
+
 ## Local use (dev machine)
 
 ### The API keys

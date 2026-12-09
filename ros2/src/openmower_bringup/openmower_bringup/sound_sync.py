@@ -23,7 +23,7 @@ LEGACY_SOUNDS = Path("/opt/open_mower_ros/sounds")
 
 
 def sound_parameters(config, source, data, share, comms):
-    if comms["profile"] != "v2":
+    if config["hardware"]["profile"] != "v2" or comms["profile"] != "v2":
         return None
     settings = mapping(config.get("parameters", {}).get("ll", {}).get("services", {}).get("sound", {}), "ll.services.sound")
     enabled = settings.get("enabled", False)
@@ -67,6 +67,15 @@ def sound_parameters(config, source, data, share, comms):
             raise ValueError
     except (ValueError, TypeError):
         raise ConfigError("V2 sound synchronization needs the explicit mower_comms IPv4 bind address") from None
+    try:
+        configured_peer = comms.get("peer_ip", "")
+        if not isinstance(configured_peer, str):
+            raise ValueError
+        peer = IPv4Address(configured_peer)
+        if peer.is_unspecified or peer.is_multicast or peer.is_loopback or peer.is_reserved or peer == address:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ConfigError("V2 sound synchronization needs the configured remote mower_comms IPv4 peer") from None
     return {
         "definition": str(definition),
         "sound_ids": str(share / "firmware/sound_service.json"),
@@ -74,16 +83,19 @@ def sound_parameters(config, source, data, share, comms):
         "sound_path": sound_path,
         "data_dir": str(data),
         "bind_ip": str(address),
+        "peer_ip": str(peer),
         "volume": volume,
     }
 
 
 def sync_command(params):
+    if not params["peer_ip"]:
+        raise ConfigError("V2 sound synchronization requires an explicit firmware peer")
     command = [
         # The independent watchdog bounds an orphaned CLI if the ROS supervisor dies.
         "timeout", "--foreground", f"--kill-after={int(STOP_GRACE)}s", f"{RUN_LIMIT}s",
         "soundctl", "sync", "--log-time=false", "--no-color", "--wait", "30s",
-        "--sound-check-timeout", "15s", "--bind", params["bind_ip"],
+        "--sound-check-timeout", "15s", "--bind", params["bind_ip"], "--peer-ip", params["peer_ip"],
         "--config", params["definition"], "--sound-ids", params["sound_ids"],
         "--sounds-dir", params["sounds_dir"],
     ]
@@ -277,7 +289,7 @@ def main():
     node = rclpy.create_node("openmower_sound_sync")
     params = {name: node.declare_parameter(name, default).value for name, default in {
         "definition": "", "sound_ids": "", "sounds_dir": "", "sound_path": "",
-        "data_dir": "", "bind_ip": "", "volume": -1,
+        "data_dir": "", "bind_ip": "", "peer_ip": "", "volume": -1,
     }.items()}
     folder = Path(params["data_dir"]) / "run"
     last_stamp = -1

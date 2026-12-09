@@ -13,6 +13,7 @@ func newSyncCmd() *cobra.Command {
 		config     string
 		soundIDs   string
 		bind       string
+		peer       string
 		wait       time.Duration
 		heartbeat  time.Duration
 		timeout    time.Duration
@@ -50,6 +51,7 @@ func newSyncCmd() *cobra.Command {
 				ConfigPath:        config,
 				SoundIDsPath:      soundIDs,
 				BindIP:            bind,
+				PeerIP:            peer,
 				Heartbeat:         heartbeat,
 				RPCTimeout:        timeout,
 				Volume:            volume,
@@ -64,6 +66,7 @@ func newSyncCmd() *cobra.Command {
 	cmd.Flags().StringVar(&config, "config", defaultConfigPath, "path to sounds_*.yaml")
 	cmd.Flags().StringVar(&soundIDs, "sound-ids", defaultSoundIDsPath, "path to the shared definition (sound_service.json)")
 	cmd.Flags().StringVar(&bind, "bind", "0.0.0.0", "local IP to bind for discovery")
+	cmd.Flags().StringVar(&peer, "peer-ip", "", "remote IPv4 firmware address for all sync operations")
 	cmd.Flags().DurationVar(&wait, "wait", 30*time.Second, "how long to wait for the FileService (a service advertises only every 10 s once the LL has been up for a minute)")
 	cmd.Flags().DurationVar(&heartbeat, "heartbeat", 10*time.Second, "heartbeat interval (bump for slow flash writes)")
 	cmd.Flags().DurationVar(&timeout, "timeout", 8*time.Second, "per-RPC timeout")

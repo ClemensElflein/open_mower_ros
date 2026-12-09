@@ -98,7 +98,7 @@ def native_health(data_dir, include_journal=False):
 def sound_health(root, config, now):
     hardware = config.get('hardware', {})
     profile = hardware.get('profile') if isinstance(hardware, dict) else None
-    if profile != 'v2' and (profile != 'simulation' or hardware.get('simulation_firmware', 'v2') != 'v2'):
+    if profile != 'v2':
         return None
     sound = config
     for key in ('parameters', 'll', 'services', 'sound'):

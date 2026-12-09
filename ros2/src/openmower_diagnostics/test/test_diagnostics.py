@@ -301,6 +301,7 @@ def test_v2_sound_health_is_local_and_profile_scoped(tmp_path):
     assert set(faults) == {"SOUND_VOLUME_UNCONFIRMED", "SOUND_CLIPS_UNAVAILABLE"}
     assert faults["SOUND_CLIPS_UNAVAILABLE"]["observed"] == {"missing_clips": 2}
     assert status["first_failure"] != "SOUND_CLIPS_UNAVAILABLE"
-    enabled["hardware"]["profile"] = "v1"
-    config.write_text(yaml.safe_dump(enabled))
-    assert not any(fault["source"] == "sound_sync" for fault in assess(config, data, now=now)["faults"])
+    for profile in ("v1", "simulation"):
+        enabled["hardware"]["profile"] = profile
+        config.write_text(yaml.safe_dump(enabled))
+        assert not any(fault["source"] == "sound_sync" for fault in assess(config, data, now=now)["faults"])

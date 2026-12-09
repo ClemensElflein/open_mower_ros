@@ -40,6 +40,7 @@ func busyRetry[T any](call func() (T, error)) (T, error) {
 func DialFileService(ctx context.Context, opts Options) (*fileservice.Client, error) {
 	fs, err := fileservice.Dial(ctx, xbot.Options{
 		BindIP:      opts.BindIP,
+		PeerIP:      opts.PeerIP,
 		Heartbeat:   opts.Heartbeat,
 		CallTimeout: opts.RPCTimeout,
 	})
@@ -53,7 +54,7 @@ func DialFileService(ctx context.Context, opts Options) (*fileservice.Client, er
 }
 
 // Storage reports the LittleFS usage of the low level, i.e. how much room an upload
-// still has. Only BindIP, Heartbeat and RPCTimeout from opts are used; the wait is
+// still has. Only BindIP, PeerIP, Heartbeat and RPCTimeout from opts are used; the wait is
 // the caller's context.
 func Storage(ctx context.Context, opts Options) (FileStats, error) {
 	fs, err := DialFileService(ctx, opts)

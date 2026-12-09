@@ -19,6 +19,7 @@ type Options struct {
 	ConfigPath   string
 	SoundIDsPath string
 	BindIP       string
+	PeerIP       string
 	Heartbeat    time.Duration
 	RPCTimeout   time.Duration
 	Volume       int // master volume 0..100; < 0 leaves the firmware value unchanged
@@ -128,7 +129,7 @@ func Sync(ctx context.Context, opts Options) error {
 	// are one-way messages.
 	soundTimeout := soundCheckTimeout(opts)
 	soundCtx, cancel := context.WithTimeout(ctx, soundTimeout)
-	ss, err := soundservice.Dial(soundCtx, xbot.Options{NoClaim: true, BindIP: opts.BindIP})
+	ss, err := soundservice.Dial(soundCtx, xbot.Options{NoClaim: true, BindIP: opts.BindIP, PeerIP: opts.PeerIP})
 	cancel()
 	if err != nil {
 		// A cancelled/deadline-exceeded parent context is an abort, not "no sound
@@ -250,7 +251,7 @@ func applyDefinitions(ctx context.Context, encoded []byte, opts Options, ss *sou
 	}
 
 	reconnectCtx, cancel := context.WithTimeout(ctx, reconnectTimeout(opts))
-	ss, err := soundservice.Dial(reconnectCtx, xbot.Options{NoClaim: true, BindIP: opts.BindIP})
+	ss, err := soundservice.Dial(reconnectCtx, xbot.Options{NoClaim: true, BindIP: opts.BindIP, PeerIP: opts.PeerIP})
 	cancel()
 	if err != nil {
 		slog.Warn("could not reconnect after the restart — master volume not sent", "error", err)
