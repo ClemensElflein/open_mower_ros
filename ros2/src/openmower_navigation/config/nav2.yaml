@@ -42,7 +42,6 @@ controller_server:
       reject_unit_path: true
     FollowPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-      desired_linear_vel: 0.30
       max_linear_vel: 0.30
       lookahead_dist: 0.25
       min_lookahead_dist: 0.15
@@ -58,7 +57,6 @@ controller_server:
       inflation_cost_scaling_factor: 4.0
     DockPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-      desired_linear_vel: 0.12
       max_linear_vel: 0.12
       min_approach_linear_velocity: 0.035
       lookahead_dist: 0.17
@@ -144,8 +142,6 @@ behavior_server:
 
 bt_navigator:
   ros__parameters:
-    # Allow DDS discovery when the controller and BT client start together.
-    wait_for_service_timeout: 8000
     global_frame: map
     robot_base_frame: base_link
     odom_topic: odom

@@ -57,6 +57,8 @@ ros2 launch openmower_navigation navigation.launch.py
 
 The default footprint models the simulation chassis. Supply the measured polygon around `base_link` using `footprint` and set the coverage broker's `minimum_clearance_radius` to the corresponding padded radius. `params_file` selects a full Nav2 parameter overlay. The launch provides the standard `navigate_to_pose`, `follow_path`, `dock_robot` and `undock_robot` actions and publishes stamped twists on `cmd_vel_topic`, which defaults to `cmd_vel`. The mission arbitrates these commands and grants hardware drive and blade permits. Localization supplies `map → odom → base_link` and the `odom_topic` input.
 
+Nav2's servers and lifecycle manager share one component container. Each component has an isolated executor. The startup gate waits for a map, fresh odometry and the base transform, then requests lifecycle startup once. Use `autostart:=false` for externally managed lifecycle transitions.
+
 `FollowPath` is the regular controller ID. `DockPath` allows slow reverse motion for the mission's direct docking and undocking paths. The `cut_goal_checker` goal checker uses a 2.5 cm XY tolerance. Transit uses `general_goal_checker`. The docking plugin uses fresh contact and charging observations as separate signals. The default profile waits for feedback that charging has stopped before native Nav2 undocking. The direct mission path handles model-specific undocking geometry. Hardware calibration and stopping tolerances still need commissioning for each model.
 
 The source checkout includes a kinematic smoke test. Run `test/run_smoke.sh` from this package directory after sourcing the built workspace. Run `test/run_smoke.sh example` to exercise the provider swap.

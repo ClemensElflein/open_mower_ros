@@ -9,7 +9,10 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point32, PoseStamped, TransformStamped, TwistStamped
 from lifecycle_msgs.srv import GetState
-from nav2_msgs.action import DockRobot, FollowPath, NavigateToPose
+from nav2_msgs.action import (
+    BackUp, ComputePathThroughPoses, ComputePathToPose, DockRobot, DriveOnHeading,
+    FollowPath, NavigateToPose, UndockRobot,
+)
 from nav_msgs.msg import Odometry, Path
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import HardwareStatus
@@ -21,6 +24,16 @@ from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
 HOLE = [(7.0, 4.0), (9.0, 4.0), (9.0, 6.0), (7.0, 6.0)]
+NAVIGATION_ACTIONS = {
+    'compute_path_to_pose': ComputePathToPose,
+    'compute_path_through_poses': ComputePathThroughPoses,
+    'follow_path': FollowPath,
+    'backup': BackUp,
+    'drive_on_heading': DriveOnHeading,
+    'navigate_to_pose': NavigateToPose,
+    'dock_robot': DockRobot,
+    'undock_robot': UndockRobot,
+}
 
 
 def area(identifier, kind, ring):
@@ -197,7 +210,7 @@ def smoke(node, provider, coverage_only=False):
         return
 
     deadline = time.monotonic() + 30.0
-    for name in ('planner_server', 'controller_server', 'bt_navigator', 'docking_server'):
+    for name in ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server'):
         while True:
             state = node.call(GetState, f'{name}/get_state', GetState.Request()).current_state
             if state.label == 'active':
@@ -205,6 +218,17 @@ def smoke(node, provider, coverage_only=False):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f'{name} still in lifecycle state {state.label}')
             rclpy.spin_once(node, timeout_sec=0.1)
+
+    clients = {name: ActionClient(node, kind, name) for name, kind in NAVIGATION_ACTIONS.items()}
+    try:
+        while missing := [name for name, client in clients.items() if not client.server_is_ready()]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Navigation actions undiscovered: {missing}')
+            rclpy.spin_once(node, timeout_sec=0.1)
+    finally:
+        for client in clients.values():
+            client.destroy()
+    print(f'Discovered all {len(NAVIGATION_ACTIONS)} Nav2 action servers', flush=True)
 
     node.action(NavigateToPose, 'navigate_to_pose', NavigateToPose.Goal(pose=node.pose(3.0, 2.0)))
     indices = []
