@@ -190,6 +190,18 @@ void gps_pvt_startup_phase() {
   require(!decoder.consume(pvt(200), now + 100ms), "single future outlier escaped clock qualification");
   const auto ordinary = decoder.consume(pvt(100), now + 110ms);
   require(ordinary && ordinary->captured == now + 100ms, "future outlier altered the next genuine timestamp");
+  require(decoder.consume(pvt(200), now + 200ms).has_value(), "second ordinary fix did not establish the phase");
+  require(!decoder.consume(pvt(400), now + 300ms), "first future epoch passed an established phase");
+  require(!decoder.consume(pvt(500), now + 400ms), "a future epoch pair moved an established phase");
+  const auto after_outliers = decoder.consume(pvt(300), now + 410ms);
+  require(after_outliers && after_outliers->captured <= now + 301ms, "future pairs displaced the true capture time");
+
+  decoder.reset();
+  require(decoder.consume(pvt(0), now + 85ms).has_value(), "delayed first frame was lost before a quiet gap");
+  require(!decoder.consume(pvt(100), now + 101ms), "one pre-gap observation moved the phase");
+  require(!decoder.consume(pvt(6000), now + 6001ms), "an expired early observation confirmed a phase adjustment");
+  const auto after_gap = decoder.consume(pvt(6100), now + 6101ms);
+  require(after_gap && after_gap->captured == now + 6101ms, "quiet gap prevented startup phase correction");
 }
 
 void command_ages() {

@@ -75,7 +75,7 @@ std::optional<Clock::time_point> GpsFrames::ReceiverClock::project(uint32_t valu
   if (!newer(value, period)) return std::nullopt;
   if (!epoch) {
     epoch = value;
-    first_received = projected = now;
+    projected = now;
     return now;
   }
   const auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(*epoch_delta(value, *epoch, period)));
@@ -86,17 +86,21 @@ std::optional<Clock::time_point> GpsFrames::ReceiverClock::project(uint32_t valu
   if (now - capture > 350ms) return std::nullopt;
   const auto advance = capture - now;
   if (advance > 35ms + drift) {
-    // The first read may itself have waited in the serial queue. During
-    // startup, two advancing epochs in separate reads must corroborate a
-    // bounded earlier phase. A single future jump cannot change the clock.
-    if (advance > 350ms || now - first_received > 3s) return std::nullopt;
-    if (!early || !epoch_delta(value, early->epoch, period) ||
-        std::chrono::abs(advance - early->advance) > 20ms) {
+    // The first read may itself have waited in the serial queue. Before
+    // the phase is established, two advancing epochs in separate reads
+    // can corroborate an earlier phase. A future jump cannot change a
+    // reference already confirmed by timely receiver updates.
+    if (phase_established || advance > 350ms) return std::nullopt;
+    if (!early || now - early->received > 1500ms || std::chrono::abs(advance - early->advance) > 20ms) {
       early = EarlyPhase{value, now, advance};
       return std::nullopt;
     }
-    if (now - early->received < 20ms) return std::nullopt;
+    if (!epoch_delta(value, early->epoch, period) || now - early->received < 20ms) return std::nullopt;
     capture -= std::max(advance, early->advance);
+    phase_established = true;
+  } else if (!phase_established && std::chrono::abs(advance) <= 35ms) {
+    if (!ordinary) ordinary = now;
+    else if (now - *ordinary >= 20ms) phase_established = true;
   }
   early.reset();
   epoch = value;

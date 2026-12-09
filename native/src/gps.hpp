@@ -37,8 +37,10 @@ class GpsFrames {
       Clock::duration advance;
     };
     std::optional<uint32_t> epoch;
-    Clock::time_point first_received{}, projected{};
+    Clock::time_point projected{};
+    std::optional<Clock::time_point> ordinary;
     std::optional<EarlyPhase> early;
+    bool phase_established{};
   };
   std::optional<Fix> ubx(Bytes frame) const;
   std::optional<Fix> nmea(const std::string& line, Clock::time_point now);
