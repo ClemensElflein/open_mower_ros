@@ -73,6 +73,10 @@ std::string message_for(std::string_view code) {
   if (code == "MANUAL_MOWING_DOCKED") return "Leave the charging station before starting manual mowing.";
   if (code == "MANUAL_MOWING_HOLD") return "Clear the manual mowing hold before starting or resuming.";
   if (code == "MOWER_DISABLED") return "Mowing is disabled. A blade-off navigation test is available when ready.";
+  if (code == "BLADE_DIRECTION_WAIT_TIMEOUT") return "Inspect the blade controller's direction guard.";
+  if (code == "BLADE_SPINUP_FEEDBACK_UNAVAILABLE") return "Restore fresh measured blade feedback before starting.";
+  if (code == "BLADE_SPINUP_TIMEOUT") return "The blade did not reach the configured measured RPM.";
+  if (code == "BLADE_REST_UNCONFIRMED") return "Wait for the hardware to confirm the blade has stopped.";
   if (code == "BLADE_CONFIRMATION_UNAVAILABLE")
     return "Restore measured blade feedback or run a blade-off navigation test.";
   if (code == "RESTART_AREA_REQUIRED") return "Review the changed map or plan and explicitly restart the area.";
@@ -532,7 +536,7 @@ bool MissionNode::pose_fresh() const {
 bool MissionNode::blade_running() const {
   return hardware_fresh() && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
          hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm) &&
-         std::abs(hardware_->blade_rpm) >= spinup_rpm_;
+         std::abs(hardware_->blade_rpm) >= spinup_rpm_ && hardware_->fault_code != "HARDWARE_BLADE_DIRECTION_WAIT";
 }
 
 bool MissionNode::blade_stopped() const {
@@ -545,6 +549,47 @@ bool MissionNode::blade_off_motion_ready() const {
   const bool measured = hardware_fresh() && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
                         hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm);
   return !measured || blade_stopped();
+}
+
+bool MissionNode::blade_spinup_status_is_current() const {
+  return blade_spinup_ && blade_spinup_->first_permit_stamp && hardware_fresh() &&
+         hardware_->session_id == blade_spinup_->session && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
+         hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm) &&
+         hardware_received_ > blade_spinup_->first_permit &&
+         rclcpp::Time(hardware_->header.stamp) > *blade_spinup_->first_permit_stamp;
+}
+
+bool MissionNode::blade_direction_waiting() const {
+  return blade_spinup_status_is_current() && hardware_->fault_code == "HARDWARE_BLADE_DIRECTION_WAIT";
+}
+
+bool MissionNode::blade_spinup_confirmed() const {
+  return blade_spinup_status_is_current() && !blade_direction_waiting() && !wait_for_blade_stop_ &&
+         (!blade_reverse_ || hardware_->blade_reversible) && blade_running();
+}
+
+std::string_view MissionNode::blade_spinup_fault() {
+  const auto current = Clock::now();
+  auto& startup = *blade_spinup_;
+  const bool waiting = blade_direction_waiting();
+  startup.direction_wait_observed |= waiting;
+  // The V2 watchdog horizon is 14 seconds. Allow delivery of a later
+  // fresh RPM sample without extending an already started powered interval.
+  if (startup.powered == Clock::time_point{} && startup.direction_wait_observed && current - startup.started >= 16s) {
+    return "BLADE_DIRECTION_WAIT_TIMEOUT";
+  }
+  if (startup.powered == Clock::time_point{} && !waiting && blade_spinup_status_is_current() && !wait_for_blade_stop_ &&
+      (!blade_reverse_ || hardware_->blade_reversible)) {
+    startup.powered = current;
+  }
+  if (startup.powered != Clock::time_point{}) {
+    const auto powered_seconds = std::chrono::duration<double>(current - startup.powered).count();
+    return powered_seconds >= spinup_seconds_ ? "BLADE_SPINUP_TIMEOUT" : "";
+  }
+  if (waiting) return "";
+  const auto waiting_seconds = std::chrono::duration<double>(current - startup.started).count();
+  if (waiting_seconds < spinup_seconds_) return "";
+  return wait_for_blade_stop_ ? "BLADE_REST_UNCONFIRMED" : "BLADE_SPINUP_FEEDBACK_UNAVAILABLE";
 }
 
 void MissionNode::choose_blade_direction(bool new_job, bool manual) {
@@ -660,7 +705,8 @@ void MissionNode::publish_outputs(bool inhibit) {
     const bool manual_blade = blade_direction_ok && manual && manual_mowing_ && c.manual_input && !c.dock_contact &&
                               c.position_ready && c.heading_ready && c.mower_enabled && c.blade_feedback &&
                               !c.rain_hold && !c.power_hold && (!manual_blade_confirmed_ || blade_running());
-    if (manual && c.manual_input && (manual_mowing_ ? manual_blade && blade_running() : blade_off_motion_ready())) {
+    if (manual && c.manual_input &&
+        (manual_mowing_ ? manual_blade && manual_blade_confirmed_ && blade_running() : blade_off_motion_ready())) {
       output.enable_drive = true;
       output.twist = manual_velocity_->twist;
     } else if (navigation && nav_velocity_ && fresh(nav_velocity_->header.stamp, nav_received_, 0.2)) {
@@ -684,6 +730,10 @@ void MissionNode::publish_outputs(bool inhibit) {
       if (!persist()) return;
     }
     blade_stop_after_.reset();
+    if (blade_spinup_ && !blade_spinup_->first_permit_stamp) {
+      blade_spinup_->first_permit = Clock::now();
+      blade_spinup_->first_permit_stamp = rclcpp::Time(output.header.stamp);
+    }
     output.reverse_blade = blade_reverse_;
     last_powered_blade_direction_ = blade_reverse_;
   } else if (storage_ok_) {
@@ -709,10 +759,15 @@ void MissionNode::publish_outputs(bool inhibit) {
 void MissionNode::stop_manual_mowing(std::string code) {
   if (!manual_mowing_) return;
   manual_mowing_ = manual_blade_confirmed_ = false;
+  blade_spinup_.reset();
   manual_velocity_.reset();
   if (recording_) recording_->neutral_seen = false;
   publish_outputs(true);
-  transition_to(state_, std::move(code), "Issue a separate command to start manual mowing again.");
+  const auto detail = code == "BLADE_DIRECTION_WAIT_TIMEOUT" || code == "BLADE_SPINUP_FEEDBACK_UNAVAILABLE" ||
+                              code == "BLADE_SPINUP_TIMEOUT" || code == "BLADE_REST_UNCONFIRMED"
+                          ? message_for(code)
+                          : "Issue a separate command to start manual mowing again.";
+  transition_to(state_, std::move(code), detail);
 }
 
 void MissionNode::publish_dock_reference() {
@@ -767,6 +822,8 @@ MissionNode::Snapshot MissionNode::snapshot() const {
     result.substate = "AcknowledgementPending";
   else if (is_navigation_state(state_) && state_ != State::Cutting && !blade_off_motion_ready())
     result.substate = "WaitingForBladeRest";
+  else if (blade_direction_waiting())
+    result.substate = "WaitingForBladeDirection";
   else if (state_ == State::Recording && manual_mowing_)
     result.substate = manual_blade_confirmed_ ? "ManualMowing" : "ManualMowingSpinUp";
   else if (state_ == State::Recording && recording_)
@@ -837,6 +894,8 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
     if (next == State::Paused || next == State::Emergency || next == State::Ready || next == State::Recording)
       redocking_ = false;
     if (next != State::Recording) manual_mowing_ = manual_blade_confirmed_ = false;
+    blade_spinup_.reset();
+    if (next == State::SpinUp) blade_spinup_.emplace(BladeSpinUp{hardware_->session_id, entered_, {}, {}, {}, false});
     if (next != State::DockApproach) dock_contact_since_ = {};
     if (next == State::Planning || next == State::Paused || next == State::Ready || next == State::Emergency ||
         next == State::SpinUp || next == State::Transfer || next == State::NavigationTest) {
@@ -1407,7 +1466,7 @@ void MissionNode::command(Command action, const std::string& argument) {
       choose_blade_direction(false, true);
       manual_mowing_ = true;
       manual_blade_confirmed_ = false;
-      manual_mowing_started_ = Clock::now();
+      blade_spinup_.emplace(BladeSpinUp{hardware_->session_id, Clock::now(), {}, {}, {}, false});
       transition_to(state_, "MANUAL_MOWING_AUTHORIZED", {});
       return;
     case Command::StopManualMowing: stop_manual_mowing("MANUAL_MOWING_STOPPED"); return;

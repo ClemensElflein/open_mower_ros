@@ -200,7 +200,7 @@ class Fixture(Node):
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
                                   drive_ready=True, blade_feedback_valid=self.feedback_available,
                                   blade_reversible=self.blade_reversible,
-                                  blade_rpm=self.measured_blade_rpm(active),
+                                  blade_rpm=self.measured_blade_rpm(active), fault_code=self.measured_hardware_fault(),
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
         if self.publish_hardware:
@@ -210,6 +210,9 @@ class Fixture(Node):
 
     def measured_blade_rpm(self, active):
         return (-950.0 if self.output.reverse_blade else 950.0) if active and self.output.enable_blade else 0.0
+
+    def measured_hardware_fault(self):
+        return ""
 
     def get_map(self, _request, reply):
         reply.success = True

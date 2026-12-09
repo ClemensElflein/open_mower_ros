@@ -91,6 +91,15 @@ class MissionNode final : public rclcpp::Node {
     Clock::time_point received;
   };
 
+  struct BladeSpinUp {
+    std::string session;
+    Clock::time_point started;
+    Clock::time_point first_permit{};
+    std::optional<rclcpp::Time> first_permit_stamp;
+    Clock::time_point powered{};
+    bool direction_wait_observed{false};
+  };
+
   struct PendingSkip {
     bool area;
     Clock::time_point check_map_after{};
@@ -116,6 +125,10 @@ class MissionNode final : public rclcpp::Node {
   bool blade_running() const;
   bool blade_stopped() const;
   bool blade_off_motion_ready() const;
+  bool blade_spinup_status_is_current() const;
+  bool blade_direction_waiting() const;
+  bool blade_spinup_confirmed() const;
+  std::string_view blade_spinup_fault();
   void choose_blade_direction(bool new_job, bool manual);
   void publish_outputs(bool inhibit = false);
   void stop_manual_mowing(std::string code);
@@ -252,7 +265,7 @@ class MissionNode final : public rclcpp::Node {
   bool outline_approach_active_{false};
   bool outline_approach_applied_{false};
   bool manual_blade_confirmed_{false};
-  Clock::time_point manual_mowing_started_{};
+  std::optional<BladeSpinUp> blade_spinup_;
   bool reverse_undock_{true};
   bool perimeter_undock_{false};
   int perimeter_signal_{};

@@ -124,16 +124,21 @@ void MissionNode::tick() {
     const auto current_conditions = conditions();
     if (!current_conditions.manual_input) {
       stop_manual_mowing("MANUAL_INPUT_EXPIRED");
+    } else if (!manual_blade_confirmed_ && !current_conditions.blade_feedback) {
+      stop_manual_mowing("BLADE_SPINUP_FEEDBACK_UNAVAILABLE");
     } else if (!current_conditions.hardware_fresh || !current_conditions.emergency_clear ||
                !current_conditions.mower_enabled || !current_conditions.blade_feedback ||
                !current_conditions.drive_ready || !current_conditions.position_ready ||
                !current_conditions.heading_ready || current_conditions.dock_contact || current_conditions.rain_hold ||
                current_conditions.power_hold || (manual_blade_confirmed_ && !blade_running())) {
       stop_manual_mowing("MANUAL_MOWING_INTERLOCK");
-    } else if (blade_running()) {
-      manual_blade_confirmed_ = true;
-    } else if (current - manual_mowing_started_ > seconds(spinup_seconds_)) {
-      stop_manual_mowing("BLADE_SPINUP_TIMEOUT");
+    } else if (!manual_blade_confirmed_) {
+      if (const auto fault = blade_spinup_fault(); !fault.empty()) {
+        stop_manual_mowing(std::string(fault));
+      } else if (blade_spinup_confirmed()) {
+        manual_blade_confirmed_ = true;
+        blade_spinup_.reset();
+      }
     }
   }
 
@@ -290,10 +295,12 @@ void MissionNode::tick_run() {
     case State::RecoveryBackup:
     case State::RecoveryForward: start_recovery_motion(); break;
     case State::SpinUp:
-      if (!wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible) && blade_running()) {
+      if (const auto fault = blade_spinup_fault(); !fault.empty()) {
+        pause(std::string(fault), fault == "BLADE_DIRECTION_WAIT_TIMEOUT"
+                                      ? "The hardware controller did not release its blade direction guard."
+                                      : "The blade did not reach the configured measured RPM with fresh feedback.");
+      } else if (blade_spinup_confirmed()) {
         advance(Event::BladeReady, "BLADE_CONFIRMED", {});
-      } else if (Clock::now() - entered_ > seconds(spinup_seconds_)) {
-        pause("BLADE_SPINUP_TIMEOUT", "The blade did not reach the configured measured RPM.");
       }
       break;
     case State::Cutting:
