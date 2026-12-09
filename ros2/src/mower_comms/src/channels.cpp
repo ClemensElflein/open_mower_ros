@@ -636,9 +636,9 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     const bool finite_accuracy = std::isfinite(horizontal_) && std::isfinite(vertical_) && horizontal_ > 0 && vertical_ > 0;
     const bool fixed = quality_ == "FIX";
     const bool known_fix = fixed || quality_ == "FLOAT" || quality_ == "SINGLE";
-    // A V2 UBX peer may omit FixType for an ordinary fix used to bootstrap
-    // NTRIP. An NMEA position needs its reported quality before generating GGA.
-    const bool provisional = config_.profile == "v2" && !config_.gps_nmea && quality_.empty() && finite_accuracy;
+    // The V2 service omits FixType on ordinary standalone positions in both
+    // protocols. A current position can bootstrap a caster before RTK exists.
+    const bool provisional = config_.profile == "v2" && quality_.empty() && finite_accuracy;
     live_gga(finite_position && (known_fix || provisional), fixed ? 4 : quality_ == "FLOAT" ? 5 : 1);
     if (config_.gps_absolute || config_.profile == "v1") {
       sensor_msgs::msg::NavSatFix msg;

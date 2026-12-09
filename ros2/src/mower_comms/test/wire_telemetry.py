@@ -44,7 +44,7 @@ def args(parameters):
     return ["--ros-args"] + [part for key, value in parameters.items() for part in ("-p", f"{key}:={value}")]
 
 
-def caster_line(listening, received):
+def caster_line(listening, received, release):
     with listening.accept()[0] as connection:
         connection.settimeout(20)
         request = b""
@@ -61,6 +61,10 @@ def caster_line(listening, received):
                 return
             line += chunk
         received.append(line.split(b"\r\n", 1)[0].decode("ascii"))
+        if release.wait(timeout=15):
+            # Valid minimal RTCM frame used by the pinned NTRIP client's wire tests.
+            connection.sendall(bytes.fromhex("d3 00 00 47 ea 4b"))
+            time.sleep(0.25)
 
 
 def position(sentence):
@@ -103,12 +107,14 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
             HardwareTelemetry, "hardware/telemetry", telemetry.append,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
-        if not absolute or nmea:
+        cold_start = not absolute or nmea
+        corrections = threading.Event()
+        if cold_start:
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             listener.settimeout(20)
-            threading.Thread(target=caster_line, args=(listener, uplink), daemon=True).start()
+            threading.Thread(target=caster_line, args=(listener, uplink, corrections), daemon=True).start()
             ntrip_parameters = {
                 "host": "127.0.0.1", "port": listener.getsockname()[1], "mountpoint": "fixture",
                 "gga_send_interval_sec": 1.0, "send_initial_gga": "true",
@@ -118,7 +124,8 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
             child(stack, reference + args({"datum_set": "true", "datum_lat": 50.0, "datum_long": 9.0,
                                            "local_cartesian": str(not absolute).lower()}),
                   path / f"{profile}-localization.log")
-        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4}),
+        firmware = child(stack, wire + args({"dock_x": 50.0, "dock_y": 12.0, "dock_yaw": 0.4,
+                                            "gps_requires_rtcm": str(cold_start).lower()}),
                          path / f"{profile}-firmware.log")
         supervisor = child(stack, comms + args({
             "profile": "v2", "gps_absolute": str(absolute).lower(), "gps_datum_set": "true",
@@ -146,6 +153,18 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
         assert msg.mower_esc.running_valid and not msg.mower_esc.running and msg.mower_esc.rpm == 0.0
         assert msg.charger.battery_voltage > 0 and math.isnan(msg.charger.charger_input_current)
         assert not msg.bms.available and math.isnan(msg.bms.voltage)
+        if cold_start:
+            await_wire(lambda: bool(uplink))
+            assert uplink[0].split(",")[6] == "1", "Caster must receive the ordinary fix before sending RTCM"
+            if absolute:
+                await_wire(lambda: fixes and fixes[-1].status.status == NavSatStatus.STATUS_NO_FIX)
+            else:
+                await_wire(lambda: local and local[-1].pose.covariance[0] < 0)
+            if nmea:
+                await_wire(lambda: localization and not localization[-1].position_valid)
+            corrections.set()
+            await_wire(lambda: (fixes and fixes[-1].status.status == NavSatStatus.STATUS_GBAS_FIX) if absolute
+                       else (local and local[-1].pose.covariance[0] > 0))
         if nmea:
             await_wire(lambda: bool(uplink and localization and localization[-1].position_valid))
             if absolute:

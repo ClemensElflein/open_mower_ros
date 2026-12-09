@@ -170,30 +170,36 @@ class Gyro : public ImuServiceBase {
 };
 class Gps : public GpsServiceBase {
  public:
-  explicit Gps(Plant& plant) : GpsServiceBase(ids::GPS), plant_(plant) {}
+  Gps(Plant& plant, bool require_rtcm)
+      : GpsServiceBase(ids::GPS), plant_(plant), corrected_(!require_rtcm) {}
 
  private:
+  void OnRTCMChanged(const uint8_t* data, uint32_t length) override {
+    if (length >= 3 && data[0] == 0xd3) corrected_ = true;
+  }
   void tick() {
     const auto s = plant_.snapshot();
     if (!s.live) return;
     const bool nmea = Protocol.valid && Protocol.value == ProtocolType::NMEA;
-    const std::string_view quality = s.gps ? "FIX" : (nmea ? "NONE" : "FLOAT");
+    const bool fixed = s.gps && corrected_;
+    const std::string_view quality = !s.gps ? (nmea ? "NONE" : "FLOAT") : fixed ? "FIX" : "";
     double xyz[3]{s.x, s.y, 0.};
     const double cos_yaw = std::cos(s.yaw), sin_yaw = std::sin(s.yaw);
     double v[3]{s.motion.forward * cos_yaw - s.motion.lateral * sin_yaw,
                 s.motion.forward * sin_yaw + s.motion.lateral * cos_yaw, 0.};
     // Simulates a receiver with an absolute heading measurement. Vehicle heading is wire-format ENU radians.
-    double heading[3]{s.yaw, 0.03, s.gps ? 1. : 0.};
+    double heading[3]{s.yaw, 0.03, fixed ? 1. : 0.};
     StartTransaction();
-    SendFixType(quality.data(), quality.size());
-    SendPositionHorizontalAccuracy(s.gps ? 0.02 : 1.);
-    SendPositionVerticalAccuracy(s.gps ? 0.03 : 1.);
+    if (!quality.empty()) SendFixType(quality.data(), quality.size());
+    SendPositionHorizontalAccuracy(fixed ? 0.02 : 1.);
+    SendPositionVerticalAccuracy(fixed ? 0.03 : 1.);
     SendPosition(xyz, 3);
     SendMotionVectorENU(v, 3);
     if (!nmea) SendVehicleHeadingAndAccuracy(heading, 3);
     CommitTransaction();
   }
   Plant& plant_;
+  std::atomic<bool> corrected_;
   ManagedSchedule schedule_{scheduler_, IsRunning(), 100'000, XBOT_FUNCTION_FOR_METHOD(Gps, &Gps::tick, this)};
 };
 }  // namespace
@@ -217,7 +223,7 @@ int main(int argc, char** argv) {
   Blade blade(plant);
   Power power(plant);
   Gyro gyro(plant);
-  Gps gps(plant);
+  Gps gps(plant, node->declare_parameter("gps_requires_rtcm", false));
   HighLevelServiceBase panel(ids::HIGH_LEVEL);
   meta.start();
   emergency.start();
