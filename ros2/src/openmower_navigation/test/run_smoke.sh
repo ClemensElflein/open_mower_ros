@@ -15,7 +15,17 @@ echo "ROS smoke logs are in $run_dir"
 cd "$run_dir"
 pids=()
 cleanup() {
+    local pid running deadline=$((SECONDS + 10))
     for pid in "${pids[@]}"; do kill -INT -- "-$pid" 2>/dev/null || true; done
+    while ((SECONDS < deadline)); do
+        running=false
+        for pid in "${pids[@]}"; do
+            if kill -0 -- "-$pid" 2>/dev/null; then running=true; fi
+        done
+        if [[ $running == false ]]; then break; fi
+        sleep 0.1
+    done
+    for pid in "${pids[@]}"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
     wait || true
 }
 trap cleanup EXIT

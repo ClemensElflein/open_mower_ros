@@ -15,12 +15,13 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point32, PoseStamped, TransformStamped, TwistStamped
-from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState, GetState
+from lifecycle_msgs.msg import State
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import (
     BackUp, ComputePathThroughPoses, ComputePathToPose, DockRobot, DriveOnHeading,
     FollowPath, NavigateToPose, UndockRobot,
 )
+from nav2_msgs.srv import ManageLifecycleNodes
 from nav_msgs.msg import Odometry, Path
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import HardwareStatus
@@ -34,6 +35,7 @@ from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
 HOLE = [(7.0, 4.0), (9.0, 4.0), (9.0, 6.0), (7.0, 6.0)]
 STOCK_FOOTPRINT = [[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]
+NAVIGATION_NODES = ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server')
 NAVIGATION_ACTIONS = {
     'compute_path_to_pose': ComputePathToPose,
     'compute_path_through_poses': ComputePathThroughPoses,
@@ -204,10 +206,12 @@ def verify_namespaced_costmaps(node):
                    f'footprint:={json.dumps(footprint)}']
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        configure = ChangeState.Request(transition=Transition(id=Transition.TRANSITION_CONFIGURE))
-        for name in ('planner_server', 'controller_server'):
-            assert node.call(ChangeState, f'{namespace}/{name}/change_state', configure).success, name
+        manager = f'{namespace}/lifecycle_manager_navigation/manage_nodes'
+        assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
+            command=ManageLifecycleNodes.Request.CONFIGURE)).success
         assert_costmaps(node, namespace, footprint, padding, inflation)
+        assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
+            command=ManageLifecycleNodes.Request.CLEANUP)).success
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGINT)
@@ -269,7 +273,7 @@ def smoke(node, provider, coverage_only=False):
         return
 
     deadline = time.monotonic() + 30.0
-    for name in ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server'):
+    for name in NAVIGATION_NODES:
         while True:
             state = node.call(GetState, f'{name}/get_state', GetState.Request()).current_state
             if state.label == 'active':
@@ -304,6 +308,13 @@ def smoke(node, provider, coverage_only=False):
     docked = node.action(DockRobot, 'dock_robot', dock)
     assert docked.success and node.x >= 4.52
     print(f'Nav2 transit, FollowPath indices and charging completed at ({node.x:.2f}, {node.y:.2f})', flush=True)
+    shutdown = node.call(ManageLifecycleNodes, 'lifecycle_manager_navigation/manage_nodes',
+                         ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN))
+    assert shutdown.success, shutdown
+    for name in NAVIGATION_NODES:
+        state = node.call(GetState, f'{name}/get_state', GetState.Request()).current_state
+        assert state.id == State.PRIMARY_STATE_FINALIZED, (name, state)
+    print('Nav2 lifecycle shutdown finalized all five servers', flush=True)
     verify_namespaced_costmaps(node)
 
 
