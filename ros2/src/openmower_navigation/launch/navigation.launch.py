@@ -51,7 +51,9 @@ def generate_launch_description():
             name='navigation_container', namespace='', package='rclcpp_components',
             executable='component_container',
             arguments=['--isolated', '--executor-type', 'single-threaded'],
-            composable_node_descriptions=nodes, output='screen'),
+            # Nav2 constructs the local/global costmap child nodes itself. They read the
+            # full file from process arguments, outside their parent's component parameters.
+            parameters=[parameters], composable_node_descriptions=nodes, output='screen'),
     ]
     actions.append(Node(package='openmower_navigation', executable='activate_navigation',
                         condition=IfCondition(autostart), output='screen', parameters=[{
