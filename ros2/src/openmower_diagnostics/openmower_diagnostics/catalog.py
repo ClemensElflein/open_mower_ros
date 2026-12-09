@@ -127,6 +127,9 @@ _register("CHECKPOINT_UNAVAILABLE COMMAND_RECEIPT_UNAVAILABLE HARDWARE_EMERGENCY
 _register("BROKER_UNAVAILABLE", "operator", "The app's MQTT broker is disconnected.", "app and automation",
           "Check broker power, connectivity and the configured credentials.",
           "The gateway reconnects and publishes current mower status.")
+_register("GATEWAY_STATUS_STALE", "waiting", "The mower has stopped receiving status from the app gateway.",
+          "app and automation", "Check that the MQTT gateway process is running and its ROS connection is healthy.",
+          "The gateway reports fresh broker status.")
 _register("MISSION_STATUS_STALE", "waiting", "The mission controller has supplied no recent status.", "mission commands",
           "Check the mission controller and ROS services.", "Fresh mission status is available.")
 _register("MISSION_RESTARTED OPERATOR_PAUSE", "waiting", "The current mission is paused.", "automatic mowing",

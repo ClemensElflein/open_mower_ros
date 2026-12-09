@@ -16,7 +16,13 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-from openmower_bringup.configuration import ConfigError, atomic_write, native_bridge_settings, read_yaml
+from openmower_bringup.configuration import (
+    ConfigError,
+    atomic_write,
+    migrate_emergency_latch,
+    native_bridge_settings,
+    read_yaml,
+)
 from openmower_bringup.bridge_log import BridgeLog
 from openmower_bringup.runtime import runtime
 
@@ -41,10 +47,8 @@ def start(context):
         raise ConfigError("data_dir must be an absolute installation directory")
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     params = runtime(cfg, data)
-    if not simulated and (data / "hardware-emergency").exists():
-        latch = Path(params["mower_comms"]["emergency_latch_file"])
-        if not latch.exists():
-            atomic_write(latch, b"")
+    if not simulated:
+        migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
     common = {"use_sim_time": simulated and option("plant_backend") == "gazebo"}
     actions = []
 

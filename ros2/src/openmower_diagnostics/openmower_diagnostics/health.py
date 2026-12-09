@@ -288,7 +288,9 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
                 add(rejection, 'mission', mission['at'], command_rejected=True)
     if hardware.get('dock_contact') and hardware.get('charging') is False:
         add('DOCK_CHARGING_UNCONFIRMED', 'hardware', hardware['at'], dock_contact=True, charging=False)
-    if 'gateway' in safe_observations and not gateway.get('local_connected'):
+    if 'gateway' in safe_observations and 'gateway' not in live:
+        add('GATEWAY_STATUS_STALE', 'gateway', safe_observations['gateway']['at'])
+    elif gateway.get('local_connected') is False:
         add('BROKER_UNAVAILABLE', 'gateway', safe_observations['gateway']['at'])
     return {'schema': 1, 'catalog_version': CATALOG_VERSION,
             'first_failure': next(iter(faults), None), 'faults': list(faults.values()),

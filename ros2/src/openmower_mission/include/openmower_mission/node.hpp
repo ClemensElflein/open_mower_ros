@@ -188,6 +188,7 @@ class MissionNode final : public rclcpp::Node {
   double rain_debounce_seconds_{10};
   double rain_delay_seconds_{900};
   double dock_approach_distance_{1.0};
+  double dock_contact_search_distance_{0.12};
   double undock_distance_{-1.0};
   double undock_angled_distance_{};
   double undock_angle_{};

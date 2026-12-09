@@ -8,6 +8,7 @@ from .configuration import ConfigError
 def mission_legacy_params(logic):
     mission = {}
     numeric = {
+        "docking_distance": ("dock_contact_search_distance", 0.0, 100.0),
         "undock_distance": ("undock_distance", 0.0, 100.0),
         "undock_angled_distance": ("undock_angled_distance", 0.0, 100.0),
         "undock_angle": ("undock_angle_degrees", -90.0, 90.0),

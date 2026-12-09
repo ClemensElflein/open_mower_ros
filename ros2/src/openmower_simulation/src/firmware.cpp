@@ -1,4 +1,6 @@
 // Simulated V2 services use the same generated wire contracts as the physical board.
+#include <stdint.h>
+
 #include <service_ids.h>
 
 #include <DiffDriveServiceBase.hpp>

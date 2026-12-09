@@ -84,6 +84,26 @@ def atomic_write(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
+def migrate_emergency_latch(data_dir, latch):
+    """Import a legacy latch once for this physical mower, independently of restored job data."""
+    latch = Path(latch)
+    marker = latch.with_name("legacy-latch-migrated")
+    try:
+        latch.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with latch.with_name(".legacy-latch.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if marker.exists():
+                return
+            if (Path(data_dir) / "hardware-emergency").exists() and not latch.exists():
+                atomic_write(latch, b"")
+            atomic_write(marker, b"1\n")
+    except OSError as error:
+        raise ConfigError(
+            f"Cannot initialize the physical emergency store at {latch.parent}. "
+            "Check the service account's write access before starting the mower."
+        ) from error
+
+
 def validate(config, *, strict_telemetry=True):
     if config.get("schema_version") != 2:
         raise ConfigError("Expected configuration schema_version 2. Run config import for a ROS 1 file.")

@@ -9,6 +9,7 @@ from openmower_bringup.configuration import (
     ConfigError,
     import_legacy,
     literal_environment,
+    migrate_emergency_latch,
     native_bridge_settings,
     read_yaml,
     write_config,
@@ -115,6 +116,22 @@ def test_runtime_keeps_current_trip_and_privacy_through_restore(tmp_path, monkey
     assert Path(restored["mower_comms"]["emergency_latch_file"]) == physical_latch
     assert physical_latch.exists()
     assert not restored["mower_comms"]["commissioned"]
+
+
+def test_legacy_latch_cannot_replay_after_acknowledgement(tmp_path):
+    old = tmp_path / "legacy-data"
+    old.mkdir()
+    (old / "hardware-emergency").touch()
+    latch = tmp_path / "physical-mower" / "hardware-emergency"
+    migrate_emergency_latch(old, latch)
+    assert latch.exists()
+    latch.unlink()  # A confirmed hardware acknowledgement clears the independent latch.
+    migrate_emergency_latch(old, latch)
+    restored = tmp_path / "restored-data"
+    restored.mkdir()
+    (restored / "hardware-emergency").touch()
+    migrate_emergency_latch(restored, latch)
+    assert not latch.exists()
 
 
 def test_v1_tcp_shell_import_and_retired_positioning(tmp_path):

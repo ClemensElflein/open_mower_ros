@@ -550,9 +550,15 @@ nav_msgs::msg::Path MissionNode::dock_path() const {
   if (!map_.dock()) throw std::logic_error("No docking station configured");
   const auto& dock = *map_.dock();
   const auto& start = dock.approach;
-  const auto& end = dock.station;
+  if (distance(point(start), point(dock.station)) > 8.0)
+    throw std::invalid_argument("Dock ingress is longer than eight metres.");
+  // The recorded station is the nominal contact pose. The controller may
+  // finish within its goal tolerance before the physical switch closes.
+  // Continue along the dock axis within the configured contact search limit.
+  auto end = dock.station;
+  end.position.x += dock_contact_search_distance_ * std::cos(yaw(dock.station));
+  end.position.y += dock_contact_search_distance_ * std::sin(yaw(dock.station));
   const auto length = distance(point(start), point(end));
-  if (length > 8.0) throw std::invalid_argument("Dock ingress is longer than eight metres.");
   nav_msgs::msg::Path path;
   path.header.frame_id = "map";
   const auto steps = static_cast<std::size_t>(std::ceil(length / 0.1));

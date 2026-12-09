@@ -114,6 +114,9 @@ def test_prerequisite_faults_and_recovery(installation, mower_map, monkeypatch):
     observations['hardware'].update(at=505, online=True, emergency_latched=False, code='')
     recovered = assess(cfg, data, observations=observations, previous=next_status, now=506)
     assert 'HARDWARE_EMERGENCY' not in {event['code'] for event in recovered['faults']}
+    stale = assess(cfg, data, observations=observations, now=510)
+    codes = {event['code'] for event in stale['faults']}
+    assert 'GATEWAY_STATUS_STALE' in codes and 'BROKER_UNAVAILABLE' not in codes
 
 
 def test_catalog_is_actionable():

@@ -32,7 +32,7 @@ def area(name, kind, xmin, ymin, xmax, ymax):
     }
 
 
-def prepare(work, firmware):
+def prepare(work, firmware, backend):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
@@ -48,15 +48,17 @@ def prepare(work, firmware):
     ]
     (data / "map.json").write_text(json.dumps(field))
     mission = work / "mission.yaml"
-    mission.write_text(yaml.safe_dump({"/**": {"ros__parameters": runtime(config, data)["mission"]}}))
+    mission_params = dict(runtime(config, data)["mission"], use_sim_time=backend == "gazebo")
+    mission.write_text(yaml.safe_dump({"/**": {"ros__parameters": mission_params}}))
     return source, data, mission
 
 
 class Scenario:
-    def __init__(self, work, firmware, bridge):
+    def __init__(self, work, firmware, bridge, backend):
         self.work = work
         self.firmware = firmware
         self.bridge = bridge
+        self.backend = backend
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
@@ -133,7 +135,7 @@ class Scenario:
         assert future.result().success
 
     def run(self):
-        source, data, params = prepare(self.work, self.firmware)
+        source, data, params = prepare(self.work, self.firmware, self.backend)
         bag = self.work / "mission-trace"
         recorder = self.launch(
             "recorder",
@@ -155,6 +157,7 @@ class Scenario:
                 "/mission/transitions",
                 "/hardware/status",
                 "/hardware/command",
+                "/localization/pose",
                 "/simulation/observed_odom",
                 "/localization/status",
             ],
@@ -170,6 +173,7 @@ class Scenario:
                 f"data_dir:={data}",
                 "start_mission:=false",
                 f"simulation_firmware:={self.firmware}",
+                f"plant_backend:={self.backend}",
                 f"v1_bridge_binary:={self.bridge}",
             ],
         )
@@ -268,12 +272,15 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--firmware", choices=("v1", "v2"), default="v2")
     parser.add_argument("--bridge", default="openmower-v1-bridge")
+    parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
     args = parser.parse_args()
+    if args.firmware == "v1" and args.backend != "fast":
+        parser.error("Choose the fast plant to simulate V1 serial devices.")
     args.artifacts.mkdir(parents=True, exist_ok=True)
     rclpy.init()
-    work = Path(tempfile.mkdtemp(prefix=f"{args.firmware}-", dir=args.artifacts))
+    work = Path(tempfile.mkdtemp(prefix=f"{args.firmware}-{args.backend}-", dir=args.artifacts))
     print(f"Mission artifacts in {work}", flush=True)
-    scenario = Scenario(work, args.firmware, args.bridge)
+    scenario = Scenario(work, args.firmware, args.bridge, args.backend)
     try:
         scenario.run()
     finally:

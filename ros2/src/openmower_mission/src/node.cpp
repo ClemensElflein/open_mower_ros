@@ -252,6 +252,9 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   };
   action_ready_timeout_ = positive("action_ready_timeout_seconds", 15.0);
   dock_approach_distance_ = positive("dock_approach_distance", 1.0);
+  dock_contact_search_distance_ = positive("dock_contact_search_distance", 0.12, true);
+  if (dock_contact_search_distance_ > 100.0)
+    throw std::invalid_argument("dock_contact_search_distance exceeds the 100 metre legacy setting range");
   undock_distance_ = declare_parameter("undock_distance", -1.0);
   undock_angled_distance_ = positive("undock_angled_distance", 0.0, true);
   undock_angle_ = declare_parameter("undock_angle_degrees", 0.0) * std::numbers::pi / 180.0;
