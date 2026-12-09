@@ -51,12 +51,21 @@ else:
 node.destroy_node()
 rclpy.shutdown()
 PY
-# doctor reads the same local diagnostic journal and map the simulator just wrote.
-docker exec "$container" mower-entrypoint sim-doctor --json | python3 -c '
-import json, sys
-status = json.load(sys.stdin)
-assert status["mainboard_ready"] and status["map_revision"] and status["state"] != "Unknown", status
-'
+# The diagnostics process journals on its own timer, independent of DDS bringup.
+docker exec -i "$container" mower-entrypoint python3 - <<'DOCTOR'
+import json
+import subprocess
+import time
+
+deadline = time.monotonic() + 20
+while True:
+    status = json.loads(subprocess.check_output(["mower-entrypoint", "sim-doctor", "--json"]))
+    if status["mainboard_ready"] and status["map_revision"] and status["state"] != "Unknown":
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError(f"Simulator doctor did not observe the running mower: {status}")
+    time.sleep(0.5)
+DOCTOR
 docker exec "$container" test -s /home/openmower/.local/share/openmower/simulation/map.json
 docker exec "$container" test -w /home/openmower/.local/share/openmower/simulation-config/mower_params.yaml
 docker stop --time 15 "$container" >/dev/null
