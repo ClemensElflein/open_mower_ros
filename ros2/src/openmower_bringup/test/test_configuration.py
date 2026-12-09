@@ -169,3 +169,22 @@ def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
     assert saved["verified"] is False and saved["job_id"] == job.job_id
     assert saved["area_index"] == 0 and saved["path_index"] == 1 and saved["progress_index"] == 7
     assert import_checkpoint(tmp_path) == marker and bag.read_bytes() == original
+
+
+def test_legacy_gamepad_is_imported_and_modern_config_can_disable_it(tmp_path, monkeypatch):
+    from openmower_bringup.runtime import runtime
+
+    monkeypatch.setenv("OPENMOWER_SAFETY_DIR", str(tmp_path / "safety"))
+    shell = tmp_path / "old.env"
+    shell.write_text("OM_MOWER_GAMEPAD=steam_touch\n")
+    cfg = import_legacy(tmp_path, "YardForce500", "v1", "xesc_mini", stock(tmp_path), shell)
+    assert cfg["legacy_environment"]["OM_MOWER_GAMEPAD"] == "steam_touch"
+    assert cfg["hardware"]["gamepad"]["profile"] == "steam_touch"
+    assert runtime(cfg, tmp_path / "data")["teleop"]["gamepad_profile"] == "steam_touch"
+    del cfg["hardware"]["gamepad"]
+    assert runtime(cfg, tmp_path / "data")["teleop"]["gamepad_profile"] == "steam_touch"
+    cfg["hardware"]["gamepad"] = {"enabled": False}
+    assert runtime(cfg, tmp_path / "data")["teleop"]["gamepad_profile"] == ""
+    cfg["hardware"]["gamepad"] = {"profile": "steam_touch", "device": "/dev/input/../../other"}
+    with pytest.raises(ConfigError, match="joystick path"):
+        runtime(cfg, tmp_path / "data")

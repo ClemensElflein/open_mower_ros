@@ -150,8 +150,9 @@ void MissionNode::tick() {
   tick_schedule();
   if (state_ != State::Emergency) tick_run();
 
-  if (state_ == State::Recording && recording_ && !recording_pending_ && recording_->automatic &&
-      recording_->type != "dock" && recording_->samples.size() < 5000 && conditions().position_ready) {
+  if (state_ == State::Recording && recording_ && !recording_pending_ && recording_->collecting &&
+      recording_->automatic && recording_->type != "dock" && recording_->samples.size() < 5000 &&
+      conditions().position_ready) {
     record_sample();
   }
   if (hardware_fresh()) {

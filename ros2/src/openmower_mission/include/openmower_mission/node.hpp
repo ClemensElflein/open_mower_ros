@@ -78,7 +78,8 @@ class MissionNode final : public rclcpp::Node {
     std::string type{"mow"};
     std::vector<geometry_msgs::msg::Pose> samples;
     std::string area_id;
-    bool automatic{false};
+    bool automatic{true};
+    bool collecting{false};
     bool neutral_seen{false};
   };
 
@@ -111,8 +112,10 @@ class MissionNode final : public rclcpp::Node {
   void tick_run();
   void record_sample();
   void finish_recording_part();
-  void save_recording();
-  void commit_map(std::string revision, std::string data, bool clearing);
+  void toggle_recording();
+  void record_gamepad_dock();
+  void save_recording(const std::string& kind, bool keep_recording = false);
+  void commit_map(std::string revision, std::string data, bool clearing, bool keep_recording = false);
   void reset_plan(Checkpoint& checkpoint);
 
   void request_plan();

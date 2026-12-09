@@ -7,7 +7,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 import re
 
-from .configuration import ConfigError, merge, read_yaml, validate
+from .configuration import ConfigError, gamepad_settings, merge, read_yaml, validate
 from .mission_legacy import mission_legacy_params
 
 
@@ -285,4 +285,12 @@ def runtime(config, data_dir):
             result["mission"][limit] = min(
                 float(result["mission"].get(limit, default)), float(result["mower_comms"][scale])
             )
+    pad = gamepad_settings(config)
+    result["gamepad"] = pad
+    result["teleop"] = {
+        "gamepad_profile": pad["profile"] if pad["enabled"] else "",
+        "gamepad_device": pad["device"],
+        "max_drive_speed": float(result["mission"].get("max_drive_speed", 0.75)),
+        "max_turn_speed": float(result["mission"].get("max_turn_speed", 1.5)),
+    }
     return result

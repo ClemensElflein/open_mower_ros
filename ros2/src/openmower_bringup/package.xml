@@ -17,6 +17,8 @@
   <exec_depend>openmower_perimeter</exec_depend>
   <exec_depend>diagnostic_aggregator</exec_depend>
   <exec_depend>openmower_mission</exec_depend>
+  <exec_depend>openmower_teleop</exec_depend>
+  <exec_depend>joy_linux</exec_depend>
   <exec_depend>openmower_diagnostics</exec_depend>
   <exec_depend>openmower_gateway</exec_depend>
   <exec_depend>openmower_ntrip</exec_depend>

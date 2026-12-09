@@ -31,6 +31,8 @@ std::string_view name(Command command) {
                              "StopManualMowing",
                              "DeleteMaps",
                              "AcknowledgeEmergency",
+                             "ToggleRecording",
+                             "ToggleAutomaticCollection",
                              ""};
   return names.at(static_cast<std::size_t>(command));
 }
@@ -112,6 +114,8 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
     case Command::RecordNavigation:
     case Command::RecordDock:
     case Command::SaveRecording:
+    case Command::ToggleRecording:
+    case Command::ToggleAutomaticCollection:
       if (state != State::Recording) return "NOT_RECORDING";
       if (command == Command::Sample && !c.position_ready) return "POSITION_NOT_READY";
       return "";

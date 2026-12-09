@@ -3,6 +3,8 @@ hardware:
   profile: simulation
   model: simulated-differential-drive
   commissioned: true
+  gamepad:
+    enabled: false
 telemetry:
   level: NONE
 parameters:

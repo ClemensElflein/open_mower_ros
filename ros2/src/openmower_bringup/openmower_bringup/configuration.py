@@ -14,6 +14,9 @@ import xml.etree.ElementTree as ET
 import yaml
 
 
+GAMEPAD_PROFILES = ("xbox360", "ps3", "shield", "steam_stick", "steam_touch", "switch_pro")
+
+
 class ConfigError(ValueError):
     """An operator-correctable error. Messages must not contain secret values."""
 
@@ -104,6 +107,27 @@ def migrate_emergency_latch(data_dir, latch):
         ) from error
 
 
+def gamepad_settings(config):
+    hardware = config["hardware"]
+    legacy = config.get("legacy_environment", {})
+    from_environment = legacy.get("OM_MOWER_GAMEPAD") if isinstance(legacy, dict) else None
+    if "gamepad" in hardware:
+        settings = mapping(hardware["gamepad"], "hardware.gamepad")
+    else:
+        settings = {"enabled": bool(from_environment), "profile": from_environment or "xbox360"}
+    enabled = settings.get("enabled", True)
+    profile = settings.get("profile", "xbox360")
+    device = settings.get("device", "/dev/input/js0")
+    if not isinstance(enabled, bool):
+        raise ConfigError("hardware.gamepad.enabled must be a YAML boolean")
+    if profile not in GAMEPAD_PROFILES:
+        raise ConfigError("hardware.gamepad.profile must name a supported gamepad")
+    if not (isinstance(device, str) and Path(device).is_relative_to("/dev/input") and
+            ".." not in Path(device).parts and Path(device) != Path("/dev/input")):
+        raise ConfigError("hardware.gamepad.device must be a joystick path under /dev/input")
+    return {"enabled": enabled, "profile": profile, "device": device}
+
+
 def validate(config, *, strict_telemetry=True):
     if config.get("schema_version") != 2:
         raise ConfigError("Expected configuration schema_version 2. Run config import for a ROS 1 file.")
@@ -114,6 +138,7 @@ def validate(config, *, strict_telemetry=True):
         raise ConfigError("hardware.model must name a mower model or CUSTOM")
     if not isinstance(hardware.get("commissioned", False), bool):
         raise ConfigError("hardware.commissioned must be a YAML boolean")
+    gamepad_settings(config)
     if strict_telemetry:
         level = mapping(config.get("telemetry", {}), "telemetry").get("level", "NONE")
         if level not in ("NONE", "LOW", "FULL"):
@@ -277,6 +302,8 @@ def import_legacy(directory, model, profile, esc, stock, shell=None):
         "parameters": params,
         "nodes": {},
     }
+    if env.get("OM_MOWER_GAMEPAD"):
+        config["hardware"]["gamepad"] = {"enabled": True, "profile": env["OM_MOWER_GAMEPAD"]}
     planner = env.get("OM_PLANNER")
     if planner:
         config["legacy_planner"] = planner

@@ -543,8 +543,7 @@ void MissionNode::publish_outputs(bool inhibit) {
     const bool manual_blade = manual && manual_mowing_ && c.manual_input && !c.dock_contact && c.position_ready &&
                               c.heading_ready && c.mower_enabled && c.blade_feedback && !c.rain_hold && !c.power_hold &&
                               (!manual_blade_confirmed_ || blade_running());
-    if (manual && manual_velocity_ && fresh(manual_velocity_->header.stamp, manual_received_, 0.2) &&
-        (!manual_mowing_ || (manual_blade && blade_running()))) {
+    if (manual && c.manual_input && (!manual_mowing_ || (manual_blade && blade_running()))) {
       output.enable_drive = true;
       output.twist = manual_velocity_->twist;
     } else if (navigation && nav_velocity_ && fresh(nav_velocity_->header.stamp, nav_received_, 0.2)) {
@@ -1068,12 +1067,24 @@ void MissionNode::command(Command action, const std::string& argument) {
       Recording recording;
       recording.map = map_.edit();
       recording.revision = map_.revision();
-      recording.automatic = argument == "automatic";
+      recording.collecting = argument == "automatic";
       recording_ = std::move(recording);
       transition_to(State::Recording, "RECORDING_STARTED", {});
       return;
     }
-    case Command::Sample: record_sample(); return;
+    case Command::Sample:
+      if (argument == "gamepad" && (!recording_ || !recording_->collecting || recording_->automatic)) {
+        throw std::invalid_argument("Start polygon collection and select manual points before sampling.");
+      }
+      record_sample();
+      return;
+    case Command::ToggleRecording: toggle_recording(); return;
+    case Command::ToggleAutomaticCollection:
+      if (!recording_ || recording_->type == "dock") {
+        throw std::invalid_argument("Automatic point collection is available when recording a polygon.");
+      }
+      recording_->automatic = !recording_->automatic;
+      return;
     case Command::StartManualMowing:
       manual_mowing_ = true;
       manual_blade_confirmed_ = false;
@@ -1085,11 +1096,15 @@ void MissionNode::command(Command action, const std::string& argument) {
     case Command::RecordNavigation:
     case Command::RecordDock:
       if (!recording_) throw std::logic_error("Recording is not initialized");
+      if (action == Command::RecordDock && argument == "sample") {
+        record_gamepad_dock();
+        return;
+      }
       finish_recording_part();
       recording_->type =
           action == Command::RecordHole ? "obstacle" : (action == Command::RecordNavigation ? "nav" : "dock");
       return;
-    case Command::SaveRecording: save_recording(); return;
+    case Command::SaveRecording: save_recording(argument); return;
     case Command::DeleteMaps: {
       if (map_.revision().empty()) throw std::runtime_error("Wait for a saved map revision before clearing the map.");
       auto empty = map_.edit();
@@ -1160,25 +1175,68 @@ void MissionNode::finish_recording_part() {
     if (samples.size() < 3) throw std::invalid_argument("Record at least three boundary points.");
     Json outline = Json::array();
     for (const auto& sample : samples) outline.push_back(point(sample));
-    Json area{{"id", random_id()}, {"outline", outline}, {"properties", {{"type", recording.type}}}};
+    const auto id = random_id();
+    if (recording.area_id.empty() && (recording.type == "mow" || recording.type == "nav")) recording.area_id = id;
+    Json area{{"id", id}, {"outline", outline}, {"properties", {{"type", recording.type}}}};
     recording.map["areas"].push_back(std::move(area));
   }
   samples.clear();
   recording_pub_->publish(nav_msgs::msg::Path{});
 }
 
-void MissionNode::save_recording() {
+void MissionNode::toggle_recording() {
+  if (!recording_ || recording_->type == "dock") {
+    throw std::invalid_argument("Complete the dock recording before collecting a polygon.");
+  }
+  if (!recording_->collecting && !recording_->samples.empty()) {
+    finish_recording_part();
+    recording_->type = "obstacle";
+  }
+  recording_->collecting = !recording_->collecting;
+  transition_to(state_, recording_->collecting ? "RECORDING_COLLECTION_STARTED" : "RECORDING_COLLECTION_STOPPED", {});
+}
+
+void MissionNode::record_gamepad_dock() {
+  if (recording_->type != "dock") {
+    if (recording_->collecting || !recording_->samples.empty() || !recording_->area_id.empty()) {
+      throw std::invalid_argument("Save or discard the current polygon before recording a dock.");
+    }
+    if (!conditions().position_ready || !conditions().heading_ready) {
+      throw std::invalid_argument("A fresh pose and verified heading are required to record the dock.");
+    }
+    recording_->type = "dock";
+  }
+  record_sample();
+  if (recording_->samples.size() == 2) save_recording({}, true);
+}
+
+void MissionNode::save_recording(const std::string& kind, bool keep_recording) {
   stop_manual_mowing("MANUAL_MOWING_STOPPED");
   if (!recording_ || !save_client_->service_is_ready())
     throw std::runtime_error("The map save service is unavailable.");
+  if (!kind.empty()) {
+    if (kind != "mow" && kind != "nav") throw std::invalid_argument("Use mow or nav to classify a polygon.");
+    if (recording_->type == "dock") throw std::invalid_argument("The dock is saved as a docking station.");
+    if (recording_->area_id.empty()) {
+      if (recording_->type == "obstacle" || recording_->samples.empty()) {
+        throw std::invalid_argument("Record the polygon boundary before saving it.");
+      }
+      recording_->type = kind;
+    } else {
+      for (auto& area : recording_->map.at("areas")) {
+        if (area.at("id") == recording_->area_id) area.at("properties")["type"] = kind;
+      }
+    }
+  }
+  recording_->collecting = false;
   finish_recording_part();
   const auto data = recording_->map.dump();
   // Check geometry and the two-pose dock before writing it.
   Map checked(recording_->revision, data, dock_approach_distance_);
-  commit_map(recording_->revision, data, false);
+  commit_map(recording_->revision, data, false, keep_recording);
 }
 
-void MissionNode::commit_map(std::string revision, std::string data, bool clearing) {
+void MissionNode::commit_map(std::string revision, std::string data, bool clearing, bool keep_recording) {
   if (!save_client_->service_is_ready()) throw std::runtime_error("The map save service is unavailable.");
   auto request = std::make_shared<SaveMap::Request>();
   request->expected_revision = std::move(revision);
@@ -1188,7 +1246,7 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
   manual_velocity_.reset();
   recording_pending_ = true;
   try {
-    save_client_->async_send_request(request, [this, data = std::move(data), clearing](rclcpp::Client<SaveMap>::SharedFuture future) {
+    save_client_->async_send_request(request, [this, data = std::move(data), clearing, keep_recording](rclcpp::Client<SaveMap>::SharedFuture future) {
       recording_pending_ = false;
       try {
         const auto response = future.get();
@@ -1197,6 +1255,13 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
           return;
         }
         map_ = Map(response->revision, data, dock_approach_distance_);
+        if (keep_recording && state_ == State::Recording) {
+          recording_ = Recording{};
+          recording_->map = map_.edit();
+          recording_->revision = map_.revision();
+          transition_to(state_, "DOCK_RECORDING_SAVED", {});
+          return;
+        }
         recording_.reset();
         const auto next = state_ == State::Recording ? transition(state_, Command::DiscardRecording, conditions()) : state_;
         transition_to(next, clearing ? "MAP_CLEARED" : "RECORDING_SAVED", {});

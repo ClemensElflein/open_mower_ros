@@ -131,7 +131,19 @@ def start(context):
         ]
     )
     if option("start_mission") == "true":
-        actions.append(node("openmower_mission", "mission_node", params["mission"]))
+        actions.extend([
+            node("openmower_teleop", "teleop_node", params["teleop"]),
+            Node(package="openmower_mission", executable="mission_node", output="screen",
+                 parameters=[params["mission"], common],
+                 remappings=[("cmd_vel_manual", "teleop/selected_cmd_vel")]),
+        ])
+        if params["gamepad"]["enabled"]:
+            actions.append(Node(
+                package="joy_linux", executable="joy_linux_node", name="physical_gamepad", output="screen",
+                remappings=[("joy", "teleop/joy")], respawn=True, respawn_delay=1.0,
+                parameters=[{"dev": params["gamepad"]["device"], "dev_ff": "", "deadzone": 0.05, "autorepeat_rate": 25.0,
+                             "coalesce_interval": 0.01, "sticky_buttons": False, "default_trig_val": True}, common],
+            ))
     if params["localization"].get("comparison_inputs", False):
         actions.append(
             include(

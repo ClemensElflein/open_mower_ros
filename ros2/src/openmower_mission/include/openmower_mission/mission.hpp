@@ -53,6 +53,8 @@ enum class Command {
   StopManualMowing,
   DeleteMaps,
   Acknowledge,
+  ToggleRecording,
+  ToggleAutomaticCollection,
   Unknown
 };
 
@@ -75,7 +77,9 @@ constexpr std::array commands{Command::Start,
                               Command::StartManualMowing,
                               Command::StopManualMowing,
                               Command::DeleteMaps,
-                              Command::Acknowledge};
+                              Command::Acknowledge,
+                              Command::ToggleRecording,
+                              Command::ToggleAutomaticCollection};
 
 enum class Event {
   Stop,
