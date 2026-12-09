@@ -263,8 +263,8 @@ class Gps final : public GpsServiceBase {
     if (length && length <= 255) receiver_.write({bytes, length});
   }
   void sample() {
+    if (!receiver_.connect(Clock::now())) return;
     const auto now = Clock::now();
-    if (!receiver_.connect(now)) return;
     if (generation_ != receiver_.generation()) {
       generation_ = receiver_.generation();
       decoder_.reset();
@@ -282,8 +282,12 @@ class Gps final : public GpsServiceBase {
         wheels_at_ = state.motion_time;
       }
     }
-    if (auto fix = decoder_.consume(receiver_.read(), now)) {
-      StartTransaction();
+    const auto bytes = receiver_.read();
+    if (auto fix = decoder_.consume(bytes, Clock::now()); fix && fresh(fix->captured, 800ms)) {
+      // Encode the capture epoch in the existing xbot transaction timestamp.
+      // Claims and heartbeats still carry this same daemon's current time.
+      const auto capture_us = std::chrono::duration_cast<std::chrono::microseconds>(fix->captured.time_since_epoch()).count();
+      StartTransaction(static_cast<uint64_t>(capture_us));
       SendPosition(fix->position.data(), fix->position.size());
       SendPositionHorizontalAccuracy(fix->horizontal_accuracy);
       SendPositionVerticalAccuracy(fix->vertical_accuracy);

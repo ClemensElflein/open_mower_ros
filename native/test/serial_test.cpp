@@ -2,6 +2,7 @@
 #include "command_wire.hpp"
 #include "hardware.hpp"
 #include "vesc_driver/vesc_packet.h"
+#include "gps_fixture.hpp"
 
 #include <fcntl.h>
 #include <pty.h>
@@ -93,7 +94,8 @@ void gps_uncertainty() {
   require(!consume(gga("123519.00"), now), "GGA did not wait for contemporaneous GST");
   require(!consume(invalid, now + 30ms), "malformed GST contributed accuracy");
   const auto paired = consume(gst("123519.01"), now + 60ms);
-  require(paired && paired->horizontal_accuracy == 0.22 && paired->vertical_accuracy == 0.32, "fresh GST did not pair with GGA");
+  require(paired && paired->horizontal_accuracy == 0.22 && paired->vertical_accuracy == 0.32 && paired->captured == now,
+      "fresh GST did not pair with GGA at its original capture time");
   require(!consume(gga("123519.00"), now + 2s), "duplicate GGA produced new evidence");
   require(!consume(gga("123518.00"), now + 2s), "reordered GGA produced new evidence");
   require(!consume(gst("123521.00"), now + 2100ms), "GST fabricated a position");
@@ -101,8 +103,9 @@ void gps_uncertainty() {
   require(fresh && fresh->horizontal_accuracy == 0.22, "GST before GGA did not pair");
   require(!consume(gga("123522.00"), now + 3s), "GGA skipped the pairing window");
   const auto no_accuracy = decoder.consume({}, now + 3500ms);
-  require(no_accuracy && no_accuracy->kind == "FIX" && std::isnan(no_accuracy->horizontal_accuracy),
-      "standalone GGA invented accuracy or got lost");
+  require(no_accuracy && no_accuracy->kind == "FIX" && std::isnan(no_accuracy->horizontal_accuracy) &&
+      no_accuracy->captured <= now + 3s && !no_accuracy->velocity_valid,
+      "standalone GGA invented accuracy/course or was restamped after the GST wait");
   require(!consume(gst("123522.00"), now + 4s), "GST republished a stale GGA");
   require(!consume(gga("123522.00"), now + 5s) && !decoder.consume({}, now + 5500ms), "late repeat escaped deduplication");
   decoder.reset();
@@ -116,36 +119,45 @@ void gps_uncertainty() {
 void gps_pvt_epochs() {
   GpsFrames decoder;
   const auto now = Clock::now();
-  const auto pvt = [](uint32_t epoch, bool valid_position = true) {
-    std::array<uint8_t, 100> frame{0xb5, 0x62, 1, 7, 92, 0};
-    const auto word = [&](size_t offset, uint32_t value) {
-      for (unsigned byte = 0; byte < 4; ++byte) frame[6 + offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
-    };
-    word(0, epoch);
-    frame[6 + 20] = 3;
-    frame[6 + 21] = 0x81;
-    frame[6 + 78] = valid_position ? 0 : 1;
-    word(24, 117733333);
-    word(28, 481173000);
-    word(40, 20);
-    word(44, 30);
-    for (size_t byte = 2; byte < 98; ++byte) { frame[98] += frame[byte]; frame[99] += frame[98]; }
-    return frame;
-  };
+
   const auto before_wrap = pvt(604'799'900);
   const auto first = decoder.consume(before_wrap, now);
-  require(first && first->kind == "FIX", "first NAV-PVT fixed epoch lost");
+  require(first && first->kind == "FIX" && first->captured == now, "first NAV-PVT fixed epoch lost");
   require(!decoder.consume(before_wrap, now + 2s), "duplicate NAV-PVT fixed epoch refreshed GPS");
   require(!decoder.consume(pvt(604'799'800), now + 2s), "reordered NAV-PVT fixed epoch refreshed GPS");
-  const auto wrap = decoder.consume(pvt(100), now + 2s);
-  require(wrap && wrap->receiver_millis == 100 && wrap->kind == "FIX", "GPS week rollover was rejected");
-  require(!decoder.consume(before_wrap, now + 3s), "expired GPS week epoch was accepted after rollover");
-  const auto invalid = decoder.consume(pvt(200, false), now + 3s);
+  require(!decoder.consume(pvt(0), now + 2s), "held in-order NAV-PVT crossing week rollover refreshed GPS");
+  std::vector<uint8_t> burst;
+  const auto append = [&](const auto& frame) { burst.insert(burst.end(), frame.begin(), frame.end()); };
+  append(pvt(100));
+  append(pvt(200));
+  require(!decoder.consume(burst, now + 2s), "a burst of ordered old epochs moved the receiver time reference");
+  burst.clear();
+  append(pvt(300));
+  append(pvt(1900));
+  append(pvt(400));
+  const auto wrap = decoder.consume(burst, now + 2050ms);
+  require(wrap && wrap->receiver_millis == 1900 && wrap->kind == "FIX" && wrap->captured == now + 2s,
+      "fresh GPS week rollover did not recover through a burst at the original capture time");
+  require(!decoder.consume(before_wrap, now + 2100ms), "expired GPS week epoch was accepted after rollover");
+  require(!decoder.consume(pvt(5000), now + 2110ms), "a future NAV-PVT epoch reset the clock");
+  const auto invalid = decoder.consume(pvt(2100, false), now + 2210ms);
   require(invalid && invalid->kind == "NOFIX" && std::isnan(invalid->position[0]), "invalid receiver position was presented as fixed");
-  require(!decoder.consume(pvt(200, false), now + 4s), "replayed invalid receiver epoch refreshed status");
+  require(!decoder.consume(pvt(2100, false), now + 3s), "replayed invalid receiver epoch refreshed status");
   decoder.reset();
-  require(decoder.consume(pvt(100), now + 5s).has_value(), "GPS receiver reconnect retained the old epoch");
-  require(!decoder.consume(pvt(604'800'000), now + 5s), "invalid receiver time of week accepted");
+  const auto cold = decoder.consume(pvt(0, false), now + 5s);
+  require(cold && cold->kind == "NOFIX", "first cold receiver did not report NOFIX");
+  require(!decoder.consume(pvt(0, false), now + 5100ms), "untimed cold receiver refreshed NOFIX");
+  require(decoder.consume(pvt(452'000'000), now + 5200ms).has_value(), "cold receiver's untimed NOFIX poisoned first actual fix");
+  require(!decoder.consume(pvt(604'800'000), now + 5300ms), "invalid receiver time of week accepted");
+  decoder.reset();
+  burst.clear();
+  append(pvt(1000));
+  append(pvt(1100));
+  append(pvt(900));
+  const auto newest = decoder.consume(burst, now + 6s);
+  require(newest && newest->receiver_millis == 1100 && newest->captured == now + 6s,
+      "receiver reopen did not anchor to the newest valid epoch of the first batch");
+  require(decoder.consume(pvt(1200), now + 6100ms).has_value(), "valid sample after initial batch rejected");
 }
 
 void command_ages() {

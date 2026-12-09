@@ -47,6 +47,21 @@ int main() {
   check(peers.receive(4, source, false, 2, 20'000, arrival + 200ms, &evidence_time));
   check(evidence_time < arrival + 30ms);  // Arrived after an ack but was sent before it.
 
+  wire::PeerGate gps;
+  gps.allow(1, 6);
+  // Sender/host steady epochs differ, and sender uptime wraps its low word.
+  constexpr uint64_t sender = (uint64_t{1} << 32) - 30'000;
+  check(gps.send(6, source, true, arrival));
+  check(gps.receive(6, source, true, 50, sender, arrival + 2ms));
+  check(gps.receive(6, source, false, 51, static_cast<uint32_t>(sender + 100'000), arrival + 102ms));
+  // A sensor capture may precede the previous transport heartbeat.
+  check(gps.receive(6, source, false, 52, sender + 40'000, arrival + 340ms, &evidence_time, true));
+  check(evidence_time >= arrival + 39ms && evidence_time <= arrival + 41ms);
+  check(!gps.receive(6, source, false, 53, sender + 40'000, arrival + 350ms, &evidence_time, true));
+  check(!gps.receive(6, source, false, 54, sender + 140'000, arrival + 2s, &evidence_time, true));
+  check(gps.receive(6, source, false, 55, static_cast<uint32_t>(sender + 2'000'000), arrival + 2s));
+  check(gps.receive(6, source, false, 56, sender + 1'950'000, arrival + 2s, &evidence_time, true));
+  check(evidence_time >= arrival + 1949ms && evidence_time <= arrival + 1951ms);
   check(panel_context("Cutting") == "mowing" && panel_context("DockApproach") == "docking" &&
       panel_context("Ready") == "idle" && panel_context("Recording") == "area_recording");
   check(panel_action("mower_logic:idle/start_mowing", "idle") == "StartMowing");

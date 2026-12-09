@@ -15,12 +15,14 @@ constexpr uint32_t day_millis = 86'400'000;
 constexpr uint32_t week_millis = 7 * day_millis;
 constexpr auto pairing_limit = std::chrono::milliseconds(400);
 
+std::optional<uint32_t> epoch_delta(uint32_t value, uint32_t previous, uint32_t period) {
+  const auto delta = (value + period - previous) % period;
+  if (delta == 0 || delta >= period / 2) return std::nullopt;
+  return delta;
+}
+
 bool new_epoch(uint32_t value, uint32_t period, std::optional<uint32_t>& previous) {
-  if (value >= period) return false;
-  if (previous) {
-    const auto delta = (value + period - *previous) % period;
-    if (delta == 0 || delta >= period / 2) return false;
-  }
+  if (value >= period || (previous && !epoch_delta(value, *previous, period))) return false;
   previous = value;
   return true;
 }
@@ -64,21 +66,45 @@ std::optional<double> coordinate(const std::string& field, const std::string& di
 }
 }  // namespace
 
+bool GpsFrames::ReceiverClock::newer(uint32_t value, uint32_t period) const {
+  return value < period && (!epoch || epoch_delta(value, *epoch, period).has_value());
+}
+
+std::optional<Clock::time_point> GpsFrames::ReceiverClock::project(uint32_t value, uint32_t period, Clock::time_point now) {
+  using namespace std::chrono_literals;
+  if (!newer(value, period)) return std::nullopt;
+  if (!epoch) {
+    epoch = value;
+    projected = now;
+    return now;
+  }
+  const auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(*epoch_delta(value, *epoch, period)));
+  const auto capture = projected + step;
+  // Allow oscillator drift of 1000 ppm and small serial jitter. Delayed
+  // samples never advance the reference, so a backlog cannot re-anchor it.
+  const auto drift = step / 1000;
+  if (now - capture > 350ms || capture - now > 35ms + drift) return std::nullopt;
+  epoch = value;
+  projected = std::min(now, capture + drift);
+  return std::min(now, capture);
+}
+
 void GpsFrames::reset() {
   buffer_.clear();
   gga_.clear();
   gga_fix_.reset();
   gst_.reset();
-  last_pvt_epoch_.reset();
-  last_gga_epoch_.reset();
+  pvt_clock_ = {};
+  gga_clock_ = {};
   last_gst_epoch_.reset();
   ubx_seen_ = false;
+  initial_ubx_nofix_reported_ = false;
 }
 
 std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
   buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
   size_t offset = 0;
-  std::optional<Fix> result;
+  std::optional<Fix> result, latest_ubx;
   while (offset < buffer_.size()) {
     if (buffer_[offset] == 0xb5) {
       if (buffer_.size() - offset < 2) break;
@@ -92,7 +118,12 @@ std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
       uint8_t a{}, b{};
       for (auto byte : frame.subspan(2, body + 4)) { a += byte; b += a; }
       if (a != frame[count - 2] || b != frame[count - 1]) { ++offset; continue; }
-      if (auto fix = ubx(frame)) result = std::move(fix);
+      if (auto fix = ubx(frame); fix && pvt_clock_.newer(fix->receiver_millis, week_millis)) {
+        auto trial = pvt_clock_;
+        const bool newer = !latest_ubx || epoch_delta(fix->receiver_millis, latest_ubx->receiver_millis, week_millis) ||
+            (!pvt_clock_.epoch && latest_ubx->kind == "NOFIX" && fix->kind != "NOFIX");
+        if (newer && trial.project(fix->receiver_millis, week_millis, now)) latest_ubx = std::move(fix);
+      }
       offset += count;
     } else if (buffer_[offset] == '$') {
       const auto begin = buffer_.begin() + static_cast<std::ptrdiff_t>(offset);
@@ -109,19 +140,33 @@ std::optional<Fix> GpsFrames::consume(Bytes bytes, Clock::time_point now) {
     }
   }
   buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset));
+  if (latest_ubx) {
+    ubx_seen_ = true;
+    gga_fix_.reset();
+    // Cold receivers may send NOFIX with an uninitialized week clock. Report
+    // that once without pinning a clock offset which would block the first fix.
+    if (!pvt_clock_.epoch && latest_ubx->kind == "NOFIX") {
+      if (initial_ubx_nofix_reported_) return std::nullopt;
+      initial_ubx_nofix_reported_ = true;
+      latest_ubx->captured = now;
+      return latest_ubx;
+    }
+    const auto capture = pvt_clock_.project(latest_ubx->receiver_millis, week_millis, now);
+    if (!capture) return std::nullopt;
+    latest_ubx->captured = *capture;
+    return latest_ubx;
+  }
   if (!ubx_seen_ && gga_fix_ && now - gga_received_ >= pairing_limit) {
     result = std::exchange(gga_fix_, std::nullopt);
   }
   return result;
 }
 
-std::optional<Fix> GpsFrames::ubx(Bytes frame) {
+std::optional<Fix> GpsFrames::ubx(Bytes frame) const {
   if (frame[2] != 1 || frame[3] != 7 || frame.size() != 100) return std::nullopt;
   const auto pvt = frame.subspan(6, 92);
   const auto epoch = le32(pvt, 0);
-  if (!new_epoch(epoch, week_millis, last_pvt_epoch_)) return std::nullopt;
-  ubx_seen_ = true;
-  gga_fix_.reset();
+  if (epoch >= week_millis) return std::nullopt;
   Fix fix;
   fix.receiver_millis = epoch;
   const auto lat = signed_le32(pvt, 28) * 1e-7;
@@ -182,10 +227,13 @@ std::optional<Fix> GpsFrames::nmea(const std::string& line, Clock::time_point no
     fix->vertical_accuracy = gst_->vertical;
     return fix;
   }
-  if (fields.size() < 12 || !new_epoch(*millis, day_millis, last_gga_epoch_)) return std::nullopt;
+  if (fields.size() < 12) return std::nullopt;
+  const auto capture = gga_clock_.project(*millis, day_millis, now);
+  if (!capture) return std::nullopt;
   gga_ = line;
   Fix fix;
   fix.receiver_millis = *millis;
+  fix.captured = *capture;
   const auto lat = coordinate(fields[2], fields[3], true);
   const auto lon = coordinate(fields[4], fields[5], false);
   const auto height = number(fields[9]);

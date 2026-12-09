@@ -272,7 +272,8 @@ int main(int argc, char** argv) {
   try {
     const Settings settings(*node);
     ChannelState state;
-    wire::peers.allow(ntohl(inet_addr(settings.peer_ip.c_str())));
+    wire::peers.allow(ntohl(inet_addr(settings.peer_ip.c_str())),
+                     settings.profile == "v1" ? xbot::service_ids::GPS : UINT16_MAX);
     auto context = xbot::serviceif::Start(false, settings.bind_ip);
     try {
       Channels channels(*node, settings, state, context);

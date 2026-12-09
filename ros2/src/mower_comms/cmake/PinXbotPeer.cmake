@@ -27,8 +27,9 @@ _openmower_xbot_insert([=[        switch (header->message_type) {]=] [=[
         const bool ack = header->message_type == datatypes::MessageType::CLAIM;
         if (ack && (header->arg1 != 1 || header->payload_size != 0)) continue;
         if (!mower_comms::wire::peers.receive(header->service_id, {sender_ip, sender_port}, ack, header->sequence_no,
-                                           static_cast<uint32_t>(header->timestamp), std::chrono::steady_clock::now(),
-                                           &mower_comms::wire::observation_time)) continue;
+                                           header->timestamp, std::chrono::steady_clock::now(),
+                                           &mower_comms::wire::observation_time,
+                                           header->message_type == datatypes::MessageType::TRANSACTION && header->arg1 == 0)) continue;
         switch (header->message_type) {]=])
 _openmower_xbot_insert([=[      for (const auto &[service_id, callbacks] : timed_out_services) {]=] [=[
       for (const auto &[service_id, callbacks] : timed_out_services) {

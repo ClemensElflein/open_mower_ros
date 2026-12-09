@@ -26,6 +26,7 @@
 #include "GpsServiceInterfaceBase.hpp"
 #include "HighLevelServiceInterfaceBase.hpp"
 #include "MetaServiceInterfaceBase.hpp"
+#include "gps_fixture.hpp"
 #include "MowerServiceInterfaceBase.hpp"
 #include "ll_datatypes.h"
 #include "serial.hpp"
@@ -194,6 +195,10 @@ class Gps final : public GpsServiceInterfaceBase {
  public:
   explicit Gps(serviceif::Context ctx) : GpsServiceInterfaceBase(service_ids::GPS, ctx) {}
   std::atomic<bool> connected{};
+  std::atomic<unsigned> fixes{};
+  std::atomic<uint64_t> capture{}, received{};
+  std::atomic<double> horizontal{0};
+  std::atomic<unsigned> motion{};
  private:
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
@@ -203,6 +208,13 @@ class Gps final : public GpsServiceInterfaceBase {
     return CommitTransaction();
   }
   void OnServiceConnected(uint16_t) override { connected = true; }
+  void OnTransactionStart(uint64_t timestamp) override { capture = timestamp; }
+  void OnPositionHorizontalAccuracyChanged(const double& value) override { horizontal = value; }
+  void OnMotionVectorENUChanged(const double*, uint32_t) override { ++motion; }
+  void OnTransactionEnd() override {
+    received = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    ++fixes;
+  }
 };
 
 class Panel final : public HighLevelServiceInterfaceBase {
@@ -350,6 +362,28 @@ void run(const char* executable) {
     require(gps.SendRTCM(corrections.data(), 255) && gps.SendRTCM(corrections.data() + 255, 62), "RTCM chunks were rejected");
     require(until([&] { return fixture.receiver.size() >= corrections.size(); }, 500ms, true, true), "missing short RTCM tail");
     require(fixture.receiver == corrections, "RTCM bytes changed order or value");
+    const std::string nmea = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+    fixture.gps.send({reinterpret_cast<const uint8_t*>(nmea.data()), nmea.size()});
+    require(until([&] { return gps.fixes == 1; }, 750ms, true, true), "standalone serial GGA did not cross xbot");
+    require(gps.received >= gps.capture && gps.received - gps.capture >= 390'000 &&
+        gps.received - gps.capture < 700'000 && std::isnan(gps.horizontal) && gps.motion == 0,
+        "GGA without GST lost its original capture time or invented covariance/course");
+    fixture.gps.send(pvt(1000));
+    require(until([&] { return gps.fixes == 2; }, 500ms, true, true), "first serial NAV-PVT did not cross xbot");
+    const auto first_capture = gps.capture.load();
+    require(first_capture > 0 && gps.received >= first_capture && gps.received - first_capture < 100'000,
+        "first GPS capture timestamp did not use daemon steady microseconds");
+    until([] { return false; }, 1800ms, true, true);
+    fixture.gps.send(pvt(1100));
+    fixture.gps.send(pvt(1200));
+    until([] { return false; }, 100ms, true, true);
+    require(gps.fixes == 2, "held ordered NAV-PVT samples crossed the shipping bridge xbot boundary");
+    const auto current = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    const auto elapsed = static_cast<uint32_t>((current - first_capture) / 1000);
+    fixture.gps.send(pvt(1000 + elapsed - 100));
+    require(until([&] { return gps.fixes == 3; }, 500ms, true, true), "current NAV-PVT did not recover after old burst");
+    require(gps.received >= gps.capture && gps.received - gps.capture > 70'000 && gps.received - gps.capture < 200'000,
+        "native bridge restamped a delayed but usable NAV-PVT transaction at transmission");
     const auto before_loss = Clock::now();
     fixture.board_live = false;
     require(until([&] { return fixture.l == 0 && fixture.r == 0 && fixture.m == 0 &&
