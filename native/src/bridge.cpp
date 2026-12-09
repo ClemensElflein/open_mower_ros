@@ -20,6 +20,8 @@
 #include "gps.hpp"
 #include "hardware.hpp"
 #include "service_ids.h"
+#include "V1EscServiceBase.hpp"
+#include "v1_esc_service.hpp"
 
 namespace openmower::v1 {
 void configure_peer(Hardware& hardware);
@@ -144,6 +146,33 @@ class Drive final : public DiffDriveServiceBase {
   ServiceSchedule schedule_{*this, 20'000, XBOT_FUNCTION_FOR_METHOD(Drive, &Drive::sample, this)};
 };
 
+class EscTelemetry final : public V1EscServiceBase {
+ public:
+  explicit EscTelemetry(Hardware& hw) : V1EscServiceBase(esc_service_id), hw_(hw) {}
+
+ private:
+  void sample() {
+    const auto snapshot = hw_.snapshot();
+    const std::array controllers{snapshot.left, snapshot.right, snapshot.blade};
+    for (uint8_t id = 0; id < controllers.size(); ++id) {
+      const auto& esc = controllers[id];
+      if (esc.time == last_[id] || !fresh(esc.time, hw_.config().esc_timeout)) continue;
+      last_[id] = esc.time;
+      StartTransaction();
+      SendController(id);
+      SendTicks(esc.tacho);
+      if (std::isfinite(esc.rpm)) SendRPM(esc.rpm);
+      if (std::isfinite(esc.motor_temperature)) SendMotorTemperature(esc.motor_temperature);
+      SendFault(esc.fault);
+      CommitTransaction();
+    }
+  }
+
+  Hardware& hw_;
+  std::array<Clock::time_point, 3> last_{};
+  ServiceSchedule schedule_{*this, 20'000, XBOT_FUNCTION_FOR_METHOD(EscTelemetry, &EscTelemetry::sample, this)};
+};
+
 class Mower final : public MowerServiceBase {
  public:
   explicit Mower(Hardware& hw) : MowerServiceBase(service_ids::MOWER), hw_(hw) {}
@@ -159,12 +188,14 @@ class Mower final : public MowerServiceBase {
       status_ = status;
       StartTransaction();
       SendMowerStatus(status);
-      SendMowerESCTemperature(s.blade.temperature);
-      SendMowerMotorTemperature(s.blade.motor_temperature);
-      SendMowerMotorCurrent(s.blade.current);
-      if (status != MowerEscStatus::DISCONNECTED && std::isfinite(s.blade.rpm)) {
-        SendMowerMotorRPM(s.blade.rpm);
-        SendMowerRunning(std::abs(s.blade.rpm) >= 1.0);
+      if (status != MowerEscStatus::DISCONNECTED) {
+        SendMowerESCTemperature(s.blade.temperature);
+        SendMowerMotorTemperature(s.blade.motor_temperature);
+        SendMowerMotorCurrent(s.blade.current);
+        if (std::isfinite(s.blade.rpm)) {
+          SendMowerMotorRPM(s.blade.rpm);
+          SendMowerRunning(std::abs(s.blade.rpm) >= 1.0);
+        }
       }
       CommitTransaction();
     }
@@ -315,7 +346,7 @@ bool start_bridge(Hardware& hw) {
   configure_peer(hw);
   // The runtime has no Stop API. These services live until the process exits.
   return (new Meta(hw))->start() && (new Emergency(hw))->start() && (new Drive(hw))->start() &&
-      (new Mower(hw))->start() && (new Power(hw))->start() && (new Imu(hw))->start() &&
+      (new EscTelemetry(hw))->start() && (new Mower(hw))->start() && (new Power(hw))->start() && (new Imu(hw))->start() &&
       (new Panel(hw))->start() && (hw.config().gps_port.empty() || (new Gps(hw))->start()) &&
       service::Io::start(hw.config().bind_ip.c_str());
 }

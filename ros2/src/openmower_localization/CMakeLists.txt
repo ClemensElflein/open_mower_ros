@@ -27,6 +27,8 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/test/sensor_replay.py $<TARGET_FILE:reference_node>)
   add_test(NAME localization_course_replay COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/course_replay.py $<TARGET_FILE:reference_node>)
-  set_tests_properties(localization_sensor_replay localization_course_replay PROPERTIES TIMEOUT 35)
+  add_test(NAME localization_heading_replay COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/heading_replay.py $<TARGET_FILE:reference_node>)
+  set_tests_properties(localization_sensor_replay localization_course_replay localization_heading_replay PROPERTIES TIMEOUT 35)
 endif()
 ament_package()

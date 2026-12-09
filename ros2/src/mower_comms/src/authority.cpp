@@ -10,6 +10,18 @@
 #include <system_error>
 
 namespace mower_comms {
+bool BladeDirectionGuard::allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) {
+  if (direction_ == reverse) {
+    idle();
+    return true;
+  }
+  if (pending_since_ == Clock::time_point{}) pending_since_ = now;
+  if (rpm_time < pending_since_ + 300ms || !std::isfinite(rpm) || std::abs(rpm) >= 1.0) return false;
+  direction_ = reverse;
+  idle();
+  return true;
+}
+
 std::optional<bool> TemperatureGuard::update(double temperature, Clock::time_point sample, Clock::time_point now,
                                              double hot_threshold, double cold_threshold, Clock::duration freshness) {
   if (!(hot_threshold > cold_threshold) || !std::isfinite(temperature) || sample == Clock::time_point{} ||

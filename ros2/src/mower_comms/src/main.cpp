@@ -20,6 +20,10 @@ namespace mower_comms {
 namespace {
 using ActuatorCommand = openmower_interfaces::msg::ActuatorCommand;
 using HardwareStatus = openmower_interfaces::msg::HardwareStatus;
+using openmower_interfaces::msg::BmsTelemetry;
+using openmower_interfaces::msg::ChargerTelemetry;
+using openmower_interfaces::msg::EscTelemetry;
+using openmower_interfaces::msg::HardwareTelemetry;
 using AcknowledgeEmergency = openmower_interfaces::srv::AcknowledgeEmergency;
 using namespace xbot::service_ids;
 
@@ -30,6 +34,59 @@ bool fresh(Clock::time_point stamp, Clock::time_point now, Clock::duration max_a
 bool safety_services_claimed(const Samples& sample) {
   return sample.claimed[META] && sample.claimed[EMERGENCY] && sample.claimed[DIFF_DRIVE] && sample.claimed[MOWER] &&
       sample.claimed[POWER] && sample.claimed[IMU] && sample.claimed[HIGH_LEVEL];
+}
+
+EscTelemetry esc_telemetry(const Samples& sample, size_t index, Clock::time_point now, bool linked) {
+  EscTelemetry result;
+  result.current = result.rpm = result.temperature_pcb = result.temperature_motor = NAN;
+  const auto status_time = std::array{sample.left_time, sample.right_time, sample.blade_time}[index];
+  if (!linked || !fresh(status_time, now, index == 2 ? 1500ms : 700ms)) return result;
+  const auto& reported = sample.esc[index];
+  result.status_valid = reported.status_valid;
+  result.status = reported.status;
+  if (reported.status == EscTelemetry::DISCONNECTED) return result;  // Xbot disconnected, no live ESC observations.
+  result = reported;
+  if (index < 2 && fresh(sample.wheel_ticks_time, now, 700ms)) {
+    result.ticks_valid = true;
+    result.ticks = sample.wheel_ticks[index];
+  }
+  const auto& extension = sample.v1_esc[index];
+  if (sample.v1_esc_matches && fresh(extension.time, now, 700ms)) {
+    if (extension.values.ticks_valid) {
+      result.ticks_valid = true;
+      result.ticks = extension.values.ticks;
+    }
+    result.fault_valid = extension.values.fault_valid;
+    result.fault = extension.values.fault;
+    result.rpm = extension.values.rpm;
+    result.temperature_motor = extension.values.temperature_motor;
+  }
+  return result;
+}
+
+ChargerTelemetry charger_telemetry(const PowerReading& reading, bool available) {
+  ChargerTelemetry result;
+  result.available = available;
+  result.charger_enabled_valid = available && reading.charger_enabled_valid;
+  result.charger_enabled = available && reading.charger_enabled;
+  result.status = available ? reading.charging_status : std::string{};
+  result.charge_voltage = available ? reading.contact_charger : NAN;
+  result.charge_voltage_adc = available ? reading.contact_adc : NAN;
+  result.charge_current = available ? reading.charging_current : NAN;
+  result.battery_voltage = available ? reading.battery_charger : NAN;
+  result.battery_voltage_adc = available ? reading.battery_adc : NAN;
+  result.battery_percentage = available ? reading.percentage : NAN;
+  result.dcdc_input_current = available ? reading.dcdc_input_current : NAN;
+  result.charger_input_current = available ? reading.charger_input_current : NAN;
+  return result;
+}
+
+BmsTelemetry bms_telemetry(const Samples& sample, Clock::time_point now, bool linked) {
+  if (linked && fresh_pack(sample.pack, now)) return sample.bms;
+  BmsTelemetry result;
+  result.voltage = result.current = result.relative_state_of_charge = NAN;
+  result.remaining_capacity = result.full_charge_capacity = result.temperature = NAN;
+  return result;
 }
 
 std::string emergency_description(uint16_t value) {
@@ -65,6 +122,7 @@ class Supervisor final {
             config.battery_low > 0 ? config.battery_low : config.battery_empty,
             config.battery_empty > 0 ? config.battery_empty : config.battery_low, config.battery_full),
         status_(node_->create_publisher<HardwareStatus>("hardware/status", rclcpp::QoS(1).transient_local())),
+        telemetry_(node_->create_publisher<HardwareTelemetry>("hardware/telemetry", rclcpp::QoS(1).transient_local())),
         diagnostics_(node_->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)),
         command_(node_->create_subscription<ActuatorCommand>("hardware/command", rclcpp::QoS(1).best_effort().durability_volatile(),
             [this](const ActuatorCommand& msg) { command(msg); })),
@@ -97,7 +155,7 @@ class Supervisor final {
   }
 
   void run(std::stop_token stop) {
-    Clock::time_point next_heartbeat{}, next_diagnostic{};
+    Clock::time_point next_heartbeat{}, next_diagnostic{}, next_telemetry{};
     while (!stop.stop_requested() && rclcpp::ok()) {
       const auto sample = shared_.get();
       const auto now = Clock::now();
@@ -133,6 +191,7 @@ class Supervisor final {
       msg.emergency_known = sample.peers_match && sample.claimed[EMERGENCY] && emergency.known;
       msg.emergency_active = sample.peers_match && sample.claimed[EMERGENCY] && emergency.active;
       msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
+      msg.blade_reversible = config_.enable_blade && config_.blade_reversible;
       msg.blade_feedback_valid = msg.online && blade_feedback;
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
       msg.dock_contact = config_.dock_voltage > 0 && contact.value > config_.dock_voltage;
@@ -180,8 +239,23 @@ class Supervisor final {
         next_heartbeat = now + 500ms;
       }
       last_clear_ = clear;
+      if (!target.blade) blade_direction_.idle();
+      else if (msg.blade_reversible)
+        target.blade = blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now);
       channels_.send_target(target);
       status_->publish(msg);
+      if (now >= next_telemetry) {
+        HardwareTelemetry telemetry;
+        telemetry.header = msg.header;
+        const bool linked = sample.peers_match && sample.compatible;
+        telemetry.left_esc = esc_telemetry(sample, 0, now, linked && sample.claimed[DIFF_DRIVE]);
+        telemetry.right_esc = esc_telemetry(sample, 1, now, linked && sample.claimed[DIFF_DRIVE]);
+        telemetry.mower_esc = esc_telemetry(sample, 2, now, linked && sample.claimed[MOWER]);
+        telemetry.charger = charger_telemetry(sample.power, linked && sample.claimed[POWER] && power_sample);
+        telemetry.bms = bms_telemetry(sample, now, linked && sample.claimed[BMS]);
+        telemetry_->publish(telemetry);
+        next_telemetry = now + 250ms;
+      }
       if (now >= next_diagnostic || last_fault_ != msg.fault_code) {
         diagnostic(msg, sample, temperature.has_value(), battery, contact, battery_condition);
         last_fault_ = msg.fault_code;
@@ -206,7 +280,9 @@ class Supervisor final {
     }
     if (stamp.nanoseconds() <= last_command_stamp_) return;
     const Target requested{msg.enable_drive ? msg.twist.linear.x : 0,
-        msg.enable_drive ? msg.twist.angular.z : 0, msg.enable_blade && config_.enable_blade};
+        msg.enable_drive ? msg.twist.angular.z : 0,
+        msg.enable_blade && config_.enable_blade && (!msg.reverse_blade || config_.blade_reversible),
+        msg.reverse_blade};
     const auto received = Clock::now();
     const auto issued = received - std::chrono::nanoseconds((now - stamp).nanoseconds());
     if (authority_.command(msg.session_id, msg.sequence, requested, issued, received)) {
@@ -257,7 +333,9 @@ class Supervisor final {
   bool last_clear_{};
   std::string last_fault_, last_command_session_;
   int64_t last_command_stamp_{};
+  BladeDirectionGuard blade_direction_;
   rclcpp::Publisher<HardwareStatus>::SharedPtr status_;
+  rclcpp::Publisher<HardwareTelemetry>::SharedPtr telemetry_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
   rclcpp::Subscription<ActuatorCommand>::SharedPtr command_;
   rclcpp::Service<AcknowledgeEmergency>::SharedPtr ack_;

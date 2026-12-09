@@ -35,6 +35,17 @@ struct Target {
   double linear{};
   double angular{};
   bool blade{};
+  bool reverse_blade{};
+};
+
+class BladeDirectionGuard {
+ public:
+  bool allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now);
+  void idle() { pending_since_ = {}; }
+
+ private:
+  std::optional<bool> direction_;
+  Clock::time_point pending_since_{};
 };
 
 class TemperatureGuard {

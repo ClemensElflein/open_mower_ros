@@ -28,6 +28,8 @@
 #include "MetaServiceInterfaceBase.hpp"
 #include "gps_fixture.hpp"
 #include "MowerServiceInterfaceBase.hpp"
+#include "V1EscServiceInterfaceBase.hpp"
+#include "v1_esc_service.hpp"
 #include "ll_datatypes.h"
 #include "serial.hpp"
 #include "service_ids.h"
@@ -125,6 +127,7 @@ struct Fixture {
     esc.fw_version_major = 1;
     esc.voltage_input = 28;
     esc.temperature_pcb = 24;
+    esc.temperature_motor = 26;
     esc.duty_cycle = l;
     esc.tacho_absolute = lt;
     esc.direction = l < 0;
@@ -189,6 +192,29 @@ class Mower final : public MowerServiceInterfaceBase {
   std::atomic<float> rpm{};
  private:
   void OnMowerMotorRPMChanged(const float& value) override { rpm = value; }
+};
+
+class EscTelemetry final : public V1EscServiceInterfaceBase {
+ public:
+  explicit EscTelemetry(serviceif::Context ctx) : V1EscServiceInterfaceBase(esc_service_id, ctx) {}
+  std::atomic<double> left_motor_temp{NAN}, blade_rpm{NAN};
+  std::atomic<bool> wheel_rpm_reported{};
+  std::atomic<uint32_t> left_ticks{}, right_ticks{};
+
+ private:
+  void OnControllerChanged(const uint8_t& value) override { controller_ = value; }
+  void OnTicksChanged(const uint32_t& value) override {
+    if (controller_ == 0) left_ticks = value;
+    if (controller_ == 1) right_ticks = value;
+  }
+  void OnRPMChanged(const double& value) override {
+    if (controller_ == 2) blade_rpm = value;
+    else wheel_rpm_reported = true;
+  }
+  void OnMotorTemperatureChanged(const double& value) override {
+    if (controller_ == 0) left_motor_temp = value;
+  }
+  uint8_t controller_{UINT8_MAX};
 };
 
 class Gps final : public GpsServiceInterfaceBase {
@@ -265,7 +291,8 @@ void esc_config(std::ostream& out, const char* name, const Tty& tty, bool yfr4) 
   out << name << ".port=" << tty.name << '\n' << name << ".type=" << (yfr4 ? "xesc_yfr4" : "xesc_2040") << '\n'
       << name << ".motor_current_limit=8\n" << name << ".min_pcb_temp=0\n" << name << ".max_pcb_temp=80\n";
   if (!yfr4) {
-    out << name << ".acceleration=2\n" << name << ".min_motor_temp=0\n" << name << ".max_motor_temp=80\n";
+    out << name << ".acceleration=2\n" << name << ".has_motor_temp=true\n"
+        << name << ".min_motor_temp=0\n" << name << ".max_motor_temp=80\n";
     for (size_t i = 0; i < 8; ++i) out << name << ".hall_table_" << i << '=' << i << '\n';
   }
 }
@@ -318,10 +345,11 @@ void run(const char* executable) {
   Emergency emergency(context);
   Drive drive(context);
   Mower mower(context);
+  EscTelemetry esc(context);
   Gps gps(context);
   Meta meta(context);
   Panel panel(context);
-  emergency.Start(); drive.Start(); mower.Start(); gps.Start(); meta.Start(); panel.Start();
+  emergency.Start(); drive.Start(); mower.Start(); esc.Start(); gps.Start(); meta.Start(); panel.Start();
   try {
     const auto until = [&](auto done, Clock::duration timeout, bool heartbeat, bool command) {
       const auto deadline = Clock::now() + timeout;
@@ -354,6 +382,10 @@ void run(const char* executable) {
         "V1 very-long S2 gesture collapsed into ordinary S2");
     require(until([&] { return fixture.l > 0.24 && fixture.r < -0.32 && fixture.m > 0.29 && mower.rpm == 2500 &&
         drive.speed > 0.001 && drive.yaw > 0.001; }, 2s, true, true), "duty, measured RPM or independent odometry did not follow command");
+    require(until([&] { return esc.left_motor_temp == 26 && esc.blade_rpm == 2500 &&
+        esc.left_ticks > 0 && esc.right_ticks > 0; }, 1s, true, true),
+        "measured ESC telemetry did not cross the bridge extension");
+    require(!esc.wheel_rpm_reported, "a 2040 controller was reported as measuring RPM");
     require(!other_client_claims(context), "active client lost its lease to a second claimant");
     auto version = uint16_t{};
     require(meta.CallGetMajorVersion(version, 200) && version == 1, "bridge contract version");

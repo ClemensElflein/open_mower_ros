@@ -188,3 +188,24 @@ def test_legacy_gamepad_is_imported_and_modern_config_can_disable_it(tmp_path, m
     cfg["hardware"]["gamepad"] = {"profile": "steam_touch", "device": "/dev/input/../../other"}
     with pytest.raises(ConfigError, match="joystick path"):
         runtime(cfg, tmp_path / "data")
+
+
+def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
+    from openmower_bringup.runtime import runtime
+
+    cfg = read_yaml(REPO / "ros2/src/openmower_bringup/config/simulation.yaml")
+    services = cfg["parameters"]["ll"]["services"]
+    services["gps"].update(datum_lat=-34.15, datum_long=151.10, datum_height=23.5)
+    services["power"].update(system_current=3.0, charge_re_charge_voltage=0, log_debug=True)
+    cfg["parameters"]["mower_logic"]["randomize_mow_motor_direction"] = True
+    cfg["nodes"]["localization"] = {"max_gps_accuracy": 0.13}
+    params = runtime(cfg, tmp_path)
+    assert params["localization"]["local_cartesian"]
+    comms = params["mower_comms"]
+    assert comms["gps_datum_set"] and not comms["gps_absolute"]
+    assert (comms["gps_datum_lat"], comms["gps_datum_lon"], comms["gps_datum_height"]) == (-34.15, 151.10, 23.5)
+    assert comms["system_current"] == 3.0 and comms["charge_re_charge_voltage"] == 0
+    assert comms["power_log_debug"] and comms["blade_reversible"] and comms["max_gps_accuracy"] == 0.13
+    services["power"]["charge_re_charge_voltage"] = 4
+    with pytest.raises(ConfigError, match="charge_re_charge_voltage"):
+        runtime(cfg, tmp_path)

@@ -8,4 +8,10 @@ Sensors publish on `hardware/imu`, `hardware/twist`, `hardware/battery`, `hardwa
 
 The motor temperature hold enters at `motor_hot_temperature` and clears with a fresh reading at or below `motor_cold_temperature`. `motor_temperature_required` blocks the blade when that measurement is unavailable. The aggregate diagnostics expose that uncertainty.
 
+The reliable transient-local `hardware/telemetry` message carries measured ESC, charger, and BMS observations. Unsupported or expired readings use validity flags and NaN. Pinned V2 wheel firmware reports controller status, PCB temperature, current, and ticks. V1 bridges report the additional ESC readings supported by their serial protocol. An xESC 2040 does not report RPM.
+
+Local-XY V2 rover coordinates are reversed from UTM offsets using the configured datum for NTRIP. The caster position is separate from the RTK qualification of the mower pose. V2 peers that supply measured absolute yaw publish it in the map grid with a matching fix stamp. The pinned V2 firmware only transmits position and velocity, so it continues to use the reference estimator's independent heading qualification.
+
+Optional V2 power settings migrate from `ll.services.power`. The `charge_re_charge_voltage` register values 0–3 select 93.0%, 94.3%, 95.2%, and 97.6% respectively. `system_current` is the wall supply limit in amperes. Firmware hardware current limits remain active.
+
 Battery and dock voltage use the board ADC first. V2 can fall back to smart-pack battery frames received within five seconds and then charger readings. V1 uses its board ADC. A critical voltage requests return immediately. The ordinary empty threshold uses the maximum over a 20-second window to ignore brief droop. Smart-pack diagnostics expose cycle count, normalized status bits, and the raw pack register when present.

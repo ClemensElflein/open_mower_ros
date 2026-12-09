@@ -1,4 +1,5 @@
 # Controller status uses the firmware ESC state codes.
+uint8 DISCONNECTED=99
 bool status_valid
 uint8 status
 bool ticks_valid

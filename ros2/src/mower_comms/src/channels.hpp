@@ -1,13 +1,14 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <mutex>
-#include <limits>
 #include <string>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <openmower_interfaces/msg/hardware_telemetry.hpp>
 #include <xbot-service-interface/XbotServiceInterface.hpp>
 
 #include "authority.hpp"
@@ -18,25 +19,40 @@ struct Settings {
   explicit Settings(rclcpp::Node& node);
   std::string profile, bind_ip, peer_ip, firmware_variant, input_config_file, emergency_latch_file;
   std::string base_frame, imu_frame, gps_frame;
-  bool commissioned{}, enable_blade{}, enable_gps{}, enable_bms{}, enable_input{}, gps_absolute{}, gps_nmea{}, motor_temperature_required{};
+  bool commissioned{}, enable_blade{}, blade_reversible{}, motor_temperature_required{};
+  bool enable_gps{}, enable_bms{}, enable_input{}, gps_absolute{}, gps_datum_set{}, gps_nmea{};
   double wheel_distance{}, ticks_per_meter{}, linear_per_duty{}, angular_per_duty{}, blade_target{};
   double battery_low{}, battery_full{}, battery_critical_low{}, battery_critical_high{}, dock_voltage{}, motor_hot{}, motor_cold{};
   int motor_temperature_timeout_ms{};
   double battery_empty{}, charge_voltage{}, charge_current{}, charge_termination_current{}, charge_precharge_current{};
+  double system_current{};
+  int charge_recharge_voltage{};
+  bool power_log_debug{};
   int gps_baudrate{}, gps_uart{};
+  double gps_datum_lat{}, gps_datum_lon{}, gps_datum_height{}, max_gps_accuracy{};
   std::vector<int64_t> axis_remap;
+};
+
+struct EscReading {
+  Clock::time_point time{};
+  openmower_interfaces::msg::EscTelemetry values{};
 };
 
 struct Samples {
   std::array<bool, 16> claimed{};
   uint64_t generation{};
-  bool peers_match{}, compatible{};
+  bool peers_match{}, compatible{}, v1_esc_matches{};
   std::string firmware, robot_variant;
   Clock::time_point emergency_time{}, left_time{}, right_time{}, blade_time{}, rpm_time{}, rain_time{}, motor_temperature_time{};
   uint16_t emergency{};
   bool left_ok{}, right_ok{}, blade_ok{}, rain{};
+  std::array<openmower_interfaces::msg::EscTelemetry, 3> esc;
+  std::array<EscReading, 3> v1_esc;
+  std::array<uint32_t, 2> wheel_ticks{};
+  Clock::time_point wheel_ticks_time{};
   PowerReading power;
   PackReading pack;
+  openmower_interfaces::msg::BmsTelemetry bms{};
   uint64_t power_generation{}, pack_generation{};
   double blade_rpm{std::numeric_limits<double>::quiet_NaN()};
   double motor_temperature{std::numeric_limits<double>::quiet_NaN()};

@@ -15,6 +15,9 @@ struct PowerReading {
   double contact_adc{unknown_voltage}, contact_charger{unknown_voltage};
   double charging_current{unknown_voltage}, percentage{unknown_voltage};
   bool charger_enabled{};
+  bool charger_enabled_valid{};
+  double dcdc_input_current{unknown_voltage}, charger_input_current{unknown_voltage};
+  std::string charging_status;
 };
 
 struct PackReading {
@@ -31,6 +34,7 @@ struct VoltageReading {
 
 bool valid_voltage(double voltage);
 bool fresh_power(const PowerReading& board, Clock::time_point now);
+bool fresh_pack(const PackReading& pack, Clock::time_point now);
 VoltageReading battery_voltage(const PowerReading& board, const PackReading& pack, Clock::time_point now, bool v1);
 VoltageReading contact_voltage(const PowerReading& board, Clock::time_point now, bool v1);
 bool charging(const PowerReading& board, Clock::time_point now);

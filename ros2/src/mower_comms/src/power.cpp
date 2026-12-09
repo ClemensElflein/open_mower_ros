@@ -18,11 +18,12 @@ bool fresh(Clock::time_point time, Clock::time_point now, Clock::duration age) {
 bool valid_voltage(double voltage) { return std::isfinite(voltage) && voltage > 0; }
 
 bool fresh_power(const PowerReading& board, Clock::time_point now) { return fresh(board.time, now, power_age); }
+bool fresh_pack(const PackReading& pack, Clock::time_point now) { return fresh(pack.time, now, pack_age); }
 
 VoltageReading battery_voltage(const PowerReading& board, const PackReading& pack, Clock::time_point now, bool v1) {
   if (fresh_power(board, now) && valid_voltage(board.battery_adc)) return {board.battery_adc, PowerSource::BoardAdc, board.time};
   if (v1) return {};
-  if (fresh(pack.time, now, pack_age) && valid_voltage(pack.voltage)) return {pack.voltage, PowerSource::SmartPack, pack.time};
+  if (fresh_pack(pack, now) && valid_voltage(pack.voltage)) return {pack.voltage, PowerSource::SmartPack, pack.time};
   if (fresh_power(board, now) && valid_voltage(board.battery_charger)) return {board.battery_charger, PowerSource::Charger, board.time};
   return {};
 }

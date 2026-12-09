@@ -1,0 +1,33 @@
+{
+  "type": "V1EscService",
+  "version": 1,
+  "inputs": [],
+  "outputs": [
+    {
+      "id": 0,
+      "name": "Controller",
+      "type": "uint8_t"
+    },
+    {
+      "id": 1,
+      "name": "Ticks",
+      "type": "uint32_t"
+    },
+    {
+      "id": 2,
+      "name": "RPM",
+      "type": "double"
+    },
+    {
+      "id": 3,
+      "name": "Motor Temperature",
+      "type": "double"
+    },
+    {
+      "id": 4,
+      "name": "Fault",
+      "type": "uint32_t"
+    }
+  ],
+  "registers": []
+}

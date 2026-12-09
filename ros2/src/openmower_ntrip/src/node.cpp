@@ -1,5 +1,7 @@
 #include <ros_ntrip_client/ntrip_client.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -83,20 +85,32 @@ class ClientNode : public rclcpp::Node {
     client_ = std::make_unique<ros_ntrip_client::NtripClient>(cfg);
     if (fixed)
       client_->updateGgaSentence(gga(lat, lon, height));
-    else
+    else {
       uplink_ = create_subscription<std_msgs::msg::String>("hardware/gga", 5, [this](const std_msgs::msg::String& msg) {
+        if (msg.data.empty()) {
+          clear_live_gga();
+          return;
+        }
         if (msg.data.size() > 128 || (msg.data.rfind("$GPGGA,", 0) != 0 && msg.data.rfind("$GNGGA,", 0) != 0)) return;
         last_sentence_ = msg.data;
         received_ = std::chrono::steady_clock::now();
         client_->updateGgaSentence(last_sentence_);
       });
+      // The hardware may produce a sentence every ten seconds. Expire the
+      // cached reconnect position if the position stream stops altogether.
+      expiry_ = create_wall_timer(std::chrono::seconds(1), [this] {
+        if (!last_sentence_.empty() && std::chrono::steady_clock::now() - received_ > std::chrono::seconds(12)) {
+          clear_live_gga();
+        }
+      });
+    }
     if (interval > 0)
       timer_ = create_wall_timer(std::chrono::duration<double>(interval), [this, fixed, lat, lon, height, interval] {
         if (fixed)
           client_->updateGgaSentence(gga(lat, lon, height));
         else if (!last_sentence_.empty() &&
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - received_).count() <=
-                     std::max(5., 2 * interval))
+                     std::min(12., std::max(5., 2 * interval)))
           client_->updateGgaSentence(last_sentence_);
       });
     if (!client_->start(
@@ -117,10 +131,16 @@ class ClientNode : public rclcpp::Node {
   }
 
  private:
+  void clear_live_gga() {
+    if (last_sentence_.empty()) return;
+    last_sentence_.clear();
+    client_->updateGgaSentence({});
+  }
+
   rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr correction_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr uplink_;
-  rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::TimerBase::SharedPtr timer_, expiry_;
   std::unique_ptr<ros_ntrip_client::NtripClient> client_;
   std::chrono::steady_clock::time_point received_{};
   std::string last_sentence_;

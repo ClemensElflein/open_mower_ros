@@ -12,5 +12,6 @@
   <depend>std_msgs</depend>
   <depend>diagnostic_msgs</depend>
   <depend>openmower_interfaces</depend>
+  <depend>geographiclib</depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

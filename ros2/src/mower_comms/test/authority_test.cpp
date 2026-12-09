@@ -3,6 +3,7 @@
 #include "wire_peer.hpp"
 
 #include <unistd.h>
+#include <cmath>
 #include <stdexcept>
 
 using namespace mower_comms;
@@ -78,6 +79,15 @@ int main() {
   check(unknown.known && unknown.active);
   const auto no_evidence = observe_emergency(0x8000, 0x4, 0x100, 1, false);
   check(!no_evidence.known && !no_evidence.active);
+  BladeDirectionGuard direction;
+  check(!direction.allow(false, 0, arrival, arrival));
+  check(!direction.allow(false, 0, arrival + 100ms, arrival + 400ms));
+  check(direction.allow(false, 0, arrival + 400ms, arrival + 401ms));
+  check(direction.allow(false, 2000, arrival + 450ms, arrival + 451ms));
+  check(!direction.allow(true, 2000, arrival + 500ms, arrival + 501ms));
+  check(!direction.allow(true, 800, arrival + 850ms, arrival + 851ms));
+  check(!direction.allow(true, NAN, arrival + 880ms, arrival + 881ms));
+  check(direction.allow(true, 0, arrival + 900ms, arrival + 901ms));
   TemperatureGuard motor;
   check(motor.update(72, arrival, arrival, 70, 40, 1s) == true);
   check(motor.update(62, arrival + 100ms, arrival + 100ms, 70, 40, 1s) == true);

@@ -85,11 +85,19 @@ def runtime(config, data_dir):
         "enable_blade": cut_enabled,
         "emergency_latch_file": str(safety / "hardware-emergency"),
         "enable_gps": bool(gnss) or simulated,
-        "gps_absolute": gnss.get("absolute_coords", True),
+        "gps_absolute": profile == "v1" or gnss.get("absolute_coords", True),
+        "gps_datum_set": "datum_lat" in gnss and "datum_long" in gnss,
+        "blade_reversible": False,
         "dock_contact_voltage": 5.0,
         "motor_hot_temperature": 70.0,
         "motor_cold_temperature": 40.0,
     }
+    comms.update(_copy_params(
+        gnss,
+        [("datum_lat", "gps_datum_lat", float), ("datum_long", "gps_datum_lon", float),
+         ("datum_height", "gps_datum_height", float)],
+    ))
+    comms.update(_copy_params(logic, [("randomize_mow_motor_direction", "blade_reversible", bool)]))
     if "bind_ip" in ll:
         comms["bind_ip"] = ll["bind_ip"]
     if profile == "v2":
@@ -116,9 +124,18 @@ def runtime(config, data_dir):
             ],
         )
     )
-    for key in ("charge_current", "charge_voltage", "charge_termination_current", "charge_precharge_current"):
-        if power.get(key, -1) > 0:
-            comms[key] = float(power[key])
+    optional_currents = ("charge_current", "charge_voltage", "charge_termination_current",
+                         "charge_precharge_current", "system_current")
+    comms.update({
+        key: value for key, value in _copy_params(power, [(key, key, float) for key in optional_currents]).items()
+        if value > 0
+    })
+    recharge = power.get("charge_re_charge_voltage", -1)
+    if type(recharge) is not int or recharge not in (-1, 0, 1, 2, 3):
+        raise ConfigError("power.charge_re_charge_voltage must be -1 or an integer from 0 to 3")
+    comms.update(_copy_params(power, [
+        ("charge_re_charge_voltage", "charge_re_charge_voltage", int), ("log_debug", "power_log_debug", bool)
+    ]))
     comms.update(
         _copy_params(
             logic, [(key, key, float) for key in ("motor_hot_temperature", "motor_cold_temperature")]
@@ -189,9 +206,7 @@ def runtime(config, data_dir):
     localization.update(
         _copy_params(gnss, [("datum_lat", "datum_lat", float), ("datum_long", "datum_long", float)])
     )
-    localization.update(
-        datum_set="datum_lat" in gnss and "datum_long" in gnss, local_cartesian=not comms["gps_absolute"]
-    )
+    localization.update(datum_set=comms["gps_datum_set"], local_cartesian=not comms["gps_absolute"])
     monitoring = settings.get("xbot_monitoring", {})
     gateway = _copy_params(
         monitoring,
@@ -237,6 +252,8 @@ def runtime(config, data_dir):
         enable_blade=cut_enabled,
         emergency_latch_file=comms["emergency_latch_file"],
     )
+    if "max_gps_accuracy" in result["localization"]:
+        result["mower_comms"]["max_gps_accuracy"] = result["localization"]["max_gps_accuracy"]
     result["mission"].update(enable_mower=cut_enabled, checkpoint_path=mission["checkpoint_path"])
     result["gateway"]["simulation_enabled"] = simulated
     if footprint:

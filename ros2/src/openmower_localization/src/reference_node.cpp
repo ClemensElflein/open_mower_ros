@@ -12,6 +12,7 @@
 #include <memory>
 #include <nav_msgs/msg/odometry.hpp>
 #include <openmower_interfaces/msg/gnss_course.hpp>
+#include <openmower_interfaces/msg/gnss_heading.hpp>
 #include <openmower_interfaces/msg/hardware_status.hpp>
 #include <openmower_interfaces/msg/localization_status.hpp>
 #include <optional>
@@ -29,6 +30,7 @@
 
 namespace {
 using geometry_msgs::msg::PoseWithCovarianceStamped;
+using Heading = openmower_interfaces::msg::GnssHeading;
 using geometry_msgs::msg::TransformStamped;
 using geometry_msgs::msg::TwistStamped;
 using geometry_msgs::msg::TwistWithCovarianceStamped;
@@ -172,6 +174,15 @@ class ReferenceNode : public rclcpp::Node {
         course_fix_frame_ = msg.header.frame_id;
         course_grid_convergence_ = convergence * pi / 180.0;
         update_course();
+        update_vehicle_heading();
+      }
+    });
+    vehicle_heading_sub_ = create_subscription<Heading>("hardware/gnss_heading", sensors, [this](const Heading& msg) {
+      if (!local_input_ && gps_enabled_ && msg.header.frame_id == "map" &&
+          std::isfinite(msg.yaw_rad) && std::isfinite(msg.variance_rad2) &&
+          msg.variance_rad2 > 0 && msg.variance_rad2 < 0.04 && accept(vehicle_heading_stamp_, msg.header.stamp)) {
+        vehicle_heading_ = msg;
+        update_vehicle_heading();
       }
     });
     course_sub_ = create_subscription<Course>("hardware/gnss_course", sensors, [this](const Course& msg) {
@@ -223,6 +234,7 @@ class ReferenceNode : public rclcpp::Node {
       baseline_.reset();
       recovery_.reset();
       course_.reset();
+      vehicle_heading_.reset();
     }
     gps_enabled_ = enable;
   }
@@ -243,6 +255,16 @@ class ReferenceNode : public rclcpp::Node {
       baseline_.reset();
       recovery_.reset();
     }
+  }
+  void update_vehicle_heading() {
+    if (!vehicle_heading_) return;
+    if (!fresh(vehicle_heading_stamp_, max_age_) || vehicle_heading_stamp_.stamp < last_fix_input_.stamp) {
+      vehicle_heading_.reset();
+      return;
+    }
+    if (!fix_good_ || !fresh(fix_, max_age_) || fix_.stamp != vehicle_heading_stamp_.stamp) return;
+    heading(vehicle_heading_->yaw_rad, vehicle_heading_->variance_rad2, vehicle_heading_stamp_);
+    vehicle_heading_.reset();
   }
   void heading(double yaw, double variance, const Sample& sample) {
     if (!std::isfinite(yaw) || !std::isfinite(variance) || variance <= 0 || variance > 0.09) return;
@@ -392,6 +414,7 @@ class ReferenceNode : public rclcpp::Node {
     }
     filter_.updatePosition(x, y, variance);
     fix_ = last_fix_input_;
+    position_accuracy_ = std::sqrt(variance);
     last_x_ = x;
     last_y_ = y;
     travel_since_fix_ = 0;
@@ -469,6 +492,7 @@ class ReferenceNode : public rclcpp::Node {
     status.position_valid =
         gps_enabled_ && fix_good_ && fresh(fix_, max_age_) && fresh(wheel_, max_age_) && fresh(imu_, max_age_);
     status.heading_valid = status.dock_pose_valid || (status.position_valid && fresh(heading_, heading_age_));
+    status.position_accuracy = gps_enabled_ && fix_good_ && fresh(fix_, max_age_) ? position_accuracy_ : -1.0;
     if (!status.position_valid)
       status.fault_code = "POSITION_UNAVAILABLE";
     else if (!status.heading_valid)
@@ -485,6 +509,9 @@ class ReferenceNode : public rclcpp::Node {
   int zone_ = -1;
   Sample imu_, wheel_, last_fix_input_, fix_, heading_, velocity_, hardware_, dock_ref_, course_stamp_;
   std::optional<Course> course_;
+  std::optional<Heading> vehicle_heading_;
+  Sample vehicle_heading_stamp_;
+  double position_accuracy_{NAN};
   MotionHistory course_wheels_, course_gyros_;
   std::string course_fix_frame_;
   double course_grid_convergence_{};
@@ -501,6 +528,7 @@ class ReferenceNode : public rclcpp::Node {
   rclcpp::Subscription<PoseWithCovarianceStamped>::SharedPtr dock_sub_;
   rclcpp::Subscription<NavSatFix>::SharedPtr fix_sub_;
   rclcpp::Subscription<Course>::SharedPtr course_sub_;
+  rclcpp::Subscription<Heading>::SharedPtr vehicle_heading_sub_;
   rclcpp::Subscription<PoseWithCovarianceStamped>::SharedPtr local_sub_;
   rclcpp::Subscription<TwistWithCovarianceStamped>::SharedPtr velocity_sub_;
   rclcpp::Publisher<PoseWithCovarianceStamped>::SharedPtr pose_pub_;
