@@ -221,6 +221,27 @@ _register("INVALID_COMMAND_REQUEST COMMAND_REJECTED UNKNOWN_COMMAND NOT_RECORDIN
           "NO_ACTIVE_SEGMENT NO_EMERGENCY_TO_ACKNOWLEDGE",
           "operator", "The requested command is unavailable for the current mower state.", "requested command",
           "Refresh mower status and choose an available action.", "The mower accepts an available action.")
+_register("MANUAL_MOWING_HOLD", "waiting", "Mowing is held by the operator's pause setting.", "automatic mowing",
+          "Check the manual mowing pause setting before resuming the job.",
+          "The pause is cleared and the mower accepts Resume.")
+_register("LOCALIZATION_HOLD GPS_TIMEOUT LOCALIZATION_RESUME_REQUIRED RECOVERY_LOCALIZATION_LOST", "waiting",
+          "The mower stopped after losing qualified position or heading.", "autonomous travel",
+          "Check receiver and correction status, then verify positioning before resuming.",
+          "The estimator reports a qualified pose and the mission resumes from confirmed progress.")
+_register("ALIGNMENT_BLADE_NOT_STOPPED RECOVERY_BLADE_NOT_STOPPED", "operator",
+          "The mower could not confirm a stopped blade before manoeuvring.", "recovery and alignment",
+          "Keep clear and check the blade controller feedback once the mower is safely powered down.",
+          "Fresh feedback confirms the blade is stationary before the manoeuvre begins.")
+_register("RECOVERY_INTERLOCK OUTLINE_ALIGNMENT_INTERLOCK", "waiting",
+          "A docking or odometry interlock blocked the manoeuvre.", "recovery and alignment",
+          "Check dock contact and fresh local odometry from the current position.",
+          "The manoeuvre prerequisites pass before movement resumes.")
+_register("APPROACH_ACTION_TIMEOUT OUTLINE_APPROACH_UNAVAILABLE SEGMENT_APPROACH_FAILED RECOVERY_MOTION_FAILED",
+          "operator", "The mower could not verify its approach to the current pass.", "path approach",
+          "Check the map, the path entrance and the current position before resuming.",
+          "The mower verifies a reachable pass entrance and the approach completes.")
+_register("RECORDING_POLYGON_TOO_SHORT", "operator", "The polygon had too few points to keep.", "area recording",
+          "Record three or more distinct boundary points.", "The recorded boundary passes the polygon checks.")
 _register("COMPONENT_ERROR MISSION_INTERNAL_ERROR", "operator", "A mower component reported an unexpected fault.",
           "component availability", "Inspect the component's local journal for the diagnostic detail.",
           "The component reports healthy status again.")
@@ -236,4 +257,9 @@ WAITING_CODES = {"READY", "IDLE", "COMMAND_ACCEPTED", "ACCEPTED", "DOCK_REQUESTE
                  "BLADE_OFF_SEGMENT_VERIFIED", "DOCK_RECORDING_SAVED", "IDLE_EXTENSION_STARTED",
                  "MANUAL_INPUT_RELEASED", "MANUAL_MOWING_AUTHORIZED", "MANUAL_MOWING_STOPPED", "MAP_CLEARED",
                  "PASSIVE_STATE_OUTCOME", "RECORDING_COLLECTION_STARTED", "RECORDING_COLLECTION_STOPPED",
-                 "REDOCK_AUTHORIZED", "SKIP_REQUESTED"}
+                 "REDOCK_AUTHORIZED", "SKIP_REQUESTED", "APPROACH_RECOVERY", "RECOVERY_APPROACH_RETRY",
+                 "RECOVERY_FORWARD_ATTEMPT", "RECOVERY_FORWARD_ONLY", "LOCALIZATION_REACQUIRED",
+                 "DOCK_APPROACH_RECORDED", "RECORDING_AUTOMATIC_ENABLED", "RECORDING_AUTOMATIC_DISABLED",
+                 "RECORDING_DRAFT_DISCARDED", "POLYGON_ALREADY_ACTIVE_OR_DOCK_RECORDING",
+                 "POLYGON_COLLECTION_INACTIVE", "MANUAL_COLLECTION_INACTIVE", "NO_RECORDED_BOUNDARY",
+                 "AUTOMATIC_COLLECTION_INACTIVE", "AUTOMATIC_COLLECTION_UNAVAILABLE"}

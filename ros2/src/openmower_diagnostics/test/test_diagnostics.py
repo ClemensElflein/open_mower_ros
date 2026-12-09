@@ -135,6 +135,8 @@ def test_catalog_is_actionable():
     'MANUAL_INPUT_REQUIRED', 'MANUAL_INPUT_EXPIRED', 'MANUAL_INPUT_INVALID', 'MANUAL_MOWING_INTERLOCK',
     'MANUAL_MOWING_DOCKED', 'MANUAL_MOWING_ACTIVE', 'MANUAL_MOWING_INACTIVE',
     'MAP_EDIT_NOT_ALLOWED', 'STOP_BEFORE_EDITING_MAP', 'MAP_CLEAR_FAILED',
+    'MANUAL_MOWING_HOLD', 'ALIGNMENT_BLADE_NOT_STOPPED', 'RECOVERY_MOTION_FAILED',
+    'RECORDING_POLYGON_TOO_SHORT', 'GPS_TIMEOUT',
 ])
 def test_reported_faults_have_local_help_without_widening_telemetry(code):
     assert safe_code(code) == code
@@ -153,7 +155,8 @@ def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
     mission = observations['mission']
     for code in ('DOCK_RECORDING_SAVED', 'IDLE_EXTENSION_STARTED', 'MANUAL_INPUT_RELEASED', 'MANUAL_MOWING_AUTHORIZED',
                  'MANUAL_MOWING_STOPPED', 'MAP_CLEARED', 'PASSIVE_STATE_OUTCOME', 'RECORDING_COLLECTION_STARTED',
-                 'RECORDING_COLLECTION_STOPPED', 'REDOCK_AUTHORIZED', 'SKIP_REQUESTED'):
+                 'RECORDING_COLLECTION_STOPPED', 'REDOCK_AUTHORIZED', 'SKIP_REQUESTED',
+                 'RECORDING_AUTOMATIC_ENABLED', 'RECORDING_DRAFT_DISCARDED', 'RECOVERY_FORWARD_ATTEMPT'):
         mission['code'] = code
         status = assess(config, data, observations=observations, now=502)
         assert status['observations']['mission']['code'] == code

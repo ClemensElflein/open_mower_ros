@@ -13,7 +13,7 @@ MAX_RUN_SECONDS = 12 * 60 * 60
 MAX_EVENTS = 512
 MISSION_STATES = frozenset({
     'Ready', 'Docked', 'Recording', 'Undocking', 'Acquire', 'Planning', 'Transit', 'SpinUp', 'Cutting',
-    'Transfer', 'NavigationTest', 'DockTransit', 'DockApproach', 'DockSettle', 'DockReacquire', 'Paused', 'Emergency',
+    'Transfer', 'NavigationTest', 'RecoveryBackup', 'RecoveryForward', 'DockTransit', 'DockApproach', 'DockSettle', 'DockReacquire', 'Paused', 'Emergency',
 })
 LOG_CODES = frozenset({
     'V1_MAINBOARD_STALE', 'HARDWARE_EMERGENCY', 'HARDWARE_STATUS_STALE', 'XBOT_PEER_UNAVAILABLE',
