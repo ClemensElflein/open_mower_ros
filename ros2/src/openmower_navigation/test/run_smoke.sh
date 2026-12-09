@@ -4,11 +4,13 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 provider=${1:-slic3r}
 if [[ $provider != slic3r && $provider != example && $provider != legacy && $provider != fields2cover ]]; then
-    echo 'Usage: run_smoke.sh [slic3r|example|legacy|fields2cover]' >&2
+    echo 'Usage: run_smoke.sh [slic3r|example|legacy|fields2cover] [ARTIFACT_DIRECTORY]' >&2
     exit 2
 fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-77}"
-run_dir=$(mktemp -d "${TMPDIR:-/tmp}/openmower-navigation.XXXXXX")
+artifacts=${2:-${TMPDIR:-/tmp}}
+mkdir -p "$artifacts"
+run_dir=$(mktemp -d "$artifacts/openmower-navigation-$provider.XXXXXX")
 echo "ROS smoke logs are in $run_dir"
 cd "$run_dir"
 pids=()

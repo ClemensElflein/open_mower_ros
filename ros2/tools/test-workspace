@@ -40,7 +40,7 @@ providers=(slic3r example legacy)
 if [[ "${OPENMOWER_BUILD_FIELDS2COVER:-OFF}" == ON ]]; then providers+=(fields2cover); fi
 for provider in "${providers[@]}"; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
-    bash "$repo_dir/ros2/src/openmower_navigation/test/run_smoke.sh" "$provider"
+    bash "$repo_dir/ros2/src/openmower_navigation/test/run_smoke.sh" "$provider" "$work_dir/artifacts/navigation"
 done
 for plant in fast gazebo; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
