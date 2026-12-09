@@ -68,16 +68,18 @@ class Scenario:
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
         self.transitions = []
+        self.motion = None
+        self.motion_permits = 0
         self.physical_trace = []
         self.broker_connected = False
         snapshots = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for kind, topic, attr, qos in [
             (MissionState, "mission/state", "state", snapshots),
             (HardwareStatus, "hardware/status", "hardware", qos_profile_sensor_data),
-            (ActuatorCommand, "hardware/command", "output", 10),
             (PoseWithCovarianceStamped, "localization/pose", "pose", qos_profile_sensor_data),
         ]:
             self.node.create_subscription(kind, topic, lambda m, key=attr: setattr(self, key, m), qos)
+        self.node.create_subscription(ActuatorCommand, "hardware/command", self.actuator_command, 10)
         self.node.create_subscription(MissionState, "mission/transitions", self.transitions.append, 128)
         self.node.create_subscription(String, "gateway/status", self.gateway_status, snapshots)
         self.node.create_subscription(Odometry, "simulation/observed_odom", self.physical_pose, 30)
@@ -87,7 +89,14 @@ class Scenario:
     def gateway_status(self, message):
         self.broker_connected = json.loads(message.data).get("local_connected") is True
 
+    def actuator_command(self, message):
+        self.output = message
+        if message.enable_drive or message.enable_blade:
+            self.motion_permits += 1
+
     def physical_pose(self, message):
+        twist = message.twist.twist
+        self.motion = (time.monotonic(), abs(twist.linear.x), abs(twist.angular.z))
         p = message.pose.pose
         q = p.orientation
         angle = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
@@ -95,6 +104,15 @@ class Scenario:
             self.hardware and self.hardware.blade_feedback_valid and abs(self.hardware.blade_rpm) > 1
         )
         self.physical_trace.append((p.position.x, p.position.y, angle, spinning))
+
+    def actuators_stopped(self):
+        return (
+            self.output and not self.output.enable_drive and not self.output.enable_blade
+            and self.hardware and self.hardware.online and self.hardware.blade_feedback_valid
+            and abs(self.hardware.blade_rpm) < 1
+            and self.motion and time.monotonic() - self.motion[0] < 1.0
+            and self.motion[1] < 0.01 and self.motion[2] < 0.03
+        )
 
     def wait_for_navigation(self):
         for name in ("controller_server", "bt_navigator"):
@@ -242,25 +260,39 @@ class Scenario:
         self.wait(
             lambda: self.state.state == "Paused"
             and "Resume" in self.state.allowed_commands
-            and not self.output.enable_drive
-            and not self.output.enable_blade
-            and abs(self.hardware.blade_rpm) < 1,
+            and self.actuators_stopped(),
             "stopped wheels and blade, terminal goal",
         )
         saved = self.state
+        permits_before_restart = self.motion_permits
         self.stop(mission)
         self.launch("mission-restarted", run_mission)
         self.wait(
             lambda: self.state.session_id != saved.session_id
-            and self.state.state == "Paused"
-            and "Resume" in self.state.allowed_commands,
-            "restored checkpoint",
+            and (self.state.state == "Emergency"
+                 or (self.state.state == "Paused" and "Resume" in self.state.allowed_commands)),
+            "restored checkpoint or guarded hardware rediscovery",
+        )
+        if self.state.state == "Emergency":
+            assert self.state.reason_code == "HARDWARE_STATUS_UNKNOWN", self.state.reason_code
+            self.wait(
+                lambda: self.hardware.emergency_known and not self.hardware.emergency_active
+                and "AcknowledgeEmergency" in self.state.allowed_commands and self.actuators_stopped(),
+                "cleared hardware cause and stopped actuators after mission restart",
+            )
+            self.send("AcknowledgeEmergency", "restart-ack")
+            print("Acknowledged the hardware rediscovery stop after confirming rest.", flush=True)
+        self.wait(
+            lambda: self.state.state == "Paused" and "Resume" in self.state.allowed_commands
+            and not self.hardware.emergency_latched and self.actuators_stopped(),
+            "restored checkpoint and stopped actuators before explicit Resume",
         )
         assert (self.state.job_id, self.state.plan_id, self.state.confirmed_index) == (
             saved.job_id,
             saved.plan_id,
             saved.confirmed_index,
         )
+        assert self.motion_permits == permits_before_restart
         self.send("Resume", "resume")
         self.wait(
             lambda: any(
