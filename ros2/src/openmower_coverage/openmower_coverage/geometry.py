@@ -16,7 +16,7 @@ MAX_SAMPLES = 250_000
 MAX_VERTICES = 100_000
 MAX_SEGMENTS = 10_000
 COORDINATE_TOLERANCE = 2e-5
-TRACKING_MARGIN = 0.10
+TRACKING_MARGIN = 0.13
 
 
 @dataclass(frozen=True)
@@ -35,14 +35,15 @@ class Settings:
     min_turn_radius: float
     cut_width: float
     clearance_radius: float
+    tracking_margin: float = TRACKING_MARGIN
 
     @property
     def clearance(self):
-        return max(self.cut_width / 2.0, self.clearance_radius) + TRACKING_MARGIN
+        return max(self.cut_width / 2.0, self.clearance_radius) + self.tracking_margin
 
     def validate(self):
         for value in (self.angle, self.spacing, self.outer_offset, self.min_turn_radius,
-                      self.cut_width, self.clearance_radius):
+                      self.cut_width, self.clearance_radius, self.tracking_margin):
             if not math.isfinite(value):
                 raise ValueError('coverage settings must be finite')
         if self.fill_type not in (0, 1) or not 0.02 <= self.spacing <= 10.0:
@@ -50,7 +51,7 @@ class Settings:
         if not 0 <= self.overlap_count <= self.outline_count <= 32 or not 0.0 <= self.outer_offset <= 100.0:
             raise ValueError('coverage outline count, overlap or offset is unsupported')
         if (self.min_turn_radius < 0.0 or not 0.0 < self.cut_width <= 10.0 or
-                not 0.0 < self.clearance_radius <= 10.0):
+                not 0.0 < self.clearance_radius <= 10.0 or not 0.0 < self.tracking_margin <= 10.0):
             raise ValueError('coverage requires a positive cut width and clearance radius')
 
 
@@ -120,6 +121,7 @@ def validate_path(samples, zone, clearance, direction, settings):
     if zone.is_empty or not zone.covers(line) or line.distance(zone.boundary) < clearance - COORDINATE_TOLERANCE:
         raise ValueError('provider path lacks swept clearance in the authorized region')
     previous_heading = None
+    previous_start = None
     for start, end in zip(samples, samples[1:]):
         dx, dy = end[0] - start[0], end[1] - start[1]
         if math.hypot(dx, dy) < 1e-6:
@@ -127,10 +129,17 @@ def validate_path(samples, zone, clearance, direction, settings):
         heading = math.atan2(dy, dx) + (math.pi if direction == -1 else 0.0)
         if angle_error(heading, start[2]) > 0.15:
             raise ValueError('provider pose heading disagrees with the driving direction')
-        if (previous_heading is not None and angle_error(heading, previous_heading) > 0.02 and
-                (not settings.pivot or settings.min_turn_radius > 0.0)):
-            raise ValueError('provider path has a vertex requiring an unsupported turn')
+        if previous_start is not None and (not settings.pivot or settings.min_turn_radius > 0.0):
+            turn = angle_error(heading, previous_heading)
+            span = math.hypot(end[0] - previous_start[0], end[1] - previous_start[1])
+            # Menger curvature of three consecutive samples is 2*sin(turn)/span.
+            # The angle limit also rejects reversals and undersampled sharp corners.
+            if (turn > 0.25 or span < 1e-6 or
+                    (settings.min_turn_radius == 0.0 and turn > 1e-6) or
+                    2.0 * math.sin(turn) * settings.min_turn_radius > span * (1.0 + 1e-6)):
+                raise ValueError('provider path has an unsupported turn for this minimum radius')
         previous_heading = heading
+        previous_start = start
     if angle_error(previous_heading, samples[-1][2]) > 0.15:
         raise ValueError('provider endpoint heading disagrees with the driving direction')
 

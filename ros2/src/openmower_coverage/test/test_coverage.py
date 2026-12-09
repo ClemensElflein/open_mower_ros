@@ -60,3 +60,25 @@ def test_clearance_direction_and_turning_requirements_are_independent():
     with pytest.raises(ValueError, match='unsupported turn'):
         validate_path(corner, cut, SETTINGS.clearance, 1, replace(SETTINGS, pivot=False))
     validate_path(corner, cut, SETTINGS.clearance, 1, SETTINGS)
+
+
+@pytest.mark.parametrize('steps', [12, 32, 180])
+def test_minimum_radius_is_independent_of_sample_density(steps):
+    settings = replace(SETTINGS, min_turn_radius=2.0, pivot=False)
+    for radius in (0.2, 2.0, 3.0):
+        arc = []
+        for i in range(steps + 1):
+            angle = math.pi * i / (2 * steps)
+            arc.append((4 + radius * math.cos(angle), 4 + radius * math.sin(angle), angle + math.pi / 2))
+        if radius < settings.min_turn_radius:
+            with pytest.raises(ValueError, match='unsupported turn'):
+                validate_path(arc, Polygon(OUTLINE), settings.clearance, 1, settings)
+        else:
+            validate_path(arc, Polygon(OUTLINE), settings.clearance, 1, settings)
+
+
+def test_cut_footprint_reserves_configured_tracking_excursion():
+    settings = replace(SETTINGS, clearance_radius=0.4, cut_width=1.0, tracking_margin=0.25)
+    assert settings.clearance == 0.75
+    with pytest.raises(ValueError, match='swept clearance'):
+        validate_path([(1.0, 0.65, 0.0), (3.0, 0.65, 0.0)], Polygon(OUTLINE), settings.clearance, 1, settings)

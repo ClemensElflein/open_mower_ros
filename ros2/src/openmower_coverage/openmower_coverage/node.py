@@ -34,7 +34,7 @@ def settings_of(request):
                         request.outline_count, request.outline_overlap_count, request.skip_area_outline,
                         request.skip_obstacle_outlines, request.skip_fill, request.allow_reverse,
                         request.allow_pivot, request.min_turn_radius, request.cut_width,
-                        request.clearance_radius)
+                        request.clearance_radius, request.tracking_margin or TRACKING_MARGIN)
     settings.validate()
     return settings
 
@@ -89,6 +89,9 @@ class CoverageServer(Node):
         if provider is None:
             self.frame = self.declare_parameter('frame_id', 'map').value
             self.min_clearance = self.declare_parameter('minimum_clearance_radius', 0.38).value
+            self.min_tracking_margin = self.declare_parameter('minimum_tracking_margin', TRACKING_MARGIN).value
+            if not math.isfinite(self.min_tracking_margin) or not 0.0 < self.min_tracking_margin <= 10.0:
+                raise ValueError('minimum_tracking_margin must be positive and at most ten metres')
             if not math.isfinite(self.min_clearance) or self.min_clearance < 0.0:
                 raise ValueError('minimum_clearance_radius must be finite and nonnegative')
             target = self.declare_parameter('provider_action', 'coverage/providers/slic3r').value
@@ -256,6 +259,9 @@ class CoverageServer(Node):
     def plan_remote(self, request, canceled, deadline):
         if request.header.frame_id != self.frame or not request.map_revision or not request.area_id:
             raise ValueError('coverage requires the map frame, map revision and area ID')
+        if not math.isfinite(request.tracking_margin) or request.tracking_margin < 0:
+            raise ValueError('tracking_margin must be finite and nonnegative')
+        request.tracking_margin = max(request.tracking_margin, self.min_tracking_margin)
         settings = settings_of(request)
         if settings.clearance_radius < self.min_clearance:
             raise ValueError('requested clearance radius is below the configured footprint radius')
@@ -308,7 +314,7 @@ class CoverageServer(Node):
                 has_cut = True
                 region, clearance = cut_area, settings.clearance
             elif segment.kind == CoverageSegment.TRANSFER:
-                region, clearance = drivable, settings.clearance_radius + TRACKING_MARGIN
+                region, clearance = drivable, settings.clearance_radius + settings.tracking_margin
             else:
                 raise ValueError('provider did not classify the segment')
             validate_path(samples, region, clearance, segment.direction, settings)

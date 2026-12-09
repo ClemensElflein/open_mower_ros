@@ -19,6 +19,9 @@ bool allow_pivot
 float64 min_turn_radius
 float64 cut_width
 float64 clearance_radius
+# Additional clearance for allowed tracking and endpoint error, in metres.
+# Zero lets an external caller use the broker's minimum.
+float64 tracking_margin
 bool preview_only
 ---
 bool success

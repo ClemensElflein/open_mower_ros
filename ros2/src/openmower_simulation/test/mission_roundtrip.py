@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -13,15 +14,17 @@ import time
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
+from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
 import yaml
 
-from openmower_bringup.runtime import runtime
+from openmower_bringup.runtime import runtime, SIM_FOOTPRINT
 from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, MissionState
 from openmower_interfaces.srv import MissionCommand
+from swept_footprint import verify_travel
 
 
 def area(name, kind, xmin, ymin, xmax, ymax):
@@ -46,6 +49,7 @@ def prepare(work, firmware, backend):
     field["areas"] = [
         area("cut", "mow", -2.6, -0.70, -0.35, 0.70),
         area("access", "nav", -3.2, -1.3, 0.7, 1.3),
+        area("raised-bed", "obstacle", -2.8, 0.9, -2.2, 1.5),
     ]
     (data / "map.json").write_text(json.dumps(field))
     mission = work / "mission.yaml"
@@ -64,6 +68,7 @@ class Scenario:
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
         self.transitions = []
+        self.physical_trace = []
         self.broker_connected = False
         snapshots = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for kind, topic, attr, qos in [
@@ -75,11 +80,21 @@ class Scenario:
             self.node.create_subscription(kind, topic, lambda m, key=attr: setattr(self, key, m), qos)
         self.node.create_subscription(MissionState, "mission/transitions", self.transitions.append, 128)
         self.node.create_subscription(String, "gateway/status", self.gateway_status, snapshots)
+        self.node.create_subscription(Odometry, "simulation/observed_odom", self.physical_pose, 30)
         self.command = self.node.create_client(MissionCommand, "mission/command")
         self.trip = self.node.create_client(SetBool, "simulation/stop")
 
     def gateway_status(self, message):
         self.broker_connected = json.loads(message.data).get("local_connected") is True
+
+    def physical_pose(self, message):
+        p = message.pose.pose
+        q = p.orientation
+        angle = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        spinning = bool(
+            self.hardware and self.hardware.blade_feedback_valid and abs(self.hardware.blade_rpm) > 1
+        )
+        self.physical_trace.append((p.position.x, p.position.y, angle, spinning))
 
     def wait_for_navigation(self):
         for name in ("controller_server", "bt_navigator"):
@@ -263,6 +278,12 @@ class Scenario:
             100,
         )
         assert not self.output.enable_blade and abs(self.hardware.blade_rpm) < 1
+        field = json.loads((data / "map.json").read_text())
+        profile = yaml.safe_load(source.read_text())
+        metrics = verify_travel(
+            self.physical_trace, field, SIM_FOOTPRINT, profile["parameters"]["mower_logic"]["tool_width"] / 2
+        )
+        (self.work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2) + "\n")
         self.stop(recorder)
         metadata = yaml.safe_load((bag / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
         counts = {

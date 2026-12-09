@@ -144,6 +144,8 @@ behavior_server:
 
 bt_navigator:
   ros__parameters:
+    # Allow DDS discovery when the controller and BT client start together.
+    wait_for_service_timeout: 8000
     global_frame: map
     robot_base_frame: base_link
     odom_topic: odom

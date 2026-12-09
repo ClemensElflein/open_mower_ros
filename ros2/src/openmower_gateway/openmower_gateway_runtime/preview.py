@@ -136,7 +136,8 @@ class Preview:
                 'progression': progression, 'unsaved': raw_preview,
                 'reply': lambda result=None, error=None: gateway.rpc.reply(packet, request_id, result, error)}
         self.active = work
-        names = [*SETTINGS, 'fill', 'mow_angle_degrees', 'mow_angle_offset_is_absolute']
+        names = [*SETTINGS, 'fill', 'mow_angle_degrees', 'mow_angle_offset_is_absolute',
+                 'tracking_corridor', 'endpoint_tolerance']
 
         def configured(response, error):
             if self.active is not work:
@@ -148,6 +149,7 @@ class Preview:
                 runtime = dict(zip(names, map(parameter_value_to_python, response.values), strict=True))
                 for name, field in SETTINGS.items():
                     setattr(goal, field, overrides.get(name, runtime[name]))
+                goal.tracking_margin = max(runtime['tracking_corridor'], runtime['endpoint_tolerance'])
                 goal.fill_type = goal.FILL_CONCENTRIC if runtime['fill'] == 'concentric' else goal.FILL_LINEAR
                 base = goal.outline.points[0]
                 default_angle = next((math.atan2(point.y - base.y, point.x - base.x)

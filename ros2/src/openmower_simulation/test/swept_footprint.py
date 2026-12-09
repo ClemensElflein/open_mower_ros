@@ -1,0 +1,50 @@
+"""Verify physical mower travel independently of localization, Nav2 and the coverage provider."""
+
+import math
+
+from shapely.geometry import LineString, MultiPoint, Polygon
+from shapely.ops import unary_union
+
+
+def verify_travel(samples, field, footprint, blade_radius):
+    def region(kind):
+        return unary_union(
+            [
+                Polygon([(p["x"], p["y"]) for p in area["outline"]])
+                for area in field["areas"]
+                if area["properties"]["type"] == kind
+            ]
+        )
+
+    obstacles = region("obstacle")
+    lawn = region("mow").difference(obstacles)
+    drivable = lawn.union(region("nav")).difference(obstacles)
+    assert len(samples) >= 2, "No physical pose history"
+    radius = max(math.hypot(x, y) for x, y in footprint)
+    min_clearance = math.inf
+    active_distance = 0.0
+    for (x0, y0, a0, blade0), (x1, y1, a1, blade1) in zip(samples, samples[1:]):
+        delta = math.remainder(a1 - a0, math.tau)
+        distance = math.hypot(x1 - x0, y1 - y0)
+        assert distance < 0.10 and abs(delta) < 0.30, "Physical pose stream jumped or lost coverage"
+        corners = []
+        for x, y, angle in ((x0, y0, a0), (x1, y1, a1)):
+            c, s = math.cos(angle), math.sin(angle)
+            corners.extend((x + c * dx - s * dy, y + s * dx + c * dy) for dx, dy in footprint)
+        # Bound the arcs swept by rotating corners between the sampled poses.
+        sagitta = radius * (1.0 - math.cos(delta / 2.0))
+        body = MultiPoint(corners).convex_hull.buffer(sagitta + 0.0001)
+        assert drivable.covers(body), f"Chassis left the drivable map near ({x1:.3f}, {y1:.3f})"
+        min_clearance = min(min_clearance, body.distance(obstacles))
+        if blade0 or blade1:
+            deck = LineString([(x0, y0), (x1, y1)]).buffer(blade_radius + 0.0001)
+            assert lawn.covers(deck), f"Moving blade left the mowing area near ({x1:.3f}, {y1:.3f})"
+            active_distance += distance
+    assert min_clearance > 0.0 and active_distance > 0.25, (
+        "Expected measured blade travel and obstacle clearance"
+    )
+    return {
+        "pose_samples": len(samples),
+        "minimum_obstacle_clearance_m": min_clearance,
+        "measured_blade_travel_m": active_distance,
+    }

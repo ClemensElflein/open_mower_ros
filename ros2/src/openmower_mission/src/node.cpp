@@ -292,6 +292,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   if (!std::isfinite(mow_angle_increment_)) throw std::invalid_argument("Mowing angle increment must be finite");
   coverage_settings_.cut_width = positive("cut_width", 0.22);
   coverage_settings_.clearance_radius = positive("clearance_radius", 0.38);
+  coverage_settings_.tracking_margin = std::max(corridor_, endpoint_tolerance_);
   coverage_settings_.distance = positive("mowing_distance", 0.18);
   coverage_settings_.outer_offset = declare_parameter("outline_offset", 0.0);
   coverage_settings_.angle = declare_parameter("mow_angle_degrees", 0.0) * std::numbers::pi / 180.;

@@ -245,6 +245,10 @@ def runtime(config, data_dir):
             radius, float(result["mission"].get("clearance_radius", 0))
         )
         result["coverage"]["minimum_clearance_radius"] = result["mission"]["clearance_radius"]
+        result["coverage"]["minimum_tracking_margin"] = max(
+            float(result["mission"].get("tracking_corridor", 0.13)),
+            float(result["mission"].get("endpoint_tolerance", 0.12)),
+        )
     if simulated:
         result["mower_comms"].update(bind_ip="127.0.0.1", peer_ip="127.0.0.1")
         result["simulation"]["bind_ip"] = "127.0.0.1"
