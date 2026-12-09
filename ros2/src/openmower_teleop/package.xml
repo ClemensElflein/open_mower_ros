@@ -14,6 +14,7 @@
   <exec_depend>sensor_msgs</exec_depend>
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>ament_index_python</test_depend>
+  <test_depend>nav_msgs</test_depend>
   <test_depend>openmower_map</test_depend>
   <test_depend>openmower_mission</test_depend>
   <export><build_type>ament_cmake</build_type></export>
