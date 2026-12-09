@@ -1,5 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, PushRosNamespace, SetParameter
 from launch_ros.descriptions import ParameterFile
@@ -36,9 +37,14 @@ def generate_launch_description():
                             parameters=[parameters, *extra], remappings=[('cmd_vel', cmd_vel)]))
     actions.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                         name='lifecycle_manager_navigation', output='screen', parameters=[{
-                            'autostart': ParameterValue(autostart, value_type=bool),
+                            'autostart': False,
                             'bond_timeout': ParameterValue(LaunchConfiguration('bond_timeout'), value_type=float),
                             'node_names': [name for _, _, name in NAVIGATION_NODES],
+                        }]))
+    actions.append(Node(package='openmower_navigation', executable='activate_navigation',
+                        condition=IfCondition(autostart), output='screen', parameters=[{
+                            'managed_nodes': [name for _, _, name in NAVIGATION_NODES],
+                            'odom_topic': LaunchConfiguration('odom_topic'),
                         }]))
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value=''),

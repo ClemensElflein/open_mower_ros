@@ -20,7 +20,8 @@ MAX_SESSIONS = 4
 COOKIE = 'openmower_owner'
 API = '/owner/api/'
 ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
-          '/app.js': ('app.js', 'application/javascript')}
+          '/app.js': ('app.js', 'application/javascript'),
+          '/consent.mjs': ('consent.mjs', 'application/javascript')}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 

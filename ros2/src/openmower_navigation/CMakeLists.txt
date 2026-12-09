@@ -10,6 +10,7 @@ find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
+install(PROGRAMS scripts/activate_navigation DESTINATION lib/${PROJECT_NAME})
 
 add_library(openmower_charging_dock SHARED src/mower_charging_dock.cpp)
 target_compile_features(openmower_charging_dock PRIVATE cxx_std_17)

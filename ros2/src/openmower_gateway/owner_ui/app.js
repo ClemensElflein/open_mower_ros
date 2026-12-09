@@ -1,3 +1,5 @@
+import {reviewRows} from './consent.mjs';
+
 'use strict';
 
 const $ = id => document.getElementById(id);
@@ -169,13 +171,7 @@ function drawMap(report) {
 function renderReview() {
   $('preview-level').textContent = levelLabel(review.preview_level) + ' preview';
   $('preview-content').textContent = review.contents || '';
-  for (const [title, value] of [
-    ['Availability', review.availability],
-    ['Destination', review.destination],
-    ['Relay', review.relay],
-    ['Pending report expiry', review.expiry?.pending_hours ? review.expiry.pending_hours + ' hours' : null],
-    ['Received Full retention', review.expiry?.received_full_days ? review.expiry.received_full_days + ' days' : null],
-  ]) {
+  for (const [title, value] of reviewRows(review)) {
     if (!value) continue;
     const term = document.createElement('dt');
     const detail = document.createElement('dd');

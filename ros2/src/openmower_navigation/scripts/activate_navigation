@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Start the Nav2 lifecycle once its servers, map and odometry are observable."""
+
+import time
+
+from lifecycle_msgs.srv import GetState
+from nav2_msgs.srv import ManageLifecycleNodes
+from nav_msgs.msg import OccupancyGrid, Odometry
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformListener
+
+
+class Activation(Node):
+    def __init__(self):
+        super().__init__("navigation_startup")
+        self.map_ready = False
+        self.last_odom = float("-inf")
+        self.transforms = Buffer()
+        self.listener = TransformListener(self.transforms, self)
+        self.create_subscription(
+            OccupancyGrid,
+            "map",
+            self.map_received,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        odom = self.declare_parameter("odom_topic", "odom").value
+        self.create_subscription(Odometry, odom, self.odom_received, qos_profile_sensor_data)
+        names = self.declare_parameter("managed_nodes", ["planner_server"]).value
+        self.servers = {name: self.create_client(GetState, name + "/get_state") for name in names}
+        self.manager = self.create_client(ManageLifecycleNodes, "lifecycle_manager_navigation/manage_nodes")
+
+    def map_received(self, msg):
+        self.map_ready = msg.info.width > 0 and msg.info.height > 0
+
+    def odom_received(self, _msg):
+        self.last_odom = time.monotonic()
+
+    def inputs_ready(self):
+        return (
+            self.map_ready
+            and time.monotonic() - self.last_odom < 1.0
+            and self.transforms.can_transform("map", "base_link", Time())
+        )
+
+    def activate(self):
+        while rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if not self.inputs_ready() or not self.manager.service_is_ready():
+                self.get_logger().info(
+                    "Waiting for the navigation manager, map, odometry and base_link transform.",
+                    throttle_duration_sec=5,
+                )
+                continue
+            for name, client in self.servers.items():
+                if not client.service_is_ready():
+                    break
+                probe = client.call_async(GetState.Request())
+                rclpy.spin_until_future_complete(self, probe, timeout_sec=1.0)
+                if not probe.done():
+                    client.remove_pending_request(probe)
+                    self.get_logger().warn(
+                        f"Waiting for a lifecycle response from {name}.", throttle_duration_sec=5
+                    )
+                    break
+                if probe.result().current_state.label != "unconfigured":
+                    self.get_logger().error(
+                        f"{name} already changed lifecycle state. Check its active manager."
+                    )
+                    return 1
+            else:
+                # This is the only mutating call. Its response can be lost, so
+                # never reset or replay startup across a partially active stack.
+                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.STARTUP)
+                started = self.manager.call_async(request)
+                rclpy.spin_until_future_complete(self, started, timeout_sec=90.0)
+                if started.done() and started.result().success:
+                    self.get_logger().info("Navigation is active.")
+                    return 0
+                self.get_logger().error(
+                    "Navigation startup did not complete. Inspect the lifecycle manager and its servers."
+                )
+                return 1
+        return 0
+
+
+if __name__ == "__main__":
+    rclpy.init()
+    node = Activation()
+    try:
+        raise SystemExit(node.activate())
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

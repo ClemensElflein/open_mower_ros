@@ -34,20 +34,28 @@ result=0
 colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
 colcon test-result --verbose || result=$?
 if [[ "$result" != 0 ]]; then exit "$result"; fi
+# Each graph gets an independent DDS domain, including discovery after teardown.
+scenario_domain=30
 for provider in slic3r example legacy; do
+    export ROS_DOMAIN_ID=$((++scenario_domain))
     bash "$repo_dir/ros2/src/openmower_navigation/test/run_smoke.sh" "$provider"
 done
 for plant in fast gazebo; do
+    export ROS_DOMAIN_ID=$((++scenario_domain))
     export GZ_PARTITION="openmower-${plant}-$$"
     python3 "$repo_dir/ros2/src/openmower_simulation/test/wire_roundtrip.py" --backend "$plant" --artifacts "$work_dir/artifacts/$plant"
 done
 for firmware in v2 v1; do
+    export ROS_DOMAIN_ID=$((++scenario_domain))
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
       --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
 done
 export GZ_PARTITION="openmower-mission-$$"
+export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
   --backend gazebo --artifacts "$work_dir/artifacts/mission"
+export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_localization/test/comparison_replay.py" --artifacts "$work_dir/artifacts/localization"
+export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_heading.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"
