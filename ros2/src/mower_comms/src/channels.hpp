@@ -11,6 +11,7 @@
 #include <xbot-service-interface/XbotServiceInterface.hpp>
 
 #include "authority.hpp"
+#include "power.hpp"
 
 namespace mower_comms {
 struct Settings {
@@ -31,11 +32,12 @@ struct Samples {
   uint64_t generation{};
   bool peers_match{}, compatible{};
   std::string firmware, robot_variant;
-  Clock::time_point emergency_time{}, power_time{}, left_time{}, right_time{}, blade_time{}, rpm_time{}, rain_time{}, motor_temperature_time{};
+  Clock::time_point emergency_time{}, left_time{}, right_time{}, blade_time{}, rpm_time{}, rain_time{}, motor_temperature_time{};
   uint16_t emergency{};
-  bool left_ok{}, right_ok{}, blade_ok{}, charging{}, rain{};
-  double battery_voltage{std::numeric_limits<double>::quiet_NaN()};
-  double charge_voltage{std::numeric_limits<double>::quiet_NaN()};
+  bool left_ok{}, right_ok{}, blade_ok{}, rain{};
+  PowerReading power;
+  PackReading pack;
+  uint64_t power_generation{}, pack_generation{};
   double blade_rpm{std::numeric_limits<double>::quiet_NaN()};
   double motor_temperature{std::numeric_limits<double>::quiet_NaN()};
 };

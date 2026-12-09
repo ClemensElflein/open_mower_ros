@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
@@ -62,9 +63,9 @@ uint32_t ip_address(const std::string& value) {
   return ntohl(ip.s_addr);
 }
 
-rclcpp::Time sample_stamp(const rclcpp::Node& node) {
+rclcpp::Time sample_stamp(const rclcpp::Node& node, Clock::time_point sample = wire::observation_time) {
   const auto ros_now = node.now();
-  const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wire::observation_time).count();
+  const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - sample).count();
   return rclcpp::Time(std::max<int64_t>(0, ros_now.nanoseconds() - age), ros_now.get_clock_type());
 }
 
@@ -300,41 +301,42 @@ class Power final : public Channel<PowerServiceInterfaceBase> {
     if (config_.charge_precharge_current > 0.0) SetRegisterPreChargeCurrent(config_.charge_precharge_current);
     return CommitTransaction();
   }
-  void OnTransactionStart(uint64_t) override {
-    voltage_ = charge_voltage_ = current_ = percentage_ = NAN;
-    charger_enabled_ = false;
-  }
+  void OnTransactionStart(uint64_t) override { reading_ = {}; }
   void OnTransactionEnd() override {
-    const bool valid_voltage = std::isfinite(voltage_) && voltage_ > 0;
-    const bool charging = charger_enabled_ && std::isfinite(current_) && current_ > 0.05;
+    reading_.time = wire::observation_time;
+    PackReading pack;
     {
       const std::scoped_lock lock(state_.mutex);
-      state_.samples.power_time = valid_voltage ? wire::observation_time : Clock::time_point{};
-      state_.samples.battery_voltage = voltage_;
-      state_.samples.charge_voltage = charge_voltage_;
-      state_.samples.charging = charging;
+      state_.samples.power = reading_;
+      pack = state_.samples.pack;
     }
+    const auto now = Clock::now();
+    const auto voltage = battery_voltage(reading_, pack, now, config_.profile == "v1");
+    const auto is_charging = charging(reading_, now);
     sensor_msgs::msg::BatteryState msg;
-    msg.header.stamp = sample_stamp(*node);
-    msg.voltage = voltage_;
-    msg.percentage = percentage_;
-    msg.current = charging ? current_ : NAN;
+    msg.header.stamp = sample_stamp(*node, valid_voltage(voltage.value) ? voltage.time : reading_.time);
+    msg.voltage = voltage.value;
+    msg.percentage = reading_.percentage;
+    const auto empty = config_.battery_empty > 0 ? config_.battery_empty : config_.battery_low;
+    if (valid_voltage(voltage.value) && empty > 0 && config_.battery_full > empty) {
+      msg.percentage = std::clamp((voltage.value - empty) / (config_.battery_full - empty), 0.0, 1.0);
+    }
+    msg.current = is_charging ? reading_.charging_current : NAN;
     msg.temperature = msg.charge = msg.capacity = msg.design_capacity = NAN;
-    msg.present = valid_voltage;
-    msg.power_supply_status = charging ? msg.POWER_SUPPLY_STATUS_CHARGING : msg.POWER_SUPPLY_STATUS_UNKNOWN;
+    msg.present = valid_voltage(voltage.value);
+    msg.power_supply_status = is_charging ? msg.POWER_SUPPLY_STATUS_CHARGING : msg.POWER_SUPPLY_STATUS_UNKNOWN;
     battery_->publish(msg);
   }
-  void OnBatteryVoltageChanged(const float& value) override { voltage_ = value; }
-  void OnBatteryVoltageADCChanged(const float& value) override { if (!std::isfinite(voltage_)) voltage_ = value; }
-  void OnChargeVoltageChanged(const float& value) override { charge_voltage_ = value; }
-  void OnChargeVoltageADCChanged(const float& value) override { if (!std::isfinite(charge_voltage_)) charge_voltage_ = value; }
-  void OnChargeCurrentChanged(const float& value) override { current_ = value; }
-  void OnBatteryPercentageChanged(const float& value) override { percentage_ = value >= 0 && value <= 1 ? value : NAN; }
-  void OnChargerEnabledChanged(const uint8_t& value) override { charger_enabled_ = value != 0; }
+  void OnBatteryVoltageChanged(const float& value) override { reading_.battery_charger = value; }
+  void OnBatteryVoltageADCChanged(const float& value) override { reading_.battery_adc = value; }
+  void OnChargeVoltageChanged(const float& value) override { reading_.contact_charger = value; }
+  void OnChargeVoltageADCChanged(const float& value) override { reading_.contact_adc = value; }
+  void OnChargeCurrentChanged(const float& value) override { reading_.charging_current = value; }
+  void OnBatteryPercentageChanged(const float& value) override { reading_.percentage = value >= 0 && value <= 1 ? value : NAN; }
+  void OnChargerEnabledChanged(const uint8_t& value) override { reading_.charger_enabled = value != 0; }
   const Settings& config_;
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
-  float voltage_{NAN}, charge_voltage_{NAN}, current_{NAN}, percentage_{NAN};
-  bool charger_enabled_{};
+  PowerReading reading_;
 };
 
 class Imu final : public Channel<ImuServiceInterfaceBase> {
@@ -676,15 +678,39 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   Bms(const std::string& ns, Context ctx, ChannelState& state)
       : Channel(service_ids::BMS, "bms", ns, ctx, state),
         identity_(node->create_publisher<std_msgs::msg::String>("hardware/bms_identity", rclcpp::QoS(1).transient_local())),
-        battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/bms", rclcpp::SensorDataQoS())) { publish_identity({}); }
+        battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/bms", rclcpp::SensorDataQoS())),
+        diagnostics_(node->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)) {
+    publish_identity({});
+  }
 
   void poll() {
-    if (!state_.get().claimed[service_ids::BMS]) return;
-    std::string current;
-    if (!CallGetDeviceInfo(current, 200)) current.clear();
-    std::scoped_lock lock(mutex_);
-    if (!state_.get().claimed[service_ids::BMS] || live_ == Clock::time_point{} || Clock::now() - live_ > 2s) current.clear();
-    if (current != last_identity_) publish_identity(std::move(current));
+    std::optional<uint64_t> request;
+    {
+      const std::scoped_lock lock(mutex_);
+      const auto now = Clock::now();
+      if (pack_.expire(now)) invalidate_pack();
+      request = pack_.request(now);
+    }
+    if (!request) return;
+    std::string response;
+    if (!CallGetDeviceInfo(response, 200)) return;
+    if (!response.empty()) {
+      const auto identity = nlohmann::json::parse(response, nullptr, false);
+      if (!identity.is_object() || identity.empty()) return;
+      response = identity.dump();
+    }
+    const std::scoped_lock lock(mutex_);
+    const auto now = Clock::now();
+    if (pack_.expire(now)) invalidate_pack();
+    if (!pack_.accepts(*request, now)) return;
+    if (!response.empty() && response == last_identity_) return;
+    if (response.empty() || !last_identity_.empty()) {
+      // A replacement may be visible through identity before the telemetry gap
+      // expires. Discard readings from the old pack until the new one reports.
+      pack_.replacement();
+      invalidate_pack();
+    }
+    if (!response.empty()) publish_identity(std::move(response));
   }
 
  private:
@@ -694,37 +720,129 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     msg.data = last_identity_;
     identity_->publish(msg);
   }
+  void invalidate_pack() {
+    {
+      const std::scoped_lock lock(state_.mutex);
+      state_.samples.pack = {};
+      ++state_.samples.pack_generation;
+    }
+    if (!last_identity_.empty()) publish_identity({});
+    auto unavailable = empty_battery();
+    unavailable.header.stamp = node->now();
+    battery_->publish(unavailable);
+    publish_diagnostics(unavailable, {}, {}, {});
+  }
+  void OnServiceConnected(uint16_t id) override {
+    Channel::OnServiceConnected(id);
+    const std::scoped_lock lock(mutex_);
+    pack_.claim(true);
+    invalidate_pack();
+  }
   void OnServiceDisconnected(uint16_t id) override {
     Channel::OnServiceDisconnected(id);
     const std::scoped_lock lock(mutex_);
-    live_ = {};
-    publish_identity({});
+    pack_.claim(false);
+    invalidate_pack();
+  }
+  static sensor_msgs::msg::BatteryState empty_battery() {
+    sensor_msgs::msg::BatteryState sample;
+    sample.voltage = sample.current = sample.percentage = sample.temperature = NAN;
+    sample.capacity = sample.charge = sample.design_capacity = NAN;
+    return sample;
   }
   void OnTransactionStart(uint64_t) override {
-    sample_ = sensor_msgs::msg::BatteryState{};
+    sample_ = empty_battery();
     sample_.header.stamp = sample_stamp(*node);
-    sample_.voltage = sample_.current = sample_.percentage = sample_.temperature = NAN;
-    sample_.capacity = sample_.charge = sample_.design_capacity = NAN;
+    cycle_count_.reset();
+    status_bits_.reset();
+    raw_status_.reset();
   }
   void OnTransactionEnd() override {
     const std::scoped_lock lock(mutex_);
-    sample_.present = std::isfinite(sample_.voltage);
-    if (sample_.present) live_ = wire::observation_time;
+    sample_.present = valid_voltage(sample_.voltage);
+    if (pack_.observe(sample_.voltage, wire::observation_time)) invalidate_pack();
+    {
+      const std::scoped_lock state_lock(state_.mutex);
+      if (state_.samples.claimed[service_ids::BMS] && wire::observation_time >= state_.samples.pack.time) {
+        state_.samples.pack = sample_.present ? PackReading{wire::observation_time, sample_.voltage} : PackReading{};
+      }
+    }
+    if (status_bits_) {
+      using Battery = sensor_msgs::msg::BatteryState;
+      if (*status_bits_ & BatteryStatusBit::STATUS_FULLY_CHARGED) sample_.power_supply_status = Battery::POWER_SUPPLY_STATUS_FULL;
+      else if (*status_bits_ & BatteryStatusBit::STATUS_DISCHARGING) sample_.power_supply_status = Battery::POWER_SUPPLY_STATUS_DISCHARGING;
+      else if (std::isfinite(sample_.current) && sample_.current > 0) sample_.power_supply_status = Battery::POWER_SUPPLY_STATUS_CHARGING;
+      if (*status_bits_ & BatteryStatusBit::ALARM_OVER_TEMPERATURE) sample_.power_supply_health = Battery::POWER_SUPPLY_HEALTH_OVERHEAT;
+    }
     battery_->publish(sample_);
+    publish_diagnostics(sample_, cycle_count_, status_bits_, raw_status_);
+  }
+  void publish_diagnostics(const sensor_msgs::msg::BatteryState& sample, std::optional<uint16_t> cycles,
+                           std::optional<uint16_t> status, std::optional<uint16_t> raw) const {
+    using Diagnostic = diagnostic_msgs::msg::DiagnosticStatus;
+    diagnostic_msgs::msg::DiagnosticArray array;
+    array.header = sample.header;
+    Diagnostic msg;
+    msg.name = "OpenMower BMS";
+    msg.hardware_id = "smart pack";
+    msg.level = sample.present ? Diagnostic::OK : Diagnostic::STALE;
+    msg.message = sample.present ? "Smart pack telemetry available" : "Smart pack telemetry unavailable";
+    const auto value = [&msg](std::string key, std::string text) {
+      diagnostic_msgs::msg::KeyValue entry;
+      entry.key = std::move(key);
+      entry.value = std::move(text);
+      msg.values.push_back(std::move(entry));
+    };
+    const auto number = [](std::optional<uint16_t> item) { return item ? std::to_string(*item) : "unknown"; };
+    value("cycle_count", number(cycles));
+    value("battery_status", number(status));
+    value("battery_status_raw", number(raw));
+    if (status) {
+      constexpr std::array words{
+        std::pair{BatteryStatusBit::STATUS_FULLY_DISCHARGED, "Fully discharged"},
+        std::pair{BatteryStatusBit::STATUS_FULLY_CHARGED, "Fully charged"},
+        std::pair{BatteryStatusBit::STATUS_DISCHARGING, "Discharging"},
+        std::pair{BatteryStatusBit::STATUS_INITIALIZED, "Initialized"},
+        std::pair{BatteryStatusBit::ALARM_REMAINING_TIME, "Remaining-time alarm"},
+        std::pair{BatteryStatusBit::ALARM_REMAINING_CAPACITY, "Remaining-capacity alarm"},
+        std::pair{BatteryStatusBit::ALARM_TERMINATE_DISCHARGE, "Terminate-discharge alarm"},
+        std::pair{BatteryStatusBit::ALARM_OVER_TEMPERATURE, "Overtemperature alarm"},
+        std::pair{BatteryStatusBit::ALARM_TERMINATE_CHARGE, "Terminate-charge alarm"},
+        std::pair{BatteryStatusBit::ALARM_OVER_CHARGED, "Overcharge alarm"},
+      };
+      std::string description;
+      for (const auto& [bit, label] : words) {
+        if ((*status & bit) == 0) continue;
+        if (!description.empty()) description += ", ";
+        description += label;
+      }
+      value("battery_status_description", description.empty() ? "No known status bits set" : std::move(description));
+    }
+    array.status.push_back(std::move(msg));
+    diagnostics_->publish(array);
   }
   void OnVoltageChanged(const float& value) override { sample_.voltage = value; }
   void OnCurrentChanged(const float& value) override { sample_.current = value; }
-  void OnRelativeStateOfChargeChanged(const float& value) override { sample_.percentage = value / 100.F; }
+  void OnRelativeStateOfChargeChanged(const float& value) override { sample_.percentage = value >= 0 && value <= 1 ? value : NAN; }
   void OnRemainingCapacityChanged(const float& value) override { sample_.charge = value; }
   void OnFullChargeCapacityChanged(const float& value) override { sample_.capacity = value; }
+  void OnCycleCountChanged(const uint16_t& value) override { cycle_count_ = value; }
+  void OnBatteryStatusChanged(const uint16_t& value) override { status_bits_ = value; }
+  void OnBatteryStatusRawChanged(const uint16_t& value) override { raw_status_ = value; }
   void OnTemperatureChanged(const float& value) override { sample_.temperature = value; }
-  void OnCellVoltagesChanged(const float* value, uint32_t length) override { sample_.cell_voltage.assign(value, value + length); }
+  void OnCellVoltagesChanged(const float* value, uint32_t length) override {
+    sample_.cell_voltage.clear();
+    sample_.cell_voltage.reserve(length);
+    for (uint32_t i = 0; i < length; ++i) sample_.cell_voltage.push_back(valid_voltage(value[i]) ? value[i] : NAN);
+  }
   std::mutex mutex_;
-  Clock::time_point live_{};
+  PackEpoch pack_;
   std::string last_identity_;
+  std::optional<uint16_t> cycle_count_, status_bits_, raw_status_;
   sensor_msgs::msg::BatteryState sample_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr identity_;
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
 };
 }  // namespace
 
@@ -796,7 +914,7 @@ void ChannelState::connected(uint16_t id, bool connected) {
       case service_ids::EMERGENCY: samples.emergency_time = {}; break;
       case service_ids::DIFF_DRIVE: samples.left_time = samples.right_time = {}; break;
       case service_ids::MOWER: samples.blade_time = samples.rpm_time = samples.rain_time = samples.motor_temperature_time = {}; break;
-      case service_ids::POWER: samples.power_time = {}; break;
+      case service_ids::POWER: samples.power = {}; ++samples.power_generation; break;
       default: break;
     }
   }
@@ -856,7 +974,11 @@ struct Channels::Impl {
     if (port != verified_port) {
       if (verified_port != 0) {
         shared.samples.compatible = false;
-        shared.samples.emergency_time = shared.samples.power_time = shared.samples.left_time = shared.samples.right_time = {};
+        shared.samples.emergency_time = shared.samples.left_time = shared.samples.right_time = {};
+        shared.samples.power = {};
+        shared.samples.pack = {};
+        ++shared.samples.power_generation;
+        ++shared.samples.pack_generation;
         shared.samples.blade_time = shared.samples.rpm_time = shared.samples.rain_time = shared.samples.motor_temperature_time = {};
         ++shared.samples.generation;
       }

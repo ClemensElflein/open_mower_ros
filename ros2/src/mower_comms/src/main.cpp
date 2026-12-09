@@ -61,6 +61,9 @@ class Supervisor final {
   Supervisor(rclcpp::Node::SharedPtr node, const Settings& config, ChannelState& shared, Channels& channels)
       : node_(std::move(node)), config_(config), shared_(shared), channels_(channels),
         authority_(config.emergency_latch_file, config.commissioned),
+        battery_guard_(config.battery_critical_low > 0 ? config.battery_critical_low :
+            config.battery_low > 0 ? config.battery_low : config.battery_empty,
+            config.battery_empty > 0 ? config.battery_empty : config.battery_low, config.battery_full),
         status_(node_->create_publisher<HardwareStatus>("hardware/status", rclcpp::QoS(1).transient_local())),
         diagnostics_(node_->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10)),
         command_(node_->create_subscription<ActuatorCommand>("hardware/command", rclcpp::QoS(1).best_effort().durability_volatile(),
@@ -105,7 +108,17 @@ class Supervisor final {
           EmergencyReason::COLLISION | EmergencyReason::COLLISION_MULTIPLE | EmergencyReason::MOWER_RPM_TIMEOUT |
           EmergencyReason::MOWER_RPM_LIMIT | EmergencyReason::HIGH_LEVEL;
       const bool emergency_sample = fresh(sample.emergency_time, now, 1500ms);
-      const bool power_sample = fresh(sample.power_time, now, 3s);
+      const bool v1 = config_.profile == "v1";
+      const bool power_sample = fresh_power(sample.power, now);
+      const auto battery = battery_voltage(sample.power, sample.pack, now, v1);
+      const auto contact = contact_voltage(sample.power, now, v1);
+      if (sample.power_generation != power_generation_ ||
+          ((battery.source == PowerSource::SmartPack || battery_source_ == PowerSource::SmartPack) &&
+              sample.pack_generation != pack_generation_)) battery_guard_.reset();
+      power_generation_ = sample.power_generation;
+      pack_generation_ = sample.pack_generation;
+      battery_source_ = battery.source;
+      const auto battery_condition = battery_guard_.update(online && power_sample ? battery : VoltageReading{}, now);
       const auto emergency = observe_emergency(sample.emergency, physical_causes, unclear,
           EmergencyReason::LATCH, emergency_sample);
       const bool wheel_feedback = fresh(sample.left_time, now, 700ms) && fresh(sample.right_time, now, 700ms) &&
@@ -116,17 +129,17 @@ class Supervisor final {
       msg.header.stamp = node_->now();
       msg.header.frame_id = config_.base_frame;
       msg.profile = config_.profile;
-      msg.online = online && power_sample && emergency_sample;
+      msg.online = online && power_sample && valid_voltage(battery.value) && emergency_sample;
       msg.emergency_known = sample.peers_match && sample.claimed[EMERGENCY] && emergency.known;
       msg.emergency_active = sample.peers_match && sample.claimed[EMERGENCY] && emergency.active;
       msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
       msg.blade_feedback_valid = msg.online && blade_feedback;
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
-      msg.dock_contact = power_sample && config_.dock_voltage > 0 && sample.charge_voltage >= config_.dock_voltage;
-      msg.charging = power_sample && sample.charging;
+      msg.dock_contact = config_.dock_voltage > 0 && contact.value > config_.dock_voltage;
+      msg.charging = charging(sample.power, now);
       msg.rain = fresh(sample.rain_time, now, 1500ms) && sample.rain;
-      msg.battery_low = power_sample && config_.battery_low > 0 && sample.battery_voltage < config_.battery_low;
-      msg.battery_full = power_sample && config_.battery_full > 0 && sample.battery_voltage >= config_.battery_full;
+      msg.battery_low = battery_condition.low;
+      msg.battery_full = battery_condition.full;
       const auto temperature = heat_.update(sample.motor_temperature,
           msg.online && sample.blade_ok ? sample.motor_temperature_time : Clock::time_point{}, now,
           config_.motor_hot, config_.motor_cold, std::chrono::milliseconds(config_.motor_temperature_timeout_ms));
@@ -170,7 +183,7 @@ class Supervisor final {
       channels_.send_target(target);
       status_->publish(msg);
       if (now >= next_diagnostic || last_fault_ != msg.fault_code) {
-        diagnostic(msg, sample, temperature.has_value());
+        diagnostic(msg, sample, temperature.has_value(), battery, contact, battery_condition);
         last_fault_ = msg.fault_code;
         next_diagnostic = now + 1s;
       }
@@ -201,7 +214,8 @@ class Supervisor final {
     }
   }
 
-  void diagnostic(const HardwareStatus& status, const Samples& sample, bool temperature_known) {
+  void diagnostic(const HardwareStatus& status, const Samples& sample, bool temperature_known,
+                  VoltageReading battery, VoltageReading contact, BatteryCondition battery_condition) {
     diagnostic_msgs::msg::DiagnosticArray array;
     array.header = status.header;
     diagnostic_msgs::msg::DiagnosticStatus msg;
@@ -220,6 +234,11 @@ class Supervisor final {
     add("emergency", status.emergency_reason);
     add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
     add("motor temperature", temperature_known ? std::to_string(sample.motor_temperature) : "unknown");
+    add("battery voltage", valid_voltage(battery.value) ? std::to_string(battery.value) : "unknown");
+    add("battery voltage source", power_source_name(battery.source));
+    add("battery voltage critical", battery_condition.critical ? "true" : "false");
+    add("dock contact voltage", valid_voltage(contact.value) ? std::to_string(contact.value) : "unknown");
+    add("dock contact voltage source", power_source_name(contact.source));
     array.status.push_back(std::move(msg));
     diagnostics_->publish(array);
   }
@@ -230,6 +249,9 @@ class Supervisor final {
   Channels& channels_;
   Authority authority_;
   TemperatureGuard heat_;
+  BatteryGuard battery_guard_;
+  PowerSource battery_source_{PowerSource::Unknown};
+  uint64_t power_generation_{}, pack_generation_{};
   std::mutex mutex_;
   uint64_t generation_{};
   bool last_clear_{};

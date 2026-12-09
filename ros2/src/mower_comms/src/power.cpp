@@ -1,0 +1,110 @@
+#include "power.hpp"
+
+#include <algorithm>
+
+namespace mower_comms {
+namespace {
+constexpr auto power_age = 3s;
+constexpr auto pack_age = 5s;
+constexpr auto battery_window = 20s;
+
+bool fresh(Clock::time_point time, Clock::time_point now, Clock::duration age) {
+  return time != Clock::time_point{} && time <= now && now - time < age;
+}
+}  // namespace
+
+bool valid_voltage(double voltage) { return std::isfinite(voltage) && voltage > 0; }
+
+bool fresh_power(const PowerReading& board, Clock::time_point now) { return fresh(board.time, now, power_age); }
+
+VoltageReading battery_voltage(const PowerReading& board, const PackReading& pack, Clock::time_point now, bool v1) {
+  if (fresh_power(board, now) && valid_voltage(board.battery_adc)) return {board.battery_adc, PowerSource::BoardAdc, board.time};
+  if (v1) return {};
+  if (fresh(pack.time, now, pack_age) && valid_voltage(pack.voltage)) return {pack.voltage, PowerSource::SmartPack, pack.time};
+  if (fresh_power(board, now) && valid_voltage(board.battery_charger)) return {board.battery_charger, PowerSource::Charger, board.time};
+  return {};
+}
+
+VoltageReading contact_voltage(const PowerReading& board, Clock::time_point now, bool v1) {
+  if (!fresh_power(board, now)) return {};
+  if (valid_voltage(board.contact_adc)) return {board.contact_adc, PowerSource::BoardAdc, board.time};
+  if (!v1 && valid_voltage(board.contact_charger)) return {board.contact_charger, PowerSource::Charger, board.time};
+  return {};
+}
+
+bool charging(const PowerReading& board, Clock::time_point now) {
+  return fresh_power(board, now) && board.charger_enabled && std::isfinite(board.charging_current) && board.charging_current > 0.05;
+}
+
+const char* power_source_name(PowerSource source) {
+  switch (source) {
+    case PowerSource::BoardAdc: return "board ADC";
+    case PowerSource::SmartPack: return "smart pack";
+    case PowerSource::Charger: return "charger";
+    default: return "unknown";
+  }
+}
+
+BatteryCondition BatteryGuard::update(VoltageReading reading, Clock::time_point now) {
+  if (!valid_voltage(reading.value)) {
+    reset();
+    return {};
+  }
+  if (window_start_ == Clock::time_point{} || now < window_start_) {
+    reset();
+    window_start_ = now;
+  }
+  maximum_ = std::max(maximum_, reading.value);
+  if (reading.value >= empty_) filtered_low_ = false;
+  if (now - window_start_ >= battery_window) {
+    filtered_low_ = empty_ > 0 && maximum_ < empty_;
+    window_start_ = now;
+    maximum_ = 0;
+  }
+  const bool critical = critical_ > 0 && reading.value < critical_;
+  return {critical || filtered_low_, critical, full_ > 0 && reading.value > full_};
+}
+
+void BatteryGuard::reset() {
+  window_start_ = {};
+  maximum_ = 0;
+  filtered_low_ = false;
+}
+
+void PackEpoch::claim(bool connected) {
+  claimed_ = connected;
+  replacement();
+}
+
+bool PackEpoch::observe(double voltage, Clock::time_point sample) {
+  if (!claimed_) return false;
+  bool changed = expire(sample);
+  if (!valid_voltage(voltage)) {
+    if (live_ != Clock::time_point{}) {
+      replacement();
+      changed = true;
+    }
+  } else if (sample >= live_) {
+    live_ = sample;
+  }
+  return changed;
+}
+
+bool PackEpoch::expire(Clock::time_point now) {
+  if (live_ == Clock::time_point{} || now < live_ || fresh(live_, now, pack_age)) return false;
+  replacement();
+  return true;
+}
+
+std::optional<uint64_t> PackEpoch::request(Clock::time_point now) const {
+  if (!claimed_ || !fresh(live_, now, pack_age)) return std::nullopt;
+  return generation_;
+}
+
+bool PackEpoch::accepts(uint64_t generation, Clock::time_point now) const { return request(now) == generation; }
+
+void PackEpoch::replacement() {
+  live_ = {};
+  ++generation_;
+}
+}  // namespace mower_comms
