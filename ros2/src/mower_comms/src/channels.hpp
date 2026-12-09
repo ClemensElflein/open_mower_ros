@@ -73,7 +73,7 @@ class Channels {
   std::vector<rclcpp::Node::SharedPtr> nodes() const;
   void refresh_metadata();
   void heartbeat(bool clear, bool incompatible);
-  bool send_target(Target target);
+  void send_target(Target target);
 
  private:
   struct Impl;

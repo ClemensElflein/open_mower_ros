@@ -11,37 +11,43 @@
 
 namespace mower_comms {
 namespace {
-// The V2 firmware sends the last ESC reading every 500 ms and can retain it for
-// one second. Allow for the host's 250 ms peer projection bound, plus 250 ms
-// for command delivery and scheduling before treating a report as post-neutral.
-constexpr auto neutral_evidence_delay = 1500ms;
-constexpr auto command_continuity = 250ms;
 constexpr auto blade_sample_max_age = 1500ms;
+// The native bridge watches blade commands for 1 s and publishes new samples.
+constexpr auto native_blade_hold = 1500ms;
+// The reviewed V2 firmware retains its command for 10 s, checks the watchdog
+// every 500 ms, retains an ESC sample for 1 s and reports it every 500 ms.
+// The remaining margin covers the dedicated link and host timestamp projection.
+// An outgoing zero-duty UDP call supplies no evidence that duty was applied.
+constexpr auto v2_blade_hold = 14s;
 }  // namespace
+
+std::optional<Clock::duration> blade_direction_hold(bool v1, std::string_view firmware, std::string_view variant) {
+  if (v1) return native_blade_hold;
+  if (variant == "Simulation" && firmware == "1.0.0-simulation") return v2_blade_hold;
+  if (firmware == "v1.5.0" || firmware == "v1.5.0-9-g1193063" || firmware == "1193063" ||
+      firmware == "1193063db99987aae0f03807bce51d20573d8c6b") return v2_blade_hold;
+  return {};
+}
 
 bool BladeDirectionGuard::allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) const {
   if (direction_ == reverse) return true;
-  return neutral_since_ != Clock::time_point{} && now >= last_neutral_ && now - last_neutral_ < command_continuity &&
-      rpm_time > neutral_since_ + neutral_evidence_delay && rpm_time > before_neutral_rpm_ &&
+  return hold_ > Clock::duration::zero() && rpm_time > last_possible_power_ + hold_ &&
       rpm_time <= now && now - rpm_time < blade_sample_max_age && std::isfinite(rpm) && std::abs(rpm) < 1.0;
 }
 
-void BladeDirectionGuard::observe_output(const Target& target, bool sent, Clock::time_point rpm_time, Clock::time_point sent_at) {
-  if (target.blade && sent) direction_ = target.reverse_blade;
-  if (target.blade || !sent) {
-    neutral_since_ = last_neutral_ = {};
-    return;
-  }
-  if (neutral_since_ == Clock::time_point{} || sent_at - last_neutral_ >= command_continuity) {
-    neutral_since_ = sent_at;
-    before_neutral_rpm_ = rpm_time;
-  }
-  last_neutral_ = sent_at;
+void BladeDirectionGuard::observe_output(const Target& target, Clock::time_point attempted_at) {
+  if (!target.blade) return;
+  // After standstill qualification, an attempted nonzero command means
+  // either this direction is now active or the blade remained neutral.
+  direction_ = target.reverse_blade;
+  last_possible_power_ = attempted_at;
 }
 
-void BladeDirectionGuard::reset() {
+void BladeDirectionGuard::start_session(Clock::time_point now, Clock::duration hold) {
+  // A reconnect or new host process may inherit an outstanding command.
   direction_.reset();
-  neutral_since_ = last_neutral_ = before_neutral_rpm_ = {};
+  last_possible_power_ = now;
+  hold_ = hold;
 }
 
 std::optional<bool> TemperatureGuard::update(double temperature, Clock::time_point sample, Clock::time_point now,

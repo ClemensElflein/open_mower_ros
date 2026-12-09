@@ -1294,12 +1294,10 @@ void Channels::refresh_metadata() {
 void Channels::heartbeat(bool clear, bool incompatible) {
   if (impl_->verify_endpoints()) impl_->emergency.send(clear, incompatible);
 }
-bool Channels::send_target(Target target) {
-  const bool connected = impl_->verify_endpoints();
-  if (!connected) target = {};
+void Channels::send_target(Target target) {
+  if (!impl_->verify_endpoints()) target = {};
   impl_->drive.send(target);
   const auto duty = target.reverse_blade ? -impl_->config.blade_target : impl_->config.blade_target;
-  const bool sent = impl_->mower.SendMowerSpeed(target.blade && impl_->config.enable_blade ? duty : 0.F);
-  return connected && sent;
+  impl_->mower.SendMowerSpeed(target.blade && impl_->config.enable_blade ? duty : 0.F);
 }
 }  // namespace mower_comms

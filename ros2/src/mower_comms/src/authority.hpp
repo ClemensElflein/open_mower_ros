@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace mower_comms {
 using Clock = std::chrono::steady_clock;
@@ -38,15 +39,18 @@ struct Target {
   bool reverse_blade{};
 };
 
+std::optional<Clock::duration> blade_direction_hold(bool v1, std::string_view firmware, std::string_view variant);
+
 class BladeDirectionGuard {
  public:
   bool allow(bool reverse, double rpm, Clock::time_point rpm_time, Clock::time_point now) const;
-  void observe_output(const Target& target, bool sent, Clock::time_point rpm_time, Clock::time_point sent_at);
-  void reset();
+  void observe_output(const Target& target, Clock::time_point attempted_at);
+  void start_session(Clock::time_point now, Clock::duration hold);
 
  private:
   std::optional<bool> direction_;
-  Clock::time_point neutral_since_{}, last_neutral_{}, before_neutral_rpm_{};
+  Clock::time_point last_possible_power_{};
+  Clock::duration hold_{};
 };
 
 class TemperatureGuard {

@@ -63,6 +63,10 @@ _register("HARDWARE_STATUS_STALE HARDWARE_STATUS_UNKNOWN HARDWARE_SESSION_CHANGE
 _register("HARDWARE_UNCOMMISSIONED", "operator", "The installation has not passed hardware commissioning.",
           "drive and blade", "Complete the hardware verification with the blade isolated.",
           "The commissioned board reports ready.")
+_register("HARDWARE_BLADE_DIRECTION_WAIT", "waiting",
+          "The blade is held at zero while the motor command watchdog expires and the controller confirms standstill.",
+          "cutting", "Keep clear and allow the firmware wait to finish. If it persists, check the reported blade RPM and firmware link.",
+          "Fresh RPM confirms that the blade is stopped after the watchdog interval.")
 _register("HARDWARE_MOTOR_TEMPERATURE_UNKNOWN", "operator",
           "Cutting is blocked because the blade motor temperature is unavailable.", "cutting",
           "With the mower powered down and the blade isolated, check the configured motor sensor and controller wiring.",

@@ -191,7 +191,9 @@ class Supervisor final {
       msg.emergency_known = sample.peers_match && sample.claimed[EMERGENCY] && emergency.known;
       msg.emergency_active = sample.peers_match && sample.claimed[EMERGENCY] && emergency.active;
       msg.emergency_reason = emergency_sample ? emergency_description(sample.emergency) : "Emergency feedback unavailable";
-      msg.blade_reversible = config_.enable_blade && config_.blade_reversible;
+      const auto direction_hold = blade_direction_hold(v1, sample.firmware, sample.robot_variant);
+      msg.blade_reversible = config_.enable_blade && config_.blade_reversible &&
+          sample.compatible && direction_hold.has_value();
       msg.blade_feedback_valid = msg.online && blade_feedback;
       msg.blade_rpm = msg.blade_feedback_valid ? sample.blade_rpm : std::numeric_limits<double>::quiet_NaN();
       msg.dock_contact = config_.dock_voltage > 0 && contact.value > config_.dock_voltage;
@@ -246,16 +248,21 @@ class Supervisor final {
         next_heartbeat = now + 500ms;
       }
       last_clear_ = clear;
-      if (msg.blade_reversible) {
+      if (msg.blade_reversible && msg.online) {
         if (blade_session_ != msg.session_id) {
           blade_session_ = msg.session_id;
-          blade_direction_.reset();
+          blade_direction_.start_session(now, *direction_hold);
         }
-        if (target.blade)
-          target.blade = blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now);
+        if (target.blade && !blade_direction_.allow(target.reverse_blade, msg.blade_rpm, sample.rpm_time, now)) {
+          target.blade = false;
+          if (msg.fault_code.empty()) msg.fault_code = "HARDWARE_BLADE_DIRECTION_WAIT";
+        }
+      } else {
+        blade_session_.clear();
+        if (target.reverse_blade) target.blade = false;
       }
-      const bool sent = channels_.send_target(target);
-      if (msg.blade_reversible) blade_direction_.observe_output(target, sent, sample.rpm_time, Clock::now());
+      channels_.send_target(target);
+      if (msg.blade_reversible) blade_direction_.observe_output(target, Clock::now());
       status_->publish(msg);
       if (now >= next_telemetry) {
         HardwareTelemetry telemetry;
@@ -323,6 +330,8 @@ class Supervisor final {
     add("board firmware", config_.profile == "v1" ? "unknown" : sample.firmware);
     add("emergency", status.emergency_reason);
     add("blade feedback", status.blade_feedback_valid ? "measured" : "unknown");
+    if (config_.blade_reversible && !status.blade_reversible && status.online)
+      add("blade direction", "Reversal disabled because the firmware watchdog duration is unverified");
     add("motor temperature", temperature_known ? std::to_string(sample.motor_temperature) : "unknown");
     add("battery voltage", valid_voltage(battery.value) ? std::to_string(battery.value) : "unknown");
     add("battery voltage source", power_source_name(battery.source));

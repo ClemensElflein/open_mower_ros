@@ -84,37 +84,57 @@ int main() {
   check(unknown.known && unknown.active);
   const auto no_evidence = observe_emergency(0x8000, 0x4, 0x100, 1, false);
   check(!no_evidence.known && !no_evidence.active);
+  const auto native_hold = blade_direction_hold(true, "openmower-v1-bridge/1.0.0", "YardForce");
+  const auto v2_hold = blade_direction_hold(false, "v1.5.0-9-g1193063", "YardForce");
+  check(native_hold == 1500ms && v2_hold == 14s);
+  check(!blade_direction_hold(false, "unknown", "YardForce"));
+  check(!blade_direction_hold(false, "v1.5.0-9-g1193063-dirty", "YardForce"));
+  check(!blade_direction_hold(false, "v1.5.1", "YardForce"));
   BladeDirectionGuard direction;
-  const auto neutral = [&](Clock::time_point from, Clock::time_point until) {
-    for (auto ts = from; ts <= until; ts += 50ms) direction.observe_output({}, true, ts, ts);
-  };
+  direction.start_session(arrival, *v2_hold);
   check(!direction.allow(false, 0, arrival, arrival));
-  neutral(arrival, arrival + 1500ms);
-  check(direction.allow(false, 0, arrival + 1550ms, arrival + 1550ms));
-  direction.observe_output({.blade = true}, true, arrival + 1550ms, arrival + 1550ms);
-  const auto reversal = arrival + 1600ms;
-  check(!direction.allow(true, 0, arrival + 1550ms, reversal));
-  for (auto elapsed = 0ms; elapsed <= 1500ms; elapsed += 50ms) {
-    // The blade ran forward, but each transport packet carries the same
-    // old zero measured before forward duty was sent.
-    direction.observe_output({}, true, reversal + elapsed, reversal + elapsed);
-    check(!direction.allow(true, 0, reversal + elapsed, reversal + elapsed));
+  check(!direction.allow(false, 0, arrival + 14s, arrival + 14s));
+  const auto forward = arrival + 14050ms;
+  check(direction.allow(false, 0, forward, forward));
+  direction.observe_output({.blade = true}, forward);
+  check(direction.allow(false, 1000, forward + 50ms, forward + 50ms));
+
+  // Every neutral request is lost, even though the UDP API reports success.
+  // The ESC is stalled and reliably measures zero while firmware retains
+  // forward duty until the watchdog's next 500 ms tick.
+  bool firmware_forward = true;
+  const auto send_neutral = [](const Target& target) {
+    check(!target.blade);
+    return true;
+  };
+  const auto last_attempt = forward + 50ms;
+  direction.observe_output({.blade = true}, last_attempt);
+  for (auto elapsed = 50ms; elapsed <= 14s; elapsed += 50ms) {
+    const auto now = last_attempt + elapsed;
+    const Target neutral;
+    check(send_neutral(neutral));
+    direction.observe_output(neutral, now);
+    if (elapsed > 10500ms) firmware_forward = false;
+    check(!direction.allow(true, 0, now, now));
+    if (elapsed < 10500ms) check(firmware_forward);
   }
-  check(!direction.allow(true, 0, reversal + 1500ms, reversal + 1550ms));
-  check(!direction.allow(true, 800, reversal + 1550ms, reversal + 1550ms));
-  check(!direction.allow(true, NAN, reversal + 1550ms, reversal + 1550ms));
-  check(direction.allow(true, 0, reversal + 1550ms, reversal + 1550ms));
-  direction.observe_output({.blade = true, .reverse_blade = true}, false, reversal + 1550ms, reversal + 1550ms);
-  check(!direction.allow(true, 0, reversal + 1580ms, reversal + 1580ms));
-  neutral(reversal + 1600ms, reversal + 3100ms);
-  check(direction.allow(true, 0, reversal + 3150ms, reversal + 3150ms));
-  direction.observe_output({.blade = true, .reverse_blade = true}, true, reversal + 3150ms, reversal + 3150ms);
-  check(direction.allow(true, 800, reversal + 3200ms, reversal + 3200ms));
-  direction.reset();
-  check(!direction.allow(true, 0, reversal + 3250ms, reversal + 3250ms));
-  neutral(reversal + 3250ms, reversal + 4650ms);
-  direction.observe_output({}, false, reversal + 4650ms, reversal + 4700ms);
-  check(!direction.allow(true, 0, reversal + 4800ms, reversal + 4800ms));
+  check(!firmware_forward);
+  const auto reverse = last_attempt + 14050ms;
+  check(!direction.allow(true, 0, last_attempt + 14s, reverse));
+  check(!direction.allow(true, 800, reverse, reverse));
+  check(!direction.allow(true, NAN, reverse, reverse));
+  check(direction.allow(true, 0, reverse, reverse));
+  direction.observe_output({.blade = true, .reverse_blade = true}, reverse);
+
+  // The previous process or lease may have left nonzero duty. Even the
+  // remembered direction needs new standstill evidence after a new session.
+  const auto reclaim = reverse + 50ms;
+  direction.start_session(reclaim, *v2_hold);
+  check(!direction.allow(true, 0, reclaim, reclaim));
+  check(!direction.allow(true, 0, reclaim + 14s, reclaim + 15s));
+  check(direction.allow(true, 0, reclaim + 14500ms, reclaim + 14500ms));
+  direction.start_session(reclaim, *native_hold);
+  check(direction.allow(true, 0, reclaim + 1550ms, reclaim + 1550ms));
   TemperatureGuard motor;
   check(motor.update(72, arrival, arrival, 70, 40, 1s) == true);
   check(motor.update(62, arrival + 100ms, arrival + 100ms, 70, 40, 1s) == true);
