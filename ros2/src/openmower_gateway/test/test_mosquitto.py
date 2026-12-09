@@ -110,7 +110,6 @@ class Mower(Node):
             ('cut_width', 0.22), ('clearance_radius', 0.38), ('fill', 'linear'), ('mow_angle_degrees', 0.0),
             ('mow_angle_increment_degrees', 0.0), ('tracking_corridor', 0.13), ('endpoint_tolerance', 0.12),
             ('mow_angle_offset_is_absolute', False),
-            ('tracking_corridor', 0.13), ('endpoint_tolerance', 0.12),
         ])
         self.preview_goals = []
         self.sim_requests = []

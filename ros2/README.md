@@ -72,6 +72,7 @@ Imported hardware starts uncommissioned. Measure the chassis polygon in meters a
 | `openmower_map` | Editable and versioned polygon map, dock selection, legacy import and derived occupancy grid. The first stored dock is the default until selected otherwise. |
 | `openmower_coverage` | Select `nodes.coverage.provider_action`. The default is `coverage/providers/slic3r`. `coverage/providers/example` is a working independent linear-fill planner. Set `outline_count: 0` for that example. The ROS 2 legacy adapter accepts a community implementation of `LegacyPlanPath`. |
 | `openmower_navigation`, `openmower_perimeter` | [Nav2 transit, cut and dock controllers](src/openmower_navigation/README.md). A deployed wire receiver can provide `/mower/perimeter` and `/mower_service/perimeter_listen`. |
+| `openmower_teleop` | [USB controller setup, recording buttons and remote handoff](src/openmower_teleop/README.md). Xbox, PS3, Shield, Steam and Switch Pro presets use the same manual motion guard. |
 | `openmower_localization`, `openmower_ntrip` | Wheel/IMU/GNSS reference estimation, map coordinates, actual observation freshness, heading confidence and NTRIP corrections. |
 | `openmower_gateway` | [MQTT contracts](src/openmower_gateway/README.md) for existing apps and Home Assistant. The local broker and configured owner broker are independent of project telemetry. |
 | `openmower_diagnostics` | [Fault catalogue, local support preview and telemetry settings](src/openmower_diagnostics/README.md). |
@@ -87,4 +88,6 @@ openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry 
 openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry preview FULL
 ```
 
-Sharing defaults to `NONE`. LOW requires anonymous aggregate reporting. FULL can include local map geometry and mowing traces, structured events and coarse time offsets. Removing the GPS datum does not make the shape of a garden anonymous. Inspect the exact preview before confirming. Project uploads require a separately provisioned operator transport and consent. The repository and CI use synthetic data and private test endpoints. Local diagnosis and mowing work with sharing off. See the [telemetry design, retention and current deployment support](src/openmower_diagnostics/README.md).
+The local owner console offers settings Apply, Save, and a preview of each telemetry level. Enable the owner RPC and its MQTT ACL, then open the console on the mower's loopback interface or through an SSH port forward. The operator guide includes the broker settings and sign-in instructions. [Owner console](src/openmower_gateway/README.md)
+
+Sharing defaults to `NONE`. LOW contributes a few allowlisted counters to private aggregates. FULL can include local map geometry, mowing traces, structured events and coarse time offsets. A garden can remain recognizable after removing its GPS datum. Inspect the preview before confirming. Project uploads require a separately provisioned transport and consent. CI uses synthetic data and private endpoints. Local diagnosis and mowing work with sharing off. [Telemetry, retention and deployment](src/openmower_diagnostics/README.md)
