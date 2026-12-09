@@ -23,7 +23,7 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
-Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. For the V1 serial plant, use `simulation_firmware:=v1 v1_bridge_binary:=/work/build/native-build/openmower-v1-bridge` with the fast backend. The V1 plant models the board, wheel ESCs and GNSS receiver as serial devices. Both firmware paths run the production communications process. The default map contains a dock, a lawn and a raised bed. Tests use independent plant observations to check travel, stopping and contact. Separate sensor-replay tests inject GNSS noise, outliers, stale observations and loss of fixes.
+Set `plant_backend:=gazebo` on the same launch command to use Jetty physics. On a headless host the world runs without a display. For the V1 serial plant, use `simulation_firmware:=v1` with the fast backend. The V1 plant models the board, wheel ESCs and GNSS receiver as serial devices. Both firmware paths run the production communications process. The default map contains a dock, a lawn and a raised bed. Tests use independent plant observations to check travel, stopping and contact. Separate sensor-replay tests inject GNSS noise, outliers, stale observations and loss of fixes.
 
 The optional simulation broker listens on loopback at port 1883 for MQTT and port 9001 for MQTT over WebSocket. Omit `start_sim_broker:=true` if an existing broker already serves that mower. The physical profile uses the installation's configured broker.
 

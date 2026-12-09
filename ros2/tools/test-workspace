@@ -23,6 +23,7 @@ if [[ "$mode" != test ]]; then
     cmake -S "$repo_dir/native" -B native-build -DBUILD_TESTING=ON "${cmake_options[@]}"
     cmake --build native-build
     colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
+    cmake --install native-build --prefix "$work_dir/install/openmower_bringup"
 fi
 if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
@@ -42,11 +43,11 @@ for plant in fast gazebo; do
 done
 for firmware in v2 v1; do
     python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
-      --firmware "$firmware" --bridge "$work_dir/native-build/openmower-v1-bridge" --artifacts "$work_dir/artifacts/mission"
+      --firmware "$firmware" --artifacts "$work_dir/artifacts/mission"
 done
 export GZ_PARTITION="openmower-mission-$$"
 python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
   --backend gazebo --artifacts "$work_dir/artifacts/mission"
 python3 "$repo_dir/ros2/src/openmower_localization/test/comparison_replay.py" --artifacts "$work_dir/artifacts/localization"
 python3 "$repo_dir/ros2/src/openmower_simulation/test/v1_heading.py" \
-  --bridge "$work_dir/native-build/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"
+  --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/v1-heading"

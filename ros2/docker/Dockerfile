@@ -29,10 +29,21 @@ RUN cargo build --release --locked --manifest-path /src/ohttp/Cargo.toml \
     && cargo test --release --locked --manifest-path /src/dap/Cargo.toml \
     && cargo build --release --locked --manifest-path /src/dap/Cargo.toml
 
+FROM golang:1.27 AS sound-build
+WORKDIR /workspace/utils/soundctl
+COPY utils/soundctl/go.mod utils/soundctl/go.sum ./
+RUN go mod download
+COPY utils/soundctl/ ./
+COPY services/sound_service.json /workspace/services/sound_service.json
+COPY sounds/ /workspace/sounds/
+COPY src/open_mower/params/sounds_*.yaml /workspace/src/open_mower/params/
+RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /out/soundctl ./cmd/soundctl
+
 FROM ros-runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3-websockets ros-lyrical-joy-linux && rm -rf /var/lib/apt/lists/*
 COPY --from=telemetry-build /build/release/openmower-telemetry-codec /usr/local/bin/
 COPY --from=telemetry-build /build/release/openmower-low-telemetry /usr/local/bin/
+COPY --from=sound-build /out/soundctl /usr/local/bin/
 ENV OPENMOWER_TEST_OHTTP_CODEC=/usr/local/bin/openmower-telemetry-codec \
     OPENMOWER_TEST_LOW_CODEC=/usr/local/bin/openmower-low-telemetry

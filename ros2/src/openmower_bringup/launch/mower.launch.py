@@ -2,7 +2,7 @@ from pathlib import Path
 import json
 import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -42,6 +42,11 @@ def start(context):
         cfg["hardware"]["simulation_firmware"] = simulated_firmware
     profile = cfg.get("hardware", {}).get("profile")
     simulated = profile == "simulation"
+    bridge_binary = option("v1_bridge_binary")
+    if bridge_binary == "openmower-v1-bridge":
+        bundled = Path(get_package_prefix("openmower_bringup")) / "bin" / bridge_binary
+        if bundled.is_file():
+            bridge_binary = str(bundled)
     data = Path(option("data_dir")).expanduser()
     if not data.is_absolute():
         raise ConfigError("data_dir must be an absolute installation directory")
@@ -89,7 +94,7 @@ def start(context):
                 raise ConfigError(
                     "The V1 serial plant runs on the fast backend. Select V2 for Gazebo physics."
                 )
-            actions.extend(v1_simulation_actions(params, data, option("v1_bridge_binary")))
+            actions.extend(v1_simulation_actions(params, data, bridge_binary))
         else:
             actions.append(
                 include(
@@ -101,7 +106,7 @@ def start(context):
     elif profile == "v1" and option("start_v1_bridge") == "true":
         bridge = data / "run/v1-bridge.conf"
         atomic_write(bridge, native_bridge_settings(cfg).encode())
-        process = ExecuteProcess(cmd=[option("v1_bridge_binary"), "--config", str(bridge)], output="screen")
+        process = ExecuteProcess(cmd=[bridge_binary, "--config", str(bridge)], output="screen")
         log = BridgeLog(data / "run/v1-health.jsonl")
         actions.extend(
             [

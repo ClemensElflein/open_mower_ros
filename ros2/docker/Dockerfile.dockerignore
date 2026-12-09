@@ -1,4 +1,15 @@
 **
+!utils/
+!utils/soundctl/
+!utils/soundctl/**
+!services/
+!services/sound_service.json
+!sounds/
+!sounds/**
+!src/
+!src/open_mower/
+!src/open_mower/params/
+!src/open_mower/params/sounds_*.yaml
 !ros2/
 !ros2/src/
 !ros2/src/openmower_diagnostics/
