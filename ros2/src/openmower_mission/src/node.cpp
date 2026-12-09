@@ -65,6 +65,7 @@ std::string message_for(std::string_view code) {
   if (code == "LOCALIZATION_NOT_READY") return "Wait for a usable pose and heading.";
   if (code == "NO_MOWING_AREA") return "Record an active mowing area.";
   if (code == "JOB_AREA_UNAVAILABLE") return "Restore the job's map and active area, or explicitly restart an area.";
+  if (code == "PASSIVE_STATE_ACTIVE") return "Wait for the current passive behavior or pause it.";
   if (code == "NAVIGATION_NOT_READY") return "Wait for Nav2 to finish activating its managed nodes.";
   if (code == "NO_DOCK") return "Record a docking station and its approach.";
   if (code == "MANUAL_INPUT_REQUIRED") return "Hold a fresh manual drive input before starting the blade.";
@@ -374,7 +375,11 @@ MissionNode::MissionNode() : Node("openmower_mission") {
     if (state_ == State::Emergency) reason_ = "EMERGENCY_LATCH_RESTORED";
     if (state_ == State::Paused) reason_ = "MISSION_RESTARTED";
   }
-  graph_ = std::make_unique<Graph>(chart_path, state_);
+  const auto passive_plugins =
+      declare_parameter<std::vector<std::string>>("passive_plugins", {"openmower_mission/IdleInspection"});
+  graph_ = std::make_unique<Graph>(chart_path, state_, passive_plugins);
+  idle_entry_pending_ = state_ == State::Ready;
+  has_idle_extension_ = graph_->machine()->get_transitions().at("Ready").contains("idle_entered");
 
   const auto latched = rclcpp::QoS(1).reliable().transient_local();
   const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
@@ -447,7 +452,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
     try {
       tick();
     } catch (const std::exception& error) {
-      pause("MISSION_INTERNAL_ERROR", error.what());
+      if (!chart_failed_) pause("MISSION_INTERNAL_ERROR", error.what());
     }
   });
   publish_state();
@@ -459,7 +464,7 @@ void MissionNode::attach_viewer() {
   // The viewer owns its node. Use the viewer's independent node so it does not
   // create a shared_ptr cycle back to the mission.
   if (declare_parameter("publish_yasmin_viewer", true)) {
-    viewer_ = std::make_shared<yasmin_viewer::YasminViewerPub>(graph_->machine(), "OpenMowerMission_v1");
+    viewer_ = std::make_shared<yasmin_viewer::YasminViewerPub>(graph_->machine(), graph_->machine()->get_name());
   }
   initialize_coverage_tuning();
 }
@@ -513,7 +518,8 @@ Conditions MissionNode::conditions() const {
   c.has_segment = !checkpoint_.digest.empty() && checkpoint_.segment < segments_.size();
   c.goal_idle = !goal_ && recovery_action_.empty();
   c.return_pending = auto_return_;
-  c.writing = ack_pending_ || ack_confirm_after_ || recording_pending_ || pending_skip_.has_value();
+  c.writing = ack_pending_ || ack_confirm_after_ || recording_pending_ || pending_skip_.has_value() || graph_trip_pending_ ||
+              (has_idle_extension_ && idle_entry_pending_ && state_ == State::Ready);
   c.storage_ok = storage_ok_;
   c.rain_hold = rain_hold_;
   c.power_hold = hardware && (hardware_->battery_low || hardware_->motor_hot);
@@ -594,7 +600,7 @@ MissionNode::Snapshot MissionNode::snapshot() const {
   result.header.stamp = now();
   result.header.frame_id = "map";
   result.revision = revision_;
-  result.state = name(state_);
+  result.state = state_ == State::Extension ? extension_state_ : std::string(name(state_));
   result.reason_code = reason_;
   result.detail = detail_;
   result.session_id = instance_id_;
@@ -671,7 +677,7 @@ void MissionNode::publish_state(bool event, std::string_view completed_job) {
 void MissionNode::transition_to(State next, std::string code, std::string detail, std::string_view completed_job) {
   if (state_ != next) {
     if (!(state_ == State::SpinUp && next == State::Cutting)) publish_outputs(true);
-    graph_->move(next);
+    idle_entry_pending_ = next == State::Ready && state_ != State::Extension;
     state_ = next;
     entered_ = Clock::now();
     action_wait_since_ = {};
@@ -703,8 +709,102 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
   publish_state(true, completed_job);
 }
 
+void MissionNode::enter_graph_state(std::string id, std::string code, std::string detail,
+                                    std::string_view completed_job) {
+  const auto next = builtin_state(id);
+  if (!next) extension_state_ = std::move(id);
+  transition_to(next.value_or(State::Extension), std::move(code), std::move(detail), completed_job);
+}
+
+void MissionNode::chart_fault(const std::string& detail) {
+  if (chart_failed_) return;
+  chart_failed_ = true;
+  RCLCPP_ERROR(get_logger(), "Mission chart failed: %s", detail.c_str());
+  if (state_ != State::Emergency) trip("MISSION_CHART_FAILED", detail);
+}
+
+void MissionNode::dispatch_outcome(std::string_view signal, std::string code, std::string detail,
+                                   std::string_view completed_job) {
+  if (signal.empty()) {
+    transition_to(state_, std::move(code), std::move(detail), completed_job);
+    return;
+  }
+  if (state_ == State::Extension && signal == "fault") {
+    graph_->interrupt(signal);
+    transition_to(state_, std::move(code), std::move(detail), completed_job);
+    return;
+  }
+  // The only moving handoff that keeps the existing blade permit is the
+  // qualified SpinUp -> Cutting edge. Its XML destination is validated.
+  if (signal != "blade_confirmed") publish_outputs(true);
+  try {
+    auto target = graph_->dispatch(signal);
+    if (!builtin_state(target)) {
+      passive_origin_ = signal;
+      passive_map_revision_ = map_.revision();
+      if (signal == "idle_entered" || signal == "dock_lost" || signal == "recording_finished" ||
+          signal == "recording_finished_with_job" || signal == "job_finished_idle") {
+        auto_armed_ = auto_return_ = resume_after_charge_ = false;
+      }
+    }
+    enter_graph_state(std::move(target), std::move(code), std::move(detail), completed_job);
+  } catch (const std::exception& error) {
+    chart_fault(error.what());
+    throw;
+  }
+}
+
+void MissionNode::observe_graph() {
+  if (chart_failed_) return;
+  try {
+    while (auto id = graph_->take_transition()) {
+      if (graph_trip_pending_) {
+        if (*id == name(State::Emergency)) {
+          graph_trip_pending_ = false;
+          publish_state(false);
+        }
+        continue;
+      }
+      const auto target = builtin_state(*id);
+      if (state_ == State::Extension && target) {
+        if (!allowed_destination(passive_origin_, *target)) {
+          throw std::logic_error("Passive state exited outside its authorization");
+        }
+        const auto c = conditions();
+        const bool same_map = !passive_map_revision_.empty() && passive_map_revision_ == map_.revision() &&
+                              Clock::now() - map_observed_ <= 5s;
+        const bool dock_verified = same_map && c.hardware_fresh && c.dock_contact && hardware_->charging;
+        const bool may_move = same_map && c.goal_idle && !c.writing && c.storage_ok && c.hardware_fresh &&
+                              c.emergency_clear && c.drive_ready && c.navigation_ready && c.position_ready &&
+                              c.heading_ready;
+        const bool valid_job =
+            test_ ? c.has_area && !segments_.empty() : c.has_job && c.resumable && c.mower_enabled && c.blade_feedback;
+        const bool qualified_job = may_move && valid_job && !c.rain_hold && !c.power_hold;
+        const bool qualified = *target == State::Ready || *target == State::Paused ||
+                               (*target == State::Docked && dock_verified) ||
+                               (*target == State::DockTransit && may_move && c.has_dock) ||
+                               ((*target == State::Transit || *target == State::Planning) && qualified_job);
+        if (!qualified) {
+          graph_->interrupt("fault");
+          transition_to(state_, "PASSIVE_STATE_GUARD_REJECTED", "Fresh prerequisites are required to resume.");
+          continue;
+        }
+        passive_origin_.clear();
+        passive_map_revision_.clear();
+      }
+      enter_graph_state(std::move(*id), "PASSIVE_STATE_OUTCOME", {});
+    }
+    if (state_ == State::Ready && idle_entry_pending_ && conditions().goal_idle) {
+      idle_entry_pending_ = false;
+      if (has_idle_extension_) dispatch_outcome("idle_entered", "IDLE_EXTENSION_STARTED");
+    }
+  } catch (const std::exception& error) {
+    chart_fault(error.what());
+  }
+}
+
 void MissionNode::advance(Event event, std::string code, std::string detail, std::string_view completed_job) {
-  transition_to(transition(state_, event, conditions()), std::move(code), std::move(detail), completed_job);
+  dispatch_outcome(outcome(state_, event, conditions()), std::move(code), std::move(detail), completed_job);
 }
 
 bool MissionNode::persist() {
@@ -741,7 +841,9 @@ void MissionNode::trip(std::string code, std::string detail) {
   checkpoint_.emergency_latched = true;
   persist();
   cancel_goal();
-  advance(Event::Trip, std::move(code), std::move(detail));
+  graph_trip_pending_ = true;
+  graph_->interrupt("hardware_trip");
+  transition_to(State::Emergency, std::move(code), std::move(detail));
 }
 
 void MissionNode::receive_hardware(const Hardware& status) {
@@ -996,8 +1098,8 @@ void MissionNode::start(bool preview, const std::string& area) {
   auto_armed_ = !preview && mode_ == "auto";
   resume_after_charge_ = !preview && mode_ != "manual";
   dock_retries_ = 0;
-  transition_to(transition(state_, preview ? Command::Test : Command::Start, conditions()),
-                preview ? "BLADE_OFF_TEST_STARTED" : "MOWING_AUTHORIZED", {});
+  dispatch_outcome(outcome(state_, preview ? Command::Test : Command::Start, conditions()),
+                   preview ? "BLADE_OFF_TEST_STARTED" : "MOWING_AUTHORIZED", {});
 }
 
 void MissionNode::command(Command action, const std::string& argument) {
@@ -1015,10 +1117,10 @@ void MissionNode::command(Command action, const std::string& argument) {
       pause("OPERATOR_PAUSE", "Paused by the operator.");
       return;
     case Command::Dock: {
-      const auto target = transition(state_, action, conditions());
+      const auto signal = outcome(state_, action, conditions());
       auto_armed_ = resume_after_charge_ = false;
       dock_retries_ = 0;
-      if (target == State::Paused) {
+      if (signal == "return_requested") {
         publish_outputs(true);
         cancel_goal();
         test_ = false;
@@ -1027,12 +1129,12 @@ void MissionNode::command(Command action, const std::string& argument) {
           auto_return_ = false;
           pause("CHECKPOINT_UNAVAILABLE", "Could not preserve progress for the return to dock.");
         } else {
-          transition_to(target, "DOCK_REQUESTED", "Waiting for the previous action to stop.");
+          dispatch_outcome(signal, "DOCK_REQUESTED", "Waiting for the previous action to stop.");
         }
       } else {
         test_ = false;
         auto_return_ = false;
-        transition_to(target, "RETURN_TO_DOCK", {});
+        dispatch_outcome(signal, "RETURN_TO_DOCK");
       }
       return;
     }
@@ -1078,7 +1180,7 @@ void MissionNode::command(Command action, const std::string& argument) {
       recording.revision = map_.revision();
       recording.collecting = argument == "automatic";
       recording_ = std::move(recording);
-      transition_to(State::Recording, "RECORDING_STARTED", {});
+      dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_STARTED");
       return;
     }
     case Command::Sample:
@@ -1126,7 +1228,7 @@ void MissionNode::command(Command action, const std::string& argument) {
     case Command::DiscardRecording:
       recording_.reset();
       recording_pub_->publish(nav_msgs::msg::Path{});
-      transition_to(transition(state_, action, conditions()), "RECORDING_DISCARDED", {});
+      dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_DISCARDED");
       return;
     case Command::Unknown: throw std::invalid_argument("Unknown mission command");
   }
@@ -1255,7 +1357,8 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
   manual_velocity_.reset();
   recording_pending_ = true;
   try {
-    save_client_->async_send_request(request, [this, data = std::move(data), clearing, keep_recording](rclcpp::Client<SaveMap>::SharedFuture future) {
+    save_client_->async_send_request(request, [this, data = std::move(data), clearing,
+                                               keep_recording](rclcpp::Client<SaveMap>::SharedFuture future) {
       recording_pending_ = false;
       try {
         const auto response = future.get();
@@ -1272,8 +1375,8 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
           return;
         }
         recording_.reset();
-        const auto next = state_ == State::Recording ? transition(state_, Command::DiscardRecording, conditions()) : state_;
-        transition_to(next, clearing ? "MAP_CLEARED" : "RECORDING_SAVED", {});
+        const auto signal = state_ == State::Recording ? outcome(state_, Command::DiscardRecording, conditions()) : "";
+        dispatch_outcome(signal, clearing ? "MAP_CLEARED" : "RECORDING_SAVED");
       } catch (const std::exception& error) {
         transition_to(state_, clearing ? "MAP_CLEAR_FAILED" : "RECORDING_SAVE_FAILED", error.what());
       }

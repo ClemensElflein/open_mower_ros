@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <set>
+#include <string>
 #include <string_view>
 
 namespace openmower_mission {
@@ -23,7 +26,8 @@ enum class State {
   DockSettle,
   DockReacquire,
   Paused,
-  Emergency
+  Emergency,
+  Extension
 };
 
 constexpr std::array states{State::Ready,        State::Docked,     State::Recording,      State::Undocking,
@@ -141,7 +145,10 @@ bool is_navigation_state(State state);
 bool is_dock_state(State state);
 bool needs_global_fix(State state);
 std::string_view rejection(State state, Command command, const Conditions& conditions);
-State transition(State state, Command command, const Conditions& conditions);
-State transition(State state, Event event, const Conditions& conditions);
+std::string_view outcome(State state, Command command, const Conditions& conditions);
+std::string_view outcome(State state, Event event, const Conditions& conditions);
+std::optional<State> builtin_state(std::string_view id);
+bool allowed_destination(std::string_view outcome, State target);
+std::set<std::string> mission_outcomes();
 
 }  // namespace openmower_mission

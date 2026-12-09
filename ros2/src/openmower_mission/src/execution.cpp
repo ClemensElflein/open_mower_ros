@@ -47,6 +47,7 @@ std::chrono::duration<double> seconds(double duration) {
 }  // namespace
 
 void MissionNode::tick() {
+  observe_graph();
   const auto current = Clock::now();
   request_map();
   poll_navigation();
@@ -190,7 +191,7 @@ void MissionNode::tick_schedule() {
   if (auto_return_ && state_ == State::Paused && rejection(state_, Command::Dock, c).empty()) {
     auto_return_ = false;
     dock_retries_ = 0;
-    transition_to(transition(state_, Command::Dock, c), "RETURN_TO_DOCK", {});
+    dispatch_outcome(outcome(state_, Command::Dock, c), "RETURN_TO_DOCK");
   }
 
   const bool ready = state_ == State::Docked && c.dock_contact && hardware_->charging && hardware_->battery_full &&
@@ -976,7 +977,8 @@ void MissionNode::skip(bool area) {
   publish_outputs(true);
   cancel_goal();
   pending_skip_ = PendingSkip{area};
-  transition_to(State::Paused, "SKIP_REQUESTED", "Verifying the stopped action and the saved map before skipping.");
+  dispatch_outcome(outcome(state_, area ? Command::SkipArea : Command::SkipSegment, conditions()), "SKIP_REQUESTED",
+                   "Verifying the stopped action and the saved map before skipping.");
 }
 
 void MissionNode::finish_pending_skip(Clock::time_point current) {

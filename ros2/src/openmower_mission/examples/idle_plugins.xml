@@ -1,0 +1,5 @@
+<library path="openmower_mission_example">
+  <class name="openmower_mission/IdleInspection" type="openmower_mission::IdleInspection" base_class_type="yasmin::State">
+    <description>Example passive state that waits briefly after entering Ready.</description>
+  </class>
+</library>

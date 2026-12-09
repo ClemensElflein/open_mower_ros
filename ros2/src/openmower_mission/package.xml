@@ -26,5 +26,7 @@
   <depend version_gte="6.1.4" version_lte="6.1.4">yasmin</depend>
   <depend>yasmin_viewer</depend>
   <test_depend>rclpy</test_depend>
+  <test_depend>yasmin_editor</test_depend>
+  <test_depend>yasmin_msgs</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

@@ -3,22 +3,28 @@
 #include <tinyxml2.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <pluginlib/class_list_macros.hpp>
+#include <pluginlib/class_loader.hpp>
 #include <set>
 #include <stdexcept>
+#include <utility>
+
+#include "openmower_mission/passive_state.hpp"
 
 namespace openmower_mission {
 namespace {
 
+using namespace std::chrono_literals;
 using ReceiveOutcome = std::function<std::string()>;
-constexpr char kMailbox[] = "openmower_mission_event_source";
-
-yasmin::Outcomes all_outcomes() {
-  yasmin::Outcomes values{"Shutdown"};
-  for (const auto state : states) values.emplace(name(state));
-  return values;
-}
+using ReceiveInterrupt = std::function<std::optional<std::string>()>;
+constexpr char kMissionInput[] = "openmower_mission_event_source";
+constexpr char kPassiveInterrupt[] = "openmower_mission_passive_interrupt";
+constexpr char kMissionClass[] = "openmower_mission/MissionState";
 
 std::string required(const tinyxml2::XMLElement& element, const char* attribute) {
   const auto* value = element.Attribute(attribute);
@@ -26,20 +32,55 @@ std::string required(const tinyxml2::XMLElement& element, const char* attribute)
   return value;
 }
 
+bool interrupt_outcome(std::string_view value) {
+  return value == "hardware_trip" || value == "fault" || value == "Shutdown";
+}
+
+yasmin::Outcomes add_interrupts(yasmin::Outcomes outcomes) {
+  for (const auto& value : outcomes) {
+    if (interrupt_outcome(value)) throw std::invalid_argument("Passive state outcome is reserved: " + value);
+  }
+  outcomes.insert({"hardware_trip", "fault", "Shutdown"});
+  return outcomes;
+}
+
 }  // namespace
+
+PassiveMissionState::PassiveMissionState(yasmin::Outcomes outcomes)
+    : yasmin::State(add_interrupts(std::move(outcomes))) {
+}
+
+std::string PassiveMissionState::execute(yasmin::Blackboard::SharedPtr blackboard) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto receive = blackboard->contains(kPassiveInterrupt) ? blackboard->get<ReceiveInterrupt>(kPassiveInterrupt)
+                                                               : ReceiveInterrupt{};
+  for (;;) {
+    if (receive) {
+      if (auto result = receive()) return *result;
+    }
+    if (auto result = observe(std::chrono::steady_clock::now() - start)) {
+      if (interrupt_outcome(*result)) throw std::logic_error("Passive state emitted a reserved outcome");
+      return *result;
+    }
+    if (!receive) std::this_thread::sleep_for(50ms);
+  }
+}
 
 class MissionState final : public yasmin::State {
  public:
-  // The editor discovers this plugin. The running machine uses the same class
-  // with only the outcomes connected in the installed XML.
-  MissionState() : yasmin::State(all_outcomes()) {
+  MissionState() : yasmin::State(mission_outcomes()) {
   }
-  explicit MissionState(yasmin::Outcomes values) : yasmin::State(std::move(values)) {
+  explicit MissionState(yasmin::Outcomes outcomes) : yasmin::State(std::move(outcomes)) {
   }
 
   std::string execute(yasmin::Blackboard::SharedPtr blackboard) override {
-    return blackboard->get<ReceiveOutcome>(kMailbox)();
+    return blackboard->get<ReceiveOutcome>(kMissionInput)();
   }
+};
+
+class Graph::Loader {
+ public:
+  pluginlib::ClassLoader<yasmin::State> plugins{"yasmin", "yasmin::State"};
 };
 
 class Graph::Mailbox {
@@ -48,8 +89,10 @@ class Graph::Mailbox {
   std::condition_variable changed;
   std::string requested;
   std::string active;
+  std::deque<std::string> entered;
   std::exception_ptr error;
   bool stopping{false};
+  bool finished{false};
 
   std::string receive() {
     std::unique_lock lock(mutex);
@@ -57,14 +100,29 @@ class Graph::Mailbox {
     return stopping ? "Shutdown" : std::exchange(requested, {});
   }
 
-  void entered(const std::string& state) {
+  std::optional<std::string> receive_interrupt() {
+    std::unique_lock lock(mutex);
+    changed.wait_for(lock, 50ms, [this] { return stopping || !requested.empty(); });
+    if (stopping) return "Shutdown";
+    if (requested.empty()) return std::nullopt;
+    return std::exchange(requested, {});
+  }
+
+  void visit(const std::string& state, bool transition) {
     std::lock_guard lock(mutex);
     active = state;
+    if (transition) entered.push_back(state);
     changed.notify_all();
+  }
+
+  void check() const {
+    if (error) std::rethrow_exception(error);
+    if (finished) throw std::runtime_error("Mission chart stopped unexpectedly");
   }
 };
 
-Graph::Graph(const std::filesystem::path& file, State initial) : mailbox_(std::make_shared<Mailbox>()) {
+Graph::Graph(const std::filesystem::path& file, State initial, const std::vector<std::string>& passive_plugins)
+    : mailbox_(std::make_shared<Mailbox>()) {
   tinyxml2::XMLDocument document;
   if (document.LoadFile(file.c_str()) != tinyxml2::XML_SUCCESS) {
     throw std::runtime_error(std::string("Cannot load mission chart: ") + document.ErrorStr());
@@ -75,32 +133,100 @@ Graph::Graph(const std::filesystem::path& file, State initial) : mailbox_(std::m
   }
   machine_ = std::make_shared<yasmin::StateMachine>(required(*root, "name"), yasmin::Outcomes{"Shutdown"});
   std::set<std::string> registered;
+  std::size_t controller_states = 0;
   for (auto* element = root->FirstChildElement("State"); element; element = element->NextSiblingElement("State")) {
     const auto id = required(*element, "name");
-    if (required(*element, "class") != "openmower_mission/MissionState" ||
-        std::ranges::none_of(states, [&id](auto state) { return name(state) == id; })) {
-      throw std::runtime_error("No mission behavior registered for " + id);
+    const auto type = required(*element, "class");
+    const auto state = builtin_state(id);
+    if (required(*element, "type") != "cpp" || !registered.insert(id).second ||
+        (state.has_value() != (type == kMissionClass))) {
+      throw std::runtime_error("Invalid mission state implementation for " + id);
     }
     yasmin::Outcomes connected;
     yasmin::Transitions edges;
     for (auto* edge = element->FirstChildElement("Transition"); edge; edge = edge->NextSiblingElement("Transition")) {
       const auto outcome = required(*edge, "from");
-      if (outcome != required(*edge, "to") || !connected.insert(outcome).second) {
-        throw std::runtime_error("Invalid transition outcome in " + id);
+      const auto destination = required(*edge, "to");
+      const auto target = builtin_state(destination).value_or(State::Extension);
+      bool allowed = false;
+      if (outcome == "Shutdown") {
+        allowed = destination == "Shutdown";
+      } else if (state || interrupt_outcome(outcome)) {
+        allowed = destination != "Shutdown" && allowed_destination(outcome, target);
+        if (outcome == "idle_entered") allowed = allowed && state == State::Ready;
+      } else {
+        allowed = destination != "Shutdown" && target != State::Emergency;
       }
-      edges.emplace(outcome, outcome);
+      if (!allowed || !connected.insert(outcome).second) {
+        throw std::runtime_error("Unsafe or duplicate transition " + id + " / " + outcome + " -> " + destination);
+      }
+      edges.emplace(outcome, destination);
     }
-    if (!connected.contains("Shutdown") || !registered.insert(id).second) {
-      throw std::runtime_error("Missing shutdown transition or duplicate state " + id);
+    if (!connected.contains("Shutdown") || (state != State::Emergency && !connected.contains("hardware_trip")) ||
+        (!state && !connected.contains("fault"))) {
+      throw std::runtime_error("Missing safety transition in " + id);
     }
-    machine_->add_state(id, std::make_shared<MissionState>(std::move(connected)), edges);
-  }
-  if (registered.size() != states.size()) throw std::runtime_error("Incomplete mission chart");
 
-  // A state must be reachable from the default entry even if this process
-  // restores directly into a paused job or a latched trip.
+    yasmin::State::SharedPtr behavior;
+    if (state) {
+      ++controller_states;
+      behavior = std::make_shared<MissionState>(connected);
+    } else {
+      if (std::ranges::find(passive_plugins, type) == passive_plugins.end()) {
+        throw std::runtime_error("Unapproved passive plug-in: " + type);
+      }
+      if (!loader_) loader_ = std::make_shared<Loader>();
+      behavior = loader_->plugins.createSharedInstance(type);
+      if (!std::dynamic_pointer_cast<PassiveMissionState>(behavior)) {
+        throw std::runtime_error("Extension must implement PassiveMissionState: " + id);
+      }
+      if (behavior->get_outcomes() != connected) {
+        throw std::runtime_error("Extension outcomes do not match its XML edges: " + id);
+      }
+    }
+    machine_->add_state(id, std::move(behavior), edges);
+  }
+  if (controller_states != states.size()) throw std::runtime_error("Incomplete mission chart");
+
+  // Check initial reachability and every target independently of restoring
+  // directly into a paused job or a latched trip.
   std::set<std::string> reachable{std::string(name(State::Ready))};
   const auto& transitions = machine_->get_transitions();
+  for (const auto& [source, edges] : transitions) {
+    for (const auto& [outcome, target] : edges) {
+      if (target != "Shutdown" && !registered.contains(target)) {
+        throw std::runtime_error("Unknown chart target from " + source + " / " + outcome + ": " + target);
+      }
+    }
+  }
+  // Every passive exit must be legal for every host outcome that can reach it.
+  // An idle hook therefore cannot exit into a motion state. A hook on an
+  // already-verified cut can compose the existing authorized transit.
+  for (const auto& [source, edges] : transitions) {
+    if (!builtin_state(source)) continue;
+    for (const auto& [entry_outcome, initial_target] : edges) {
+      if (initial_target == "Shutdown" || builtin_state(initial_target)) continue;
+      std::set<std::string> visited;
+      std::deque<std::string> pending{initial_target};
+      while (!pending.empty()) {
+        auto extension = std::move(pending.front());
+        pending.pop_front();
+        if (!visited.insert(extension).second) continue;
+        for (const auto& [signal, target] : transitions.at(extension)) {
+          if (interrupt_outcome(signal)) continue;
+          if (const auto builtin = builtin_state(target)) {
+            if (!allowed_destination(entry_outcome, *builtin)) {
+              throw std::runtime_error("Unsafe passive exit " + extension + " -> " + target + " after " + source +
+                                       " / " + entry_outcome);
+            }
+          } else {
+            pending.push_back(target);
+          }
+        }
+      }
+    }
+  }
+
   for (std::size_t previous = 0; previous != reachable.size();) {
     previous = reachable.size();
     for (const auto& [source, edges] : transitions) {
@@ -110,53 +236,85 @@ Graph::Graph(const std::filesystem::path& file, State initial) : mailbox_(std::m
       }
     }
   }
-  if (registered != reachable) throw std::runtime_error("Invalid or unreachable mission chart target");
+  if (registered != reachable) throw std::runtime_error("Unreachable mission chart state");
+
   machine_->set_start_state(std::string(name(initial)));
   machine_->validate(true);
-  machine_->add_start_cb([mailbox = mailbox_](const auto&, const auto& state) { mailbox->entered(state); });
-  machine_->add_transition_cb(
-      [mailbox = mailbox_](const auto&, const auto&, const auto& target, const auto&) { mailbox->entered(target); });
+  machine_->add_start_cb([mailbox = mailbox_](const auto&, const auto& state) { mailbox->visit(state, false); });
+  machine_->add_transition_cb([mailbox = mailbox_](const auto&, const auto&, const auto& target, const auto&) {
+    mailbox->visit(target, true);
+  });
   const auto blackboard = std::make_shared<yasmin::Blackboard>();
-  blackboard->set<ReceiveOutcome>(kMailbox, [mailbox = mailbox_] { return mailbox->receive(); });
-  worker_ = std::thread([machine = machine_, mailbox = mailbox_, blackboard] {
+  blackboard->set<ReceiveOutcome>(kMissionInput, [mailbox = mailbox_] { return mailbox->receive(); });
+  blackboard->set<ReceiveInterrupt>(kPassiveInterrupt, [mailbox = mailbox_] { return mailbox->receive_interrupt(); });
+  worker_ = std::thread([loader = loader_, machine = machine_, mailbox = mailbox_, blackboard] {
+    (void)loader;
     try {
       (*machine)(blackboard);
     } catch (...) {
       std::lock_guard lock(mailbox->mutex);
       mailbox->error = std::current_exception();
-      mailbox->changed.notify_all();
     }
+    std::lock_guard lock(mailbox->mutex);
+    mailbox->finished = true;
+    mailbox->changed.notify_all();
   });
-  try {
-    move(initial);
-  } catch (...) {
+  std::unique_lock lock(mailbox_->mutex);
+  mailbox_->changed.wait(lock, [&] { return mailbox_->finished || !mailbox_->active.empty(); });
+  if (mailbox_->finished) {
+    lock.unlock();
     worker_.join();
-    throw;
+    mailbox_->check();
   }
 }
 
 Graph::~Graph() {
-  {
-    std::lock_guard lock(mailbox_->mutex);
-    mailbox_->stopping = true;
-    mailbox_->changed.notify_all();
-  }
-  worker_.join();
+  std::unique_lock lock(mailbox_->mutex);
+  mailbox_->stopping = true;
+  mailbox_->changed.notify_all();
+  const bool finished = mailbox_->changed.wait_for(lock, 1s, [&] { return mailbox_->finished; });
+  lock.unlock();
+  if (finished)
+    worker_.join();
+  else
+    worker_.detach();  // A faulty native plug-in cannot hold process shutdown.
 }
 
-void Graph::move(State target) {
-  const std::string state(name(target));
+std::string Graph::dispatch(std::string_view outcome) {
   std::unique_lock lock(mailbox_->mutex);
-  mailbox_->changed.wait(lock, [&] { return mailbox_->error || !mailbox_->active.empty(); });
-  if (mailbox_->error) std::rethrow_exception(mailbox_->error);
-  if (mailbox_->active == state) return;
-  if (!machine_->get_transitions().at(mailbox_->active).contains(state)) {
-    throw std::logic_error("Illegal mission chart transition from " + mailbox_->active + " to " + state);
+  mailbox_->check();
+  if (!builtin_state(mailbox_->active) || !mailbox_->requested.empty() || !mailbox_->entered.empty() ||
+      !machine_->get_transitions().at(mailbox_->active).contains(std::string(outcome))) {
+    throw std::logic_error("Cannot dispatch " + std::string(outcome) + " from " + mailbox_->active);
   }
-  mailbox_->requested = state;
+  mailbox_->requested = outcome;
   mailbox_->changed.notify_all();
-  mailbox_->changed.wait(lock, [&] { return mailbox_->error || mailbox_->active == state; });
-  if (mailbox_->error) std::rethrow_exception(mailbox_->error);
+  if (!mailbox_->changed.wait_for(lock, 500ms, [&] { return mailbox_->finished || !mailbox_->entered.empty(); })) {
+    throw std::runtime_error("Mission chart did not commit " + std::string(outcome));
+  }
+  mailbox_->check();
+  auto entered = std::move(mailbox_->entered.front());
+  mailbox_->entered.pop_front();
+  return entered;
+}
+
+void Graph::interrupt(std::string_view outcome) {
+  std::lock_guard lock(mailbox_->mutex);
+  if (mailbox_->finished || mailbox_->active == name(State::Emergency)) return;
+  if (outcome != "hardware_trip" && outcome != "fault") throw std::logic_error("Invalid chart interrupt");
+  if (outcome == "fault" && mailbox_->requested == "hardware_trip") return;
+  if (!machine_->get_transitions().at(mailbox_->active).contains(std::string(outcome))) return;
+  mailbox_->requested = outcome;
+  mailbox_->changed.notify_all();
+}
+
+std::optional<std::string> Graph::take_transition() {
+  std::lock_guard lock(mailbox_->mutex);
+  mailbox_->check();
+  if (mailbox_->entered.empty()) return std::nullopt;
+  auto entered = std::move(mailbox_->entered.front());
+  mailbox_->entered.pop_front();
+  return entered;
 }
 
 }  // namespace openmower_mission

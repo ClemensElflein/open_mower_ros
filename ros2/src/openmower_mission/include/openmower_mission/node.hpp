@@ -101,6 +101,11 @@ class MissionNode final : public rclcpp::Node {
   Snapshot snapshot() const;
   void transition_to(State next, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
   void advance(Event event, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
+  void dispatch_outcome(std::string_view outcome, std::string code = {}, std::string detail = {},
+                        std::string_view completed_job = {});
+  void enter_graph_state(std::string id, std::string code, std::string detail, std::string_view completed_job = {});
+  void observe_graph();
+  void chart_fault(const std::string& detail);
   void pause(std::string code, std::string detail);
   void trip(std::string code, std::string detail);
   bool persist();
@@ -150,6 +155,13 @@ class MissionNode final : public rclcpp::Node {
 
   State state_{State::Ready};
   std::unique_ptr<Graph> graph_;
+  std::string extension_state_;
+  std::string passive_origin_;
+  std::string passive_map_revision_;
+  bool idle_entry_pending_{false};
+  bool has_idle_extension_{false};
+  bool graph_trip_pending_{false};
+  bool chart_failed_{false};
   std::shared_ptr<void> viewer_;
   std::unique_ptr<Receipts> receipts_;
   Clock::time_point started_{Clock::now()};

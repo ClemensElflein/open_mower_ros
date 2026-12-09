@@ -1,31 +1,37 @@
 #pragma once
 
-#include <condition_variable>
 #include <filesystem>
 #include <memory>
-#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 #include <yasmin/state_machine.hpp>
 
 #include "openmower_mission/mission.hpp"
 
 namespace openmower_mission {
 
-// YASMIN runs the installed chart. The ROS worker submits an outcome and waits
-// for the state entry before dispatching that state's effects.
 class Graph {
  public:
-  Graph(const std::filesystem::path& file, State initial);
+  Graph(const std::filesystem::path& file, State initial,
+        const std::vector<std::string>& passive_plugins = {"openmower_mission/IdleInspection"});
   ~Graph();
-  void move(State state);
+
+  std::string dispatch(std::string_view outcome);
+  void interrupt(std::string_view outcome);
+  std::optional<std::string> take_transition();
+
   const yasmin::StateMachine::SharedPtr& machine() const {
     return machine_;
   }
 
  private:
   class Mailbox;
+  class Loader;
   std::shared_ptr<Mailbox> mailbox_;
+  std::shared_ptr<Loader> loader_;
   yasmin::StateMachine::SharedPtr machine_;
   std::thread worker_;
 };

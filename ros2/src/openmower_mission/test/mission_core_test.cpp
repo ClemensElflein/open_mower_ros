@@ -24,7 +24,8 @@ void require(bool condition, const char* message) {
 int main() {
   Conditions c;
   require(rejection(State::Ready, Command::DeleteMaps, c).empty() &&
-          !rejection(State::Cutting, Command::DeleteMaps, c).empty(), "Map clear must be a stopped operator action");
+              !rejection(State::Cutting, Command::DeleteMaps, c).empty(),
+          "Map clear must be a stopped operator action");
   require(!rejection(State::Ready, Command::Start, c).empty(), "Boot allowed movement");
   require(rejection(State::Ready, Command::Record, c).empty(), "An unmapped mower cannot record");
   c.hardware_fresh = c.emergency_clear = c.drive_ready = c.position_ready = c.heading_ready = c.navigation_ready = true;
@@ -34,22 +35,23 @@ int main() {
   c.mower_enabled = true;
   require(rejection(State::Docked, Command::Start, c) == "BLADE_CONFIRMATION_UNAVAILABLE",
           "Mowing allowed without measured feedback");
-  require(transition(State::Docked, Command::Test, c) == State::Undocking,
+  require(outcome(State::Docked, Command::Test, c) == "start_from_dock",
           "The blade-off test should be possible without blade feedback");
   c.blade_feedback = true;
   c.has_job = true;
   c.goal_idle = false;
-  require(transition(State::Cutting, Command::Dock, c) == State::Paused,
+  require(outcome(State::Cutting, Command::Dock, c) == "return_requested",
           "Return to dock did not stop the active cut first");
   require(rejection(State::Paused, Command::Resume, c) == "PREVIOUS_GOAL_NOT_IDLE",
           "Resume allowed during unconfirmed cancellation");
-  require(transition(State::Emergency, Command::Acknowledge, c) == State::Emergency,
+  require(outcome(State::Emergency, Command::Acknowledge, c).empty(),
           "Acknowledgement request cleared a trip before evidence");
-  require(transition(State::Emergency, Event::EmergencyCleared, c) == State::Paused,
+  require(outcome(State::Emergency, Event::EmergencyCleared, c) == "emergency_acknowledged_with_job",
           "Acknowledgement restarted the job");
-  require(transition(State::Cutting, Event::Trip, c) == State::Emergency, "Emergency failed to preempt cutting");
-  require(transition(State::DockApproach, Event::Contact, c) == State::DockSettle, "Dock contact bypassed settling");
-  require(transition(State::DockSettle, Event::Settled, c) == State::Docked, "Sustained charge did not finish docking");
+  require(outcome(State::Cutting, Event::Trip, c) == "hardware_trip", "Emergency failed to preempt cutting");
+  require(outcome(State::DockApproach, Event::Contact, c) == "dock_contact", "Dock contact bypassed settling");
+  require(outcome(State::DockSettle, Event::Settled, c) == "charge_confirmed",
+          "Sustained charge did not finish docking");
 
   c.goal_idle = true;
   c.dock_contact = false;
@@ -61,12 +63,11 @@ int main() {
   c.manual_mowing = true;
   require(rejection(State::Recording, Command::StopManualMowing, c).empty(),
           "Manual blade could not be stopped explicitly");
-  require(transition(State::Recording, Command::Pause, c) == State::Recording,
-          "Manual mowing pause discarded recording");
-  require(transition(State::Docked, Event::Redock, c) == State::Undocking,
+  require(outcome(State::Recording, Command::Pause, c).empty(), "Manual mowing pause discarded recording");
+  require(outcome(State::Docked, Event::Redock, c) == "redock_authorized",
           "Authorized redock did not enter the guarded exit");
   c.redocking = true;
-  require(transition(State::Acquire, Event::PoseAcquired, c) == State::DockTransit,
+  require(outcome(State::Acquire, Event::PoseAcquired, c) == "redock_pose_ready",
           "Redock attempted to restart the mowing job");
 
   constexpr double right_angle = std::numbers::pi / 2.;

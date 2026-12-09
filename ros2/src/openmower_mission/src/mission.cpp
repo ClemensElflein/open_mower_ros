@@ -6,7 +6,7 @@ std::string_view name(State state) {
   constexpr std::array names{"Ready",          "Docked",      "Recording",    "Undocking",  "Acquire",
                              "Planning",       "Transit",     "SpinUp",       "Cutting",    "Transfer",
                              "NavigationTest", "DockTransit", "DockApproach", "DockSettle", "DockReacquire",
-                             "Paused",         "Emergency"};
+                             "Paused",         "Emergency",   "Extension"};
   return names.at(static_cast<std::size_t>(state));
 }
 
@@ -75,6 +75,7 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
     return c.storage_ok ? "" : "CHECKPOINT_UNAVAILABLE";
   }
   if (state == State::Emergency) return "EMERGENCY_ACKNOWLEDGEMENT_REQUIRED";
+  if (state == State::Extension) return command == Command::Pause ? "" : "PASSIVE_STATE_ACTIVE";
   if (command == Command::Pause) {
     return is_job_state(state) || is_dock_state(state) || c.return_pending || c.manual_mowing ? "" : "NOT_RUNNING";
   }
@@ -163,63 +164,145 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
   return "";
 }
 
-State transition(State state, Command command, const Conditions& c) {
-  if (!rejection(state, command, c).empty()) return state;
+std::string_view outcome(State state, Command command, const Conditions& c) {
+  if (!rejection(state, command, c).empty()) return {};
   switch (command) {
     case Command::Start:
     case Command::Resume:
-    case Command::Test: return c.dock_contact ? State::Undocking : State::Planning;
-    case Command::Pause: return state == State::Recording ? state : State::Paused;
+    case Command::Test: return c.dock_contact ? "start_from_dock" : "start_from_field";
+    case Command::Pause: return state == State::Recording || state == State::Paused ? "" : "pause_requested";
     case Command::SkipSegment:
-    case Command::SkipArea: return State::Paused;
+    case Command::SkipArea: return state == State::Paused ? "" : "skip_requested";
     case Command::Dock:
-      if (is_job_state(state)) return State::Paused;
-      return c.dock_contact ? State::DockSettle : State::DockTransit;
-    case Command::Record: return State::Recording;
-    case Command::DiscardRecording: return c.dock_contact ? State::Docked : (c.has_job ? State::Paused : State::Ready);
-    default: return state;
+      if (is_job_state(state)) return "return_requested";
+      return c.dock_contact ? "already_in_contact" : "return_authorized";
+    case Command::Record: return "recording_authorized";
+    case Command::DiscardRecording:
+      if (c.dock_contact) return "recording_finished_docked";
+      return c.has_job ? "recording_finished_with_job" : "recording_finished";
+    default: return {};
   }
 }
 
-State transition(State state, Event event, const Conditions& c) {
-  if (event == Event::Trip) return State::Emergency;
+std::string_view outcome(State state, Event event, const Conditions& c) {
+  if (event == Event::Trip) return state == State::Emergency ? "" : "hardware_trip";
   if (state == State::Emergency) {
-    if (event == Event::EmergencyCleared) return c.has_job ? State::Paused : State::Ready;
-    return state;
+    if (event == Event::EmergencyCleared)
+      return c.has_job ? "emergency_acknowledged_with_job" : "emergency_acknowledged";
+    return {};
   }
-  if (event == Event::Fault || event == Event::Stop) return State::Paused;
+  if (event == Event::Fault || event == Event::Stop) return state == State::Paused ? "" : "fault";
   switch (event) {
-    case Event::DockDetected: return state == State::Ready ? State::Docked : state;
-    case Event::DockLost: return state == State::Docked ? State::Ready : state;
-    case Event::Redock: return state == State::Docked ? State::Undocking : state;
-    case Event::Undocked: return state == State::Undocking ? State::Acquire : state;
+    case Event::DockDetected: return state == State::Ready ? "dock_detected" : "";
+    case Event::DockLost: return state == State::Docked ? "dock_lost" : "";
+    case Event::Redock: return state == State::Docked ? "redock_authorized" : "";
+    case Event::Undocked: return state == State::Undocking ? "dock_exited" : "";
     case Event::PoseAcquired:
-      if (state == State::Acquire) return c.redocking ? State::DockTransit : State::Planning;
-      return state == State::DockReacquire ? State::DockTransit : state;
-    case Event::PlanReady: return state == State::Planning ? State::Transit : state;
+      if (state == State::Acquire) return c.redocking ? "redock_pose_ready" : "field_pose_ready";
+      return state == State::DockReacquire ? "dock_pose_reacquired" : "";
+    case Event::PlanReady: return state == State::Planning ? "plan_validated" : "";
     case Event::AtSegment:
       if (state == State::Transit) {
-        if (c.test) return State::NavigationTest;
-        return c.cut_segment ? State::SpinUp : State::Transfer;
+        if (c.test) return "test_segment_ready";
+        return c.cut_segment ? "cut_segment_ready" : "transfer_segment_ready";
       }
       break;
-    case Event::BladeReady: return state == State::SpinUp ? State::Cutting : state;
+    case Event::BladeReady: return state == State::SpinUp ? "blade_confirmed" : "";
     case Event::NextSegment:
     case Event::NextArea:
     case Event::Finished:
       if (state == State::Cutting || state == State::Transfer || state == State::NavigationTest) {
-        if (event == Event::NextSegment) return State::Transit;
-        if (event == Event::NextArea) return State::Planning;
-        return c.has_dock && !c.test ? State::DockTransit : State::Ready;
+        if (event == Event::NextArea) return "area_verified";
+        if (event == Event::NextSegment) {
+          if (state == State::Cutting) return "cut_verified";
+          return state == State::Transfer ? "transfer_verified" : "test_segment_verified";
+        }
+        return c.has_dock && !c.test ? "job_finished_return" : "job_finished_idle";
       }
       break;
-    case Event::DockAligned: return state == State::DockTransit ? State::DockApproach : state;
-    case Event::Contact: return state == State::DockApproach ? State::DockSettle : state;
-    case Event::Settled: return state == State::DockSettle ? State::Docked : state;
-    case Event::RetryDock: return is_dock_state(state) ? State::DockReacquire : state;
+    case Event::DockAligned: return state == State::DockTransit ? "dock_aligned" : "";
+    case Event::Contact: return state == State::DockApproach ? "dock_contact" : "";
+    case Event::Settled: return state == State::DockSettle ? "charge_confirmed" : "";
+    case Event::RetryDock: return is_dock_state(state) && state != State::DockReacquire ? "dock_retry" : "";
     default: break;
   }
-  return state;
+  return {};
+}
+
+std::optional<State> builtin_state(std::string_view id) {
+  for (const auto state : states) {
+    if (name(state) == id) return state;
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+struct DestinationRule {
+  std::string_view outcome;
+  State active;
+  bool allow_passive_hold{false};
+};
+
+// These are authority constraints for XML edges. The chart chooses the actual
+// destination. A hook may only compose an operation authorized by its entry outcome.
+constexpr std::array rules{
+    DestinationRule{"idle_entered", State::Ready, true},
+    DestinationRule{"start_from_dock", State::Undocking},
+    DestinationRule{"start_from_field", State::Planning},
+    DestinationRule{"pause_requested", State::Paused},
+    DestinationRule{"return_requested", State::Paused},
+    DestinationRule{"already_in_contact", State::DockSettle},
+    DestinationRule{"return_authorized", State::DockTransit},
+    DestinationRule{"recording_authorized", State::Recording},
+    DestinationRule{"recording_finished_docked", State::Docked},
+    DestinationRule{"recording_finished_with_job", State::Paused, true},
+    DestinationRule{"recording_finished", State::Ready, true},
+    DestinationRule{"skip_requested", State::Paused},
+    DestinationRule{"fault", State::Paused},
+    DestinationRule{"hardware_trip", State::Emergency},
+    DestinationRule{"dock_detected", State::Docked},
+    DestinationRule{"dock_lost", State::Ready, true},
+    DestinationRule{"redock_authorized", State::Undocking},
+    DestinationRule{"dock_exited", State::Acquire},
+    DestinationRule{"field_pose_ready", State::Planning},
+    DestinationRule{"redock_pose_ready", State::DockTransit},
+    DestinationRule{"dock_pose_reacquired", State::DockTransit},
+    DestinationRule{"plan_validated", State::Transit},
+    DestinationRule{"test_segment_ready", State::NavigationTest},
+    DestinationRule{"cut_segment_ready", State::SpinUp},
+    DestinationRule{"transfer_segment_ready", State::Transfer},
+    DestinationRule{"blade_confirmed", State::Cutting},
+    DestinationRule{"cut_verified", State::Transit, true},
+    DestinationRule{"transfer_verified", State::Transit, true},
+    DestinationRule{"test_segment_verified", State::Transit, true},
+    DestinationRule{"area_verified", State::Planning, true},
+    DestinationRule{"job_finished_return", State::DockTransit, true},
+    DestinationRule{"job_finished_idle", State::Ready, true},
+    DestinationRule{"dock_aligned", State::DockApproach},
+    DestinationRule{"dock_contact", State::DockSettle},
+    DestinationRule{"charge_confirmed", State::Docked, true},
+    DestinationRule{"dock_retry", State::DockReacquire},
+    DestinationRule{"emergency_acknowledged", State::Ready},
+    DestinationRule{"emergency_acknowledged_with_job", State::Paused},
+};
+
+}  // namespace
+
+bool allowed_destination(std::string_view signal, State target) {
+  for (const auto& rule : rules) {
+    if (rule.outcome == signal) {
+      return target == rule.active ||
+             (rule.allow_passive_hold && (target == State::Paused || target == State::Extension));
+    }
+  }
+  return false;
+}
+
+std::set<std::string> mission_outcomes() {
+  std::set<std::string> result{"Shutdown"};
+  for (const auto& rule : rules) result.emplace(rule.outcome);
+  return result;
 }
 
 }  // namespace openmower_mission

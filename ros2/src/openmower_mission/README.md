@@ -122,3 +122,59 @@ undock, cut, pause, durable resume, return, charging and blade-off testing
 through real ROS interfaces and simulated feedback. It also checks manual
 blade deadman release, lifecycle readiness, completion event correlation,
 and exact cancellation after interruption before the action response.
+
+## Editing the mission chart
+
+The installed chart uses semantic outcomes. For example, the worker emits
+`cut_verified` only after it has verified and persisted the segment. The
+XML picks the destination. The runtime validates each edge against the
+mission's authorization rules before starting. The graph cannot authorize
+a blade, drive permit, new job, docking attempt or emergency acknowledgement.
+
+Open the installed `graph/mission_v1.xml` in the YASMIN editor and save changes
+to a separate file. Set the mission's `chart_path` to that file. Keep the
+existing controller-state names and reserve `hardware_trip`, `fault`
+and `Shutdown` for their safety exits.
+
+A passive plug-in derives from `openmower_mission::PassiveMissionState` and
+implements `observe(elapsed)`. The method returns a declared outcome, or
+`std::nullopt` to wait for the next observation. It should return promptly.
+The mission inhibits blade and drive throughout the hook. The API supplies
+elapsed time and no hardware, action-server or mission-node handles.
+Native plug-ins are trusted installed code. Approve an external plug-in by
+listing its exported class in the startup-only `passive_plugins` parameter.
+The loader checks this list before loading the library. The bundled
+`openmower_mission/IdleInspection` is approved by default.
+
+Export the class through `PLUGINLIB_EXPORT_CLASS(YourState, yasmin::State)`,
+declare it in a plug-in XML file and export it using
+`pluginlib_export_plugin_description_file(yasmin ...)`. A separate package
+can find `openmower_mission` and link
+`openmower_mission::openmower_mission_graph`. The shipped
+`examples/idle_inspection.cpp` and its plug-in declaration are a working
+example. Generate an optional chart with the idle hook enabled.
+
+```sh
+mission_share="$(ros2 pkg prefix --share openmower_mission)"
+python3 "$mission_share/examples/extend_chart.py" \
+  "$mission_share/graph/mission_v1.xml" /tmp/openmower-idle-demo.xml
+ros2 run yasmin_editor yasmin_editor
+```
+
+Open the generated file in the editor, save it and launch the mission with
+that path. On entry to Ready, the chart enters `InspectIdle` with both permits
+inhibited. Its `inspection_finished` outcome returns to Ready. ROS
+`mission/state`, the snapshot service, `mission/transitions` and the YASMIN
+viewer expose the actual plug-in state name.
+
+To compose an already authorized operation, connect a plug-in's outcome to
+the existing state that carries it out. For example, insert a verification
+or display wait on `Cutting / job_finished_return` and connect its
+`inspection_finished` outcome to `DockTransit`. That entry already authorizes
+the return, and the worker checks fresh hardware, localization, Nav2 and
+dock evidence against the same map before starting it. If the checks fail, the worker
+pauses with the permits inhibited. The same plug-in state cannot also be
+reachable from `Ready / idle_entered` with an exit to `DockTransit`.
+Every exit must qualify for every incoming authorization. A genuinely
+new motion request after an idle hook uses the existing guarded
+`mission/command` service.

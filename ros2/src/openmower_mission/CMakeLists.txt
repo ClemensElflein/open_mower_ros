@@ -32,8 +32,15 @@ target_include_directories(openmower_mission_core PUBLIC include)
 target_link_libraries(openmower_mission_core PUBLIC OpenSSL::Crypto)
 
 add_library(openmower_mission_graph SHARED src/graph.cpp)
-target_link_libraries(openmower_mission_graph PRIVATE openmower_mission_core tinyxml2::tinyxml2 pluginlib::pluginlib yasmin::yasmin)
+target_include_directories(openmower_mission_graph PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_link_libraries(openmower_mission_graph
+  PUBLIC yasmin::yasmin
+  PRIVATE openmower_mission_core tinyxml2::tinyxml2 pluginlib::pluginlib)
 pluginlib_export_plugin_description_file(yasmin plugins.xml)
+add_library(openmower_mission_example SHARED examples/idle_inspection.cpp)
+target_link_libraries(openmower_mission_example PRIVATE openmower_mission_graph pluginlib::pluginlib)
+pluginlib_export_plugin_description_file(yasmin examples/idle_plugins.xml)
 
 add_executable(mission_node src/node.cpp src/execution.cpp src/map.cpp src/tuning.cpp)
 target_link_libraries(mission_node PRIVATE
@@ -46,7 +53,12 @@ target_link_libraries(mission_node PRIVATE
 add_executable(reset_action src/reset_action.cpp)
 target_link_libraries(reset_action PRIVATE openmower_mission_core)
 
-install(TARGETS openmower_mission_graph LIBRARY DESTINATION lib)
+install(TARGETS openmower_mission_graph EXPORT export_openmower_mission LIBRARY DESTINATION lib)
+install(TARGETS openmower_mission_example LIBRARY DESTINATION lib)
+install(FILES include/openmower_mission/passive_state.hpp DESTINATION include/openmower_mission)
+install(FILES examples/idle_inspection.cpp examples/extend_chart.py DESTINATION share/${PROJECT_NAME}/examples)
+ament_export_targets(export_openmower_mission HAS_LIBRARY_TARGET)
+ament_export_dependencies(yasmin)
 install(TARGETS mission_node reset_action DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY graph DESTINATION share/${PROJECT_NAME})
 
@@ -62,6 +74,12 @@ if(BUILD_TESTING)
   add_test(NAME mission_ros_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_ros_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  add_test(NAME mission_editor_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_editor_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml"
+      "${CMAKE_CURRENT_SOURCE_DIR}/examples/extend_chart.py")
+  set_tests_properties(mission_editor_test PROPERTIES TIMEOUT 75 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=69")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=67")
   add_executable(mission_map_dock_test test/map_dock_test.cpp src/map.cpp)

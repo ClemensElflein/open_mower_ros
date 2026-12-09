@@ -19,9 +19,9 @@ int main(int argc, char** argv) {
 
   Graph graph(argv[1], State::Ready);
   const auto& edges = graph.machine()->get_transitions();
-  const auto check = [&](State from, State to) {
-    if (from != to && !edges.at(std::string(name(from))).contains(std::string(name(to)))) {
-      throw std::runtime_error("Transition missing from " + std::string(name(from)) + " to " + std::string(name(to)));
+  const auto check = [&](State from, std::string_view signal) {
+    if (!signal.empty() && !edges.at(std::string(name(from))).contains(std::string(signal))) {
+      throw std::runtime_error("Transition missing from " + std::string(name(from)) + " / " + std::string(signal));
     }
   };
   for (const auto state : states) {
@@ -32,19 +32,28 @@ int main(int argc, char** argv) {
       c.cut_segment = flags & 8;
       c.has_dock = flags & 16;
       c.redocking = flags & 32;
-      for (const auto command : commands) check(state, transition(state, command, c));
-      for (const auto event : events) check(state, transition(state, event, c));
+      for (const auto command : commands) check(state, outcome(state, command, c));
+      for (const auto event : events) check(state, outcome(state, event, c));
     }
   }
 
-  for (const auto state : {State::Docked, State::Undocking, State::Acquire, State::Planning, State::Transit,
-                           State::SpinUp, State::Cutting, State::Paused, State::Planning, State::Emergency,
-                           State::Paused, State::DockTransit, State::DockApproach, State::DockSettle, State::Docked}) {
-    graph.move(state);
+  const std::array route{
+      std::pair{"dock_detected", "Docked"},          std::pair{"start_from_dock", "Undocking"},
+      std::pair{"dock_exited", "Acquire"},           std::pair{"field_pose_ready", "Planning"},
+      std::pair{"plan_validated", "Transit"},        std::pair{"cut_segment_ready", "SpinUp"},
+      std::pair{"blade_confirmed", "Cutting"},       std::pair{"cut_verified", "Transit"},
+      std::pair{"pause_requested", "Paused"},        std::pair{"start_from_field", "Planning"},
+      std::pair{"hardware_trip", "Emergency"},       std::pair{"emergency_acknowledged_with_job", "Paused"},
+      std::pair{"return_authorized", "DockTransit"}, std::pair{"dock_aligned", "DockApproach"},
+      std::pair{"dock_contact", "DockSettle"},       std::pair{"charge_confirmed", "Docked"},
+  };
+  for (const auto& [signal, expected] : route) {
+    if (graph.dispatch(signal) != expected)
+      throw std::runtime_error("Incorrect XML destination for " + std::string(signal));
   }
   bool rejected = false;
   try {
-    graph.move(State::Cutting);
+    graph.dispatch("blade_confirmed");
   } catch (const std::logic_error&) {
     rejected = true;
   }
