@@ -3,7 +3,7 @@ import time
 from dataclasses import replace
 
 import pytest
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 
 from openmower_coverage.geometry import validate_path
 from openmower_coverage.planners import plan_slic3r, sample_line
@@ -27,3 +27,19 @@ def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
     assert plan_slic3r(*args) == plan
     for path, _ in plan:
         validate_path(samples(sample_line(path)), Polygon(OUTLINE, [HOLE]), settings.clearance, 1, settings)
+
+
+def test_legacy_outline_range_keeps_the_footprint_inside_the_authorized_boundary():
+    settings = replace(SETTINGS, outer_offset=-1.0, outline_count=255, overlap_count=255,
+                       skip_fill=True, skip_area=False, skip_holes=False)
+    settings.validate()
+    worker = os.environ.get('OPENMOWER_SLIC3R_WORKER')
+    if not worker:
+        pytest.skip('set OPENMOWER_SLIC3R_WORKER to a built slic3r_paths executable')
+    plan = plan_slic3r(worker, OUTLINE, [HOLE], settings, lambda: False, time.monotonic() + 8.0)
+    area = Polygon(OUTLINE, [HOLE])
+    assert plan and all(is_outline for _, is_outline in plan)
+    for path, _ in plan:
+        line = LineString(path)
+        assert area.covers(line)
+        assert line.distance(area.boundary) >= settings.clearance - 1e-5

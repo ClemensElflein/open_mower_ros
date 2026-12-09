@@ -1,0 +1,5 @@
+<library path="openmower_outline_approach">
+  <class type="openmower_navigation::OutlineApproachLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Temporary outline entry obstacle with a bounded lifetime.</description>
+  </class>
+</library>

@@ -4,9 +4,12 @@
 #include <action_msgs/srv/cancel_goal.hpp>
 #include <filesystem>
 #include <functional>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <memory>
+#include <nav2_msgs/action/back_up.hpp>
+#include <nav2_msgs/action/drive_on_heading.hpp>
 #include <nav2_msgs/action/follow_path.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <openmower_interfaces/msg/actuator_command.hpp>
@@ -54,11 +57,15 @@ class MissionNode final : public rclcpp::Node {
   using Acknowledge = openmower_interfaces::srv::AcknowledgeEmergency;
   using GetMap = openmower_interfaces::srv::GetMap;
   using SaveMap = openmower_interfaces::srv::SaveMap;
+  using BackUp = nav2_msgs::action::BackUp;
+  using DriveOnHeading = nav2_msgs::action::DriveOnHeading;
   using Follow = nav2_msgs::action::FollowPath;
   using Navigate = nav2_msgs::action::NavigateToPose;
   using Segment = openmower_interfaces::msg::CoverageSegment;
   using GoalStatus = action_msgs::msg::GoalStatusArray;
   using Cancel = action_msgs::srv::CancelGoal;
+
+  enum class VelocitySource { Navigation, Perimeter, Recovery, Manual };
 
   struct Goal {
     std::uint64_t token{};
@@ -67,9 +74,10 @@ class MissionNode final : public rclcpp::Node {
     Clock::time_point cancel_deadline{};
     std::function<void()> cancel;
     bool accepted{false};
-    bool perimeter{false};
+    VelocitySource source{VelocitySource::Navigation};
     bool cancelling{false};
     bool reached_contact{false};
+    bool retry_on_timeout{false};
   };
 
   struct PendingSkip {
@@ -86,6 +94,7 @@ class MissionNode final : public rclcpp::Node {
     bool automatic{true};
     bool collecting{false};
     bool neutral_seen{false};
+    bool legacy{false};
   };
 
   void tick();
@@ -94,6 +103,8 @@ class MissionNode final : public rclcpp::Node {
   bool hardware_fresh() const;
   bool pose_fresh() const;
   bool blade_running() const;
+  bool blade_stopped() const;
+  void choose_blade_direction(bool new_job, bool manual);
   void publish_outputs(bool inhibit = false);
   void stop_manual_mowing(std::string code);
   void publish_dock_reference();
@@ -110,7 +121,7 @@ class MissionNode final : public rclcpp::Node {
   void trip(std::string code, std::string detail);
   bool persist();
   void receive_hardware(const Hardware& status);
-  void receive_velocity(const Velocity& velocity, bool manual, bool perimeter = false);
+  void receive_velocity(const Velocity& velocity, VelocitySource source);
   void request_map();
   void poll_navigation();
   bool navigation_ready() const;
@@ -123,17 +134,23 @@ class MissionNode final : public rclcpp::Node {
   void record_sample();
   void finish_recording_part();
   void toggle_recording();
-  void record_gamepad_dock();
+  void sample_dock();
+  void reset_recording_draft(bool preserve_collection_mode);
   void save_recording(const std::string& kind, bool keep_recording = false);
   void commit_map(std::string revision, std::string data, bool clearing, bool keep_recording = false);
   void reset_plan(Checkpoint& checkpoint);
 
-  void initialize_coverage_tuning();
+  void initialize_live_tuning();
   void request_plan();
   void accept_plan(const Coverage::Result& result);
   void publish_plan(const std::vector<Segment>& segments);
   std::string canonical_digest(const Coverage::Result& result) const;
   void start_navigation(const geometry_msgs::msg::Pose& goal);
+  void start_recovery_motion();
+  void retry_approach(const std::string& detail);
+  bool wait_for_global_fix();
+  void publish_outline_approach();
+  bool hold_for_contact();
   void start_follow(nav_msgs::msg::Path path, const std::string& controller, bool verify_cut);
   nav_msgs::msg::Path dock_path() const;
   nav_msgs::msg::Path undock_path();
@@ -181,6 +198,9 @@ class MissionNode final : public rclcpp::Node {
   Clock::time_point dock_lost_since_{};
   Clock::time_point readiness_since_{};
   Clock::time_point last_tracking_feedback_{};
+  Clock::time_point fix_lost_since_{};
+  Clock::time_point dock_contact_since_{};
+  Clock::time_point last_outline_approach_{};
   std::filesystem::path checkpoint_path_;
   std::unique_ptr<CheckpointLock> checkpoint_lock_;
   Checkpoint checkpoint_;
@@ -204,6 +224,15 @@ class MissionNode final : public rclcpp::Node {
   bool fixed_undock_angle_{true};
   bool curved_undock_{true};
   bool manual_mowing_{false};
+  bool manual_pause_mowing_{false};
+  bool randomize_mow_motor_direction_{false};
+  bool blade_reverse_{false};
+  bool wait_for_blade_stop_{false};
+  std::optional<bool> last_powered_blade_direction_;
+  std::optional<bool> job_blade_reverse_;
+  bool add_fake_obstacle_{false};
+  bool outline_approach_active_{false};
+  bool outline_approach_applied_{false};
   bool manual_blade_confirmed_{false};
   Clock::time_point manual_mowing_started_{};
   bool reverse_undock_{true};
@@ -221,6 +250,9 @@ class MissionNode final : public rclcpp::Node {
   double dock_wait_seconds_{};
   double undock_wait_seconds_{};
   double gps_convergence_seconds_{};
+  double gps_timeout_{};
+  double max_position_accuracy_{0.2};
+  double docking_extra_time_{};
   double settle_seconds_{2.0};
   unsigned dock_retry_limit_{2};
   double spinup_rpm_{700};
@@ -237,6 +269,8 @@ class MissionNode final : public rclcpp::Node {
   std::string follow_action_;
   std::string coverage_action_;
   std::string perimeter_action_;
+  std::string backup_action_;
+  std::string forward_action_;
   std::string follow_controller_;
   std::string path_handler_;
   std::string goal_checker_;
@@ -244,6 +278,8 @@ class MissionNode final : public rclcpp::Node {
   std::string progress_checker_;
   std::string dock_controller_;
   unsigned dock_retries_{};
+  unsigned approach_attempts_{};
+  unsigned max_first_point_attempts_{3};
   std::uint64_t revision_{};
   std::uint64_t sequence_{};
   std::uint64_t goal_token_{};
@@ -256,6 +292,7 @@ class MissionNode final : public rclcpp::Node {
   std::optional<rclcpp::Time> ack_confirm_after_;
   std::optional<std::int64_t> ack_request_id_;
   std::optional<rclcpp::Time> first_charge_stamp_;
+  std::optional<rclcpp::Time> outline_requested_after_;
   std::size_t last_controller_index_{};
   Clock::time_point recovery_last_cancel_{};
   std::optional<std::int64_t> recovery_cancel_request_;
@@ -263,6 +300,7 @@ class MissionNode final : public rclcpp::Node {
   std::int8_t recovery_status_{};
   std::optional<Goal> goal_;
   std::optional<Progress> progress_;
+  std::optional<geometry_msgs::msg::Pose> recovery_start_;
   std::optional<geometry_msgs::msg::Pose> undock_start_;
   std::optional<geometry_msgs::msg::Pose> undock_end_;
   std::optional<Recording> recording_;
@@ -298,12 +336,15 @@ class MissionNode final : public rclcpp::Node {
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr recording_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr gnss_pub_;
   rclcpp::Publisher<Pose>::SharedPtr dock_reference_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr outline_approach_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr plan_pub_;
   rclcpp::Subscription<Hardware>::SharedPtr hardware_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr outline_approach_sub_;
   rclcpp::Subscription<Localization>::SharedPtr localization_sub_;
   rclcpp::Subscription<Pose>::SharedPtr pose_sub_;
   rclcpp::Subscription<Velocity>::SharedPtr nav_sub_;
   rclcpp::Subscription<Velocity>::SharedPtr perimeter_sub_;
+  rclcpp::Subscription<Velocity>::SharedPtr recovery_velocity_sub_;
   rclcpp::Subscription<Velocity>::SharedPtr manual_sub_;
   rclcpp::Subscription<GoalStatus>::SharedPtr recovery_sub_;
   rclcpp::Client<Cancel>::SharedPtr recovery_client_;
@@ -317,6 +358,8 @@ class MissionNode final : public rclcpp::Node {
   rclcpp_action::Client<Follow>::SharedPtr follow_client_;
   rclcpp_action::Client<Follow>::SharedPtr perimeter_client_;
   rclcpp_action::Client<Navigate>::SharedPtr navigate_client_;
+  rclcpp_action::Client<BackUp>::SharedPtr backup_client_;
+  rclcpp_action::Client<DriveOnHeading>::SharedPtr forward_client_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 

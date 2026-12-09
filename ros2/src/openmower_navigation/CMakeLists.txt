@@ -6,6 +6,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav2_behaviors REQUIRED)
 find_package(nav2_bt_navigator REQUIRED)
 find_package(nav2_controller REQUIRED)
+find_package(nav2_costmap_2d REQUIRED)
 find_package(nav2_lifecycle_manager REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(nav2_planner REQUIRED)
@@ -41,7 +42,12 @@ target_link_libraries(openmower_charging_dock PRIVATE
   opennav_docking_core::opennav_docking_core
   pluginlib::pluginlib rclcpp::rclcpp tf2::tf2 tf2_geometry_msgs::tf2_geometry_msgs)
 pluginlib_export_plugin_description_file(opennav_docking_core dock_plugin.xml)
-install(TARGETS openmower_charging_dock LIBRARY DESTINATION lib)
+add_library(openmower_outline_approach SHARED src/outline_approach_layer.cpp)
+target_compile_features(openmower_outline_approach PRIVATE cxx_std_17)
+target_link_libraries(openmower_outline_approach PRIVATE
+  geometry_msgs::geometry_msgs nav2_costmap_2d::nav2_costmap_2d_core pluginlib::pluginlib rclcpp::rclcpp)
+pluginlib_export_plugin_description_file(nav2_costmap_2d costmap_plugin.xml)
+install(TARGETS openmower_charging_dock openmower_outline_approach LIBRARY DESTINATION lib)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)

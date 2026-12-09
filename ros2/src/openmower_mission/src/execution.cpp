@@ -23,6 +23,8 @@ constexpr auto kRecoverySlowInterval = 4s;
 constexpr auto kRecoveryReplyTimeout = 1s;
 constexpr unsigned kFastRecoveryAttempts = 5;
 constexpr unsigned kRecoveryAttempts = 12;
+constexpr double kRecoveryDistance = 0.18;
+constexpr double kRecoverySpeed = 0.08;
 
 Point point(const geometry_msgs::msg::Pose& pose) {
   return {pose.position.x, pose.position.y};
@@ -92,7 +94,13 @@ void MissionNode::tick() {
         transition_to(state_, "ACTION_CANCEL_TIMEOUT", "Waiting for the previous action to reach a terminal state.");
       }
     } else if (!goal_->cancelling && current >= goal_->deadline) {
-      pause("ACTION_TIMEOUT", "The owned action exceeded its deadline.");
+      if (state_ == State::Transit && goal_->accepted) {
+        goal_->retry_on_timeout = true;
+        cancel_goal();
+        transition_to(state_, "APPROACH_ACTION_TIMEOUT", "Waiting for the approach goal to stop before retrying.");
+      } else {
+        pause("ACTION_TIMEOUT", "The owned action exceeded its deadline.");
+      }
     }
   }
 
@@ -134,8 +142,11 @@ void MissionNode::tick() {
     pause("NAVIGATION_NOT_READY", "The navigation lifecycle manager stopped reporting active nodes.");
   } else if (running && !c.drive_ready) {
     pause("DRIVE_NOT_READY", "The hardware reported that the drive is unavailable.");
-  } else if (needs_global_fix(state_) && !(c.position_ready && c.heading_ready)) {
-    pause("LOCALIZATION_NOT_READY", "The map pose or heading is stale or unavailable.");
+  } else if (is_job_state(state_) && !redocking_ && !test_ && c.manual_pause) {
+    auto_return_ = c.has_dock;
+    pause("MANUAL_MOWING_HOLD", "Mowing was held by the operator.");
+  } else if (needs_global_fix(state_) && wait_for_global_fix()) {
+    // All motion stays inhibited until the fix and owned-action state are resolved.
   } else if ((state_ == State::DockApproach || state_ == State::Undocking) && !c.odometry_ready) {
     pause("LOCAL_ODOMETRY_STALE", "The local pose estimate is stale during docking or undocking.");
   } else if (is_job_state(state_) && !redocking_ && !test_ && !c.mower_enabled) {
@@ -152,7 +163,8 @@ void MissionNode::tick() {
 
   finish_pending_skip(current);
   tick_schedule();
-  if (state_ != State::Emergency) tick_run();
+  if (state_ != State::Emergency && fix_lost_since_ == Clock::time_point{}) tick_run();
+  publish_outline_approach();
 
   if (state_ == State::Recording && recording_ && !recording_pending_ && recording_->collecting &&
       recording_->automatic && recording_->type != "dock" && recording_->samples.size() < 5000 &&
@@ -210,14 +222,7 @@ void MissionNode::tick_schedule() {
 
 void MissionNode::tick_run() {
   if (!storage_ok_ || !recovery_action_.empty()) return;
-  if (state_ == State::DockApproach && hardware_fresh() && hardware_->dock_contact) {
-    if (goal_) {
-      if (!goal_->cancelling) cancel_goal(true);
-    } else {
-      advance(Event::Contact, "DOCK_CONTACT", {});
-    }
-    return;
-  }
+  if (state_ == State::DockApproach && hold_for_contact()) return;
   if (goal_) return;
   const auto c = conditions();
   if ((state_ == State::DockApproach || state_ == State::Undocking) &&
@@ -257,11 +262,20 @@ void MissionNode::tick_run() {
     case State::Transit: {
       if (index >= segments_.size()) throw std::logic_error("No segment for transit");
       const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+      publish_outline_approach();
+      if (outline_approach_active_ && !outline_approach_applied_) {
+        if (Clock::now() - entered_ >= seconds(action_ready_timeout_)) {
+          pause("OUTLINE_APPROACH_UNAVAILABLE", "The global costmap did not apply the outline entry obstacle.");
+        }
+        break;
+      }
       start_navigation(segments_[index].path.poses.at(suffix).pose);
       break;
     }
+    case State::RecoveryBackup:
+    case State::RecoveryForward: start_recovery_motion(); break;
     case State::SpinUp:
-      if (blade_running()) {
+      if (!wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible) && blade_running()) {
         advance(Event::BladeReady, "BLADE_CONFIRMED", {});
       } else if (Clock::now() - entered_ > seconds(spinup_seconds_)) {
         pause("BLADE_SPINUP_TIMEOUT", "The blade did not reach the configured measured RPM.");
@@ -330,7 +344,10 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
   goal_.emplace();
   goal_->token = token;
   goal_->owner = owner;
-  goal_->perimeter = action == perimeter_action_;
+  if (action == perimeter_action_) goal_->source = VelocitySource::Perimeter;
+  if constexpr (std::is_same_v<Action, BackUp> || std::is_same_v<Action, DriveOnHeading>) {
+    goal_->source = VelocitySource::Recovery;
+  }
   goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   typename rclcpp_action::Client<Action>::SendGoalOptions callbacks;
@@ -404,6 +421,7 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
     const auto owner = goal_->owner;
     const auto cancelled = goal_->cancelling;
     const auto contact = goal_->reached_contact;
+    const auto retry_on_timeout = goal_->retry_on_timeout;
     publish_outputs(true);
     goal_.reset();
     nav_velocity_.reset();
@@ -412,7 +430,12 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
       pause("CHECKPOINT_UNAVAILABLE", "Could not record the terminal action.");
       return;
     }
-    if (owner != state_ || (cancelled && !contact)) return;
+    if (owner != state_ || fix_lost_since_ != Clock::time_point{}) return;
+    if (retry_on_timeout && cancelled) {
+      retry_approach("The previous approach reached a terminal state after its deadline.");
+      return;
+    }
+    if (cancelled && !contact) return;
     const bool success = result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result;
     try {
       if constexpr (std::is_same_v<Action, Coverage>) {
@@ -421,6 +444,12 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
         else
           pause("COVERAGE_PLAN_FAILED", result.result ? result.result->reason : "The coverage provider failed.");
       } else {
+        if constexpr (std::is_same_v<Action, Navigate>) {
+          if (owner == State::Transit && result.code == rclcpp_action::ResultCode::ABORTED) {
+            retry_approach(result.result ? result.result->error_msg : "The approach was aborted.");
+            return;
+          }
+        }
         goal_finished(owner, success && result.result->error_code == 0, contact,
                       result.result ? result.result->error_msg : "The navigation server failed.");
       }
@@ -469,7 +498,7 @@ void MissionNode::recover_goal() {
   if (separator == std::string::npos) return;
   const auto action = recovery_action_.substr(0, separator);
   if (action != coverage_action_ && action != follow_action_ && action != navigate_action_ &&
-      action != perimeter_action_)
+      action != perimeter_action_ && action != backup_action_ && action != forward_action_)
     return;
   const auto uuid = std::string_view(recovery_action_).substr(separator + 1);
   // A zero UUID would address every goal. An incomplete legacy journal or a
@@ -550,6 +579,142 @@ void MissionNode::finish_recovery() {
     transition_to(state_, "PREVIOUS_ACTION_IDLE", "The previous goal reached a terminal state.");
   else
     publish_state(false);
+}
+
+bool MissionNode::wait_for_global_fix() {
+  const auto current = Clock::now();
+  const auto c = conditions();
+  if (c.position_ready && c.heading_ready) {
+    if (fix_lost_since_ == Clock::time_point{}) return false;
+    if (goal_ || !recovery_action_.empty()) return true;
+    if (current - fix_lost_since_ >= seconds(gps_timeout_)) {
+      pause("GPS_TIMEOUT", "Localization did not recover within the configured time.");
+      return true;
+    }
+    fix_lost_since_ = {};
+    if (is_recovery_state(state_)) {
+      pause("RECOVERY_LOCALIZATION_LOST", "The recovery manoeuvre was interrupted.");
+    } else {
+      const auto outcome_name = outcome(state_, Event::FixRecovered, c);
+      const auto& edges = graph_->machine()->get_transitions().at(std::string(name(state_)));
+      if (!outcome_name.empty() && !edges.contains(std::string(outcome_name))) {
+        pause("LOCALIZATION_RESUME_REQUIRED", "Localization qualified again. Resume the last confirmed sample.");
+      } else {
+        dispatch_outcome(outcome_name, "LOCALIZATION_REACQUIRED", "Restarting at the last confirmed sample.");
+      }
+    }
+    return true;
+  }
+
+  // The grace period only preserves the current operation while stopped.
+  // Stale poses, odometry or status still revoke authority immediately.
+  if (!c.odometry_ready || gps_timeout_ == 0.0) {
+    pause("LOCALIZATION_NOT_READY", "The map pose or heading is stale or unavailable.");
+    return true;
+  }
+  if (fix_lost_since_ == Clock::time_point{}) {
+    fix_lost_since_ = current;
+    cancel_goal();
+    transition_to(state_, "LOCALIZATION_HOLD", "Waiting for a fresh qualified position and heading while stopped.");
+  } else if (current - fix_lost_since_ >= seconds(gps_timeout_)) {
+    pause("GPS_TIMEOUT", "Localization did not recover within the configured time.");
+  }
+  return true;
+}
+
+bool MissionNode::hold_for_contact() {
+  if (!hardware_fresh() || !hardware_->dock_contact) {
+    dock_contact_since_ = {};
+    return false;
+  }
+  if (!goal_) {
+    advance(Event::Contact, "DOCK_CONTACT", {});
+  } else if (!goal_->cancelling) {
+    const auto current = Clock::now();
+    if (dock_contact_since_ == Clock::time_point{}) dock_contact_since_ = current;
+    // Keep only the already-owned, collision-checked ingress running. The
+    // perimeter supplier stops at contact independently using its own feedback.
+    if (goal_->source != VelocitySource::Navigation || !fresh(hardware_->header.stamp, hardware_received_, 0.5) ||
+        current - dock_contact_since_ >= seconds(docking_extra_time_)) {
+      cancel_goal(true);
+    }
+  }
+  return true;
+}
+
+void MissionNode::retry_approach(const std::string& detail) {
+  const auto c = conditions();
+  if (++approach_attempts_ >= max_first_point_attempts_ ||
+      !graph_->machine()->get_transitions().at(std::string(name(State::Transit))).contains("recover_approach") ||
+      !c.position_ready || !c.heading_ready || !c.odometry_ready || !c.navigation_ready || !c.hardware_fresh ||
+      !c.emergency_clear || !c.drive_ready || c.dock_contact || c.rain_hold || c.power_hold ||
+      (!test_ && c.manual_pause)) {
+    pause("SEGMENT_APPROACH_FAILED", detail.empty() ? "The confirmed segment start could not be reached." : detail);
+    return;
+  }
+  advance(Event::RecoverApproach, "APPROACH_RECOVERY", detail);
+}
+
+void MissionNode::start_recovery_motion() {
+  const auto c = conditions();
+  if (c.dock_contact || !c.odometry_ready) {
+    pause("RECOVERY_INTERLOCK", "Recovery requires a clear station and fresh odometry.");
+    return;
+  }
+  if (!blade_stopped() && (!test_ || c.blade_feedback)) {
+    if (Clock::now() - entered_ >= seconds(spinup_seconds_)) {
+      pause("RECOVERY_BLADE_NOT_STOPPED", "Wait for valid stopped-blade feedback before manoeuvring.");
+    }
+    return;
+  }
+  if (state_ == State::RecoveryBackup && !reverse_undock_) {
+    advance(Event::RecoveryTryForward, "RECOVERY_FORWARD_ONLY", {});
+    return;
+  }
+  recovery_start_ = pose_->pose.pose;
+  if (state_ == State::RecoveryBackup) {
+    BackUp::Goal request;
+    request.target.x = -kRecoveryDistance;
+    request.speed = kRecoverySpeed;
+    request.time_allowance.sec = 5;
+    request.disable_collision_checks = false;
+    send<BackUp>(backup_client_, request, backup_action_, 6);
+  } else {
+    DriveOnHeading::Goal request;
+    request.target.x = kRecoveryDistance;
+    request.speed = kRecoverySpeed;
+    request.time_allowance.sec = 5;
+    request.disable_collision_checks = false;
+    send<DriveOnHeading>(forward_client_, request, forward_action_, 6);
+  }
+}
+
+void MissionNode::publish_outline_approach() {
+  const auto index = test_ ? test_segment_ : checkpoint_.segment;
+  const auto suffix = test_ ? 0 : checkpoint_.confirmed;
+  const bool active = add_fake_obstacle_ && state_ == State::Transit && fix_lost_since_ == Clock::time_point{} &&
+                      (!goal_ || (outline_approach_active_ && !goal_->cancelling)) && index < segments_.size() &&
+                      segments_[index].outline_classification == Segment::OUTLINE &&
+                      suffix < segments_[index].path.poses.size();
+  const auto current = Clock::now();
+  if (!active && !outline_approach_active_) return;
+  if (active && outline_approach_active_ && current - last_outline_approach_ < 100ms) return;
+  geometry_msgs::msg::PoseStamped approach;
+  approach.header.stamp = now();
+  if (active) {
+    if (!outline_approach_active_) {
+      outline_requested_after_ = rclcpp::Time(approach.header.stamp);
+      outline_approach_applied_ = false;
+    }
+    approach.header.frame_id = "map";
+    approach.pose = segments_[index].path.poses[suffix].pose;
+  } else {
+    outline_requested_after_.reset();
+    outline_approach_applied_ = false;
+  }
+  outline_approach_pub_->publish(approach);
+  last_outline_approach_ = current;
+  outline_approach_active_ = active;
 }
 
 void MissionNode::start_navigation(const geometry_msgs::msg::Pose& pose) {
@@ -662,6 +827,26 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
     }
     return;
   }
+  if (is_recovery_state(owner)) {
+    const auto c = conditions();
+    if (success && c.position_ready && c.heading_ready && c.odometry_ready && recovery_start_) {
+      const auto& start = *recovery_start_;
+      const auto& end = pose_->pose.pose;
+      const auto along = (end.position.x - start.position.x) * std::cos(yaw(start)) +
+                         (end.position.y - start.position.y) * std::sin(yaw(start));
+      const auto sign = owner == State::RecoveryBackup ? -1.0 : 1.0;
+      if (along * sign >= kRecoveryDistance - 0.05 && along * sign <= kRecoveryDistance + 0.12) {
+        advance(Event::RetryApproach, "RECOVERY_APPROACH_RETRY", "Retrying the same confirmed segment start.");
+        return;
+      }
+    }
+    if (owner == State::RecoveryBackup && !success && c.position_ready && c.heading_ready && c.odometry_ready) {
+      advance(Event::RecoveryTryForward, "RECOVERY_FORWARD_ATTEMPT", detail);
+    } else {
+      pause("RECOVERY_MOTION_FAILED", detail.empty() ? "Recovery displacement could not be verified." : detail);
+    }
+    return;
+  }
   if (!success || !pose_fresh()) {
     if (owner == State::DockTransit)
       dock_failed(detail);
@@ -669,6 +854,7 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
       pause("NAVIGATION_FAILED", detail.empty() ? "Navigation did not finish with a fresh pose." : detail);
     return;
   }
+  if (needs_global_fix(owner) && wait_for_global_fix()) return;
   const auto index = test_ ? test_segment_ : checkpoint_.segment;
   switch (owner) {
     case State::Undocking: {
@@ -695,7 +881,7 @@ void MissionNode::goal_finished(State owner, bool success, bool reached_contact,
     case State::Transit: {
       const auto suffix = test_ ? 0 : checkpoint_.confirmed;
       if (!aligned(pose_->pose.pose, segments_.at(index).path.poses.at(suffix).pose, endpoint_tolerance_)) {
-        pause("SEGMENT_START_UNVERIFIED", "The mower did not reach the planned segment start pose.");
+        retry_approach("The mower did not reach the planned segment start pose.");
       } else {
         advance(Event::AtSegment, "AT_SEGMENT_START", {});
       }
@@ -748,7 +934,12 @@ void MissionNode::verify_progress(const Follow::Feedback& feedback) {
     pause("TRACKING_FRAME_UNAVAILABLE", error.what());
     return;
   }
-  if (!progress_ || !pose_fresh() || !blade_running() || !fresh(tracking.header.stamp, Clock::now(), 0.5) ||
+  const auto c = conditions();
+  if (!c.position_ready || !c.heading_ready) {
+    wait_for_global_fix();
+    return;
+  }
+  if (!progress_ || !blade_running() || !fresh(tracking.header.stamp, Clock::now(), 0.5) ||
       !std::isfinite(tracking.position_tracking_error) || std::abs(tracking.position_tracking_error) > corridor_ ||
       !(distance(point(robot_pose.pose), point(pose_->pose.pose)) <= corridor_)) {
     pause("TRACKING_EVIDENCE_INVALID", "Independent pose, controller index and fresh blade feedback are required.");

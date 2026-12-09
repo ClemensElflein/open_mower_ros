@@ -17,7 +17,13 @@ def import_checkpoint(directory):
     with (directory / ".checkpoint-import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if marker.exists():
-            return marker
+            try:
+                existing = json.loads(marker.read_text())
+                if isinstance(existing, dict) and 'plan_digest' in existing:
+                    return marker
+            except (OSError, ValueError, TypeError):
+                # Decode the original bag again if the existing marker was truncated.
+                pass
         try:
             from rosbags.highlevel import AnyReader
         except ImportError as e:
@@ -43,6 +49,7 @@ def import_checkpoint(directory):
                         area_index=int(msg.currentMowingArea),
                         path_index=int(msg.currentMowingPath),
                         progress_index=int(msg.currentMowingPathIndex),
+                        plan_digest=str(msg.currentMowingPlanDigest),
                         angle_increment_sum=float(msg.currentMowingAngleIncrementSum),
                         reason="LEGACY_PLAN_UNVERIFIED",
                     )

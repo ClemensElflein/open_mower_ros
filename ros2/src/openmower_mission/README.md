@@ -178,3 +178,38 @@ reachable from `Ready / idle_entered` with an exit to `DockTransit`.
 Every exit must qualify for every incoming authorization. A genuinely
 new motion request after an idle hook uses the existing guarded
 `mission/command` service.
+
+## Legacy mission controls
+
+The mission accepts the ROS 1 mowing hold and position-quality settings as
+runtime parameters. Setting `manual_pause_mowing` holds the current mowing job
+and requests a guarded return to the dock. Releasing it restores eligibility to
+start or resume. An already authorized automatic job still waits for the usual
+charging and start conditions.
+
+A nonzero `gps_timeout` holds a job while fresh odometry and estimator messages
+are available and the position or heading is temporarily unqualified.
+Localization loss immediately stops drive and blade permissions. The mission
+waits for the owned action to terminate before reacquiring the last confirmed
+path sample. The timeout or stale estimator messages require a new command.
+`max_position_accuracy` bounds both the reported GNSS accuracy and fused
+horizontal position uncertainty.
+
+The stock chart uses bounded, collision-checked backup or forward motion after
+a failed segment approach. Each try targets the same confirmed sample.
+`max_first_point_attempts` sets the limit. `add_fake_obstacle` enables an expiring
+global-costmap obstacle in front of an outline entry. The local controller keeps
+its normal footprint checks. Custom charts can include the two recovery states
+and a guarded `recover_approach` edge. They can also insert passive hooks after
+a validated plan or segment approach. The host revalidates the map revision,
+hardware, and job prerequisites before entering the selected active state.
+
+`StartRecording` with argument `legacy` enters recording with collection
+stopped. `BeginPolygon` and `FinishPolygon` control one boundary or exclusion at
+a time. Automatic point collection can be enabled or disabled, and
+`SampleRecording` adds a manual point when automatic collection is off.
+`SaveRecording` with `mow_keep` or `navigation_keep` commits the polygon and
+keeps recording open. `DiscardRecordingDraft` clears the draft while keeping
+recording open. `DiscardRecording` exits. `RecordDock` with argument `legacy`
+samples the approach and charging poses on successive calls. Manual blade
+commands remain subject to fresh drive input and measured blade feedback.

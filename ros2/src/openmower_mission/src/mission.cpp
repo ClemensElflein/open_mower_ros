@@ -3,10 +3,10 @@
 namespace openmower_mission {
 
 std::string_view name(State state) {
-  constexpr std::array names{"Ready",          "Docked",      "Recording",    "Undocking",  "Acquire",
-                             "Planning",       "Transit",     "SpinUp",       "Cutting",    "Transfer",
-                             "NavigationTest", "DockTransit", "DockApproach", "DockSettle", "DockReacquire",
-                             "Paused",         "Emergency",   "Extension"};
+  constexpr std::array names{"Ready",          "Docked",      "Recording",      "Undocking",       "Acquire",
+                             "Planning",       "Transit",     "SpinUp",         "Cutting",         "Transfer",
+                             "NavigationTest", "DockTransit", "DockApproach",   "DockSettle",      "DockReacquire",
+                             "Paused",         "Emergency",   "RecoveryBackup", "RecoveryForward", "Extension"};
   return names.at(static_cast<std::size_t>(state));
 }
 
@@ -33,6 +33,11 @@ std::string_view name(Command command) {
                              "AcknowledgeEmergency",
                              "ToggleRecording",
                              "ToggleAutomaticCollection",
+                             "BeginPolygon",
+                             "FinishPolygon",
+                             "EnableAutomaticCollection",
+                             "DisableAutomaticCollection",
+                             "DiscardRecordingDraft",
                              ""};
   return names.at(static_cast<std::size_t>(command));
 }
@@ -47,12 +52,17 @@ Command parse_command(std::string_view value) {
 bool is_job_state(State state) {
   return state == State::Undocking || state == State::Acquire || state == State::Planning || state == State::Transit ||
          state == State::SpinUp || state == State::Cutting || state == State::Transfer ||
-         state == State::NavigationTest;
+         state == State::NavigationTest || is_recovery_state(state);
 }
 
 bool is_navigation_state(State state) {
   return state == State::Undocking || state == State::Transit || state == State::Cutting || state == State::Transfer ||
-         state == State::NavigationTest || state == State::DockTransit || state == State::DockApproach;
+         state == State::NavigationTest || state == State::DockTransit || state == State::DockApproach ||
+         is_recovery_state(state);
+}
+
+bool is_recovery_state(State state) {
+  return state == State::RecoveryBackup || state == State::RecoveryForward;
 }
 
 bool is_dock_state(State state) {
@@ -62,7 +72,7 @@ bool is_dock_state(State state) {
 
 bool needs_global_fix(State state) {
   return state == State::Transit || state == State::SpinUp || state == State::Cutting || state == State::Transfer ||
-         state == State::NavigationTest || state == State::DockTransit;
+         state == State::NavigationTest || state == State::DockTransit || is_recovery_state(state);
 }
 
 std::string_view rejection(State state, Command command, const Conditions& c) {
@@ -93,7 +103,8 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
       if (state != State::Ready && state != State::Docked && state != State::Recording) return "MAP_EDIT_NOT_ALLOWED";
       if (c.manual_mowing || !c.goal_idle) return "STOP_BEFORE_EDITING_MAP";
       return c.storage_ok ? "" : "CHECKPOINT_UNAVAILABLE";
-    case Command::DiscardRecording: return state == State::Recording ? "" : "NOT_RECORDING";
+    case Command::DiscardRecording:
+    case Command::DiscardRecordingDraft: return state == State::Recording ? "" : "NOT_RECORDING";
     case Command::StopManualMowing: return state == State::Recording && c.manual_mowing ? "" : "MANUAL_MOWING_INACTIVE";
     case Command::StartManualMowing:
       if (state != State::Recording) return "NOT_RECORDING";
@@ -110,6 +121,10 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
       if (c.rain_hold) return "RAIN_HOLD";
       if (c.power_hold) return "CHARGE_OR_COOLING_HOLD";
       return c.manual_input ? "" : "MANUAL_INPUT_REQUIRED";
+    case Command::BeginPolygon:
+    case Command::FinishPolygon:
+    case Command::EnableAutomaticCollection:
+    case Command::DisableAutomaticCollection:
     case Command::Sample:
     case Command::RecordHole:
     case Command::RecordNavigation:
@@ -118,7 +133,22 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
     case Command::ToggleRecording:
     case Command::ToggleAutomaticCollection:
       if (state != State::Recording) return "NOT_RECORDING";
-      if (command == Command::Sample && !c.position_ready) return "POSITION_NOT_READY";
+      if (command == Command::Sample) {
+        if (!c.position_ready) return "POSITION_NOT_READY";
+        if (c.legacy_recording && (!c.recording_collecting || c.recording_automatic))
+          return "MANUAL_COLLECTION_INACTIVE";
+      }
+      if (command == Command::BeginPolygon && (!c.recording_polygon || c.recording_collecting))
+        return "POLYGON_ALREADY_ACTIVE_OR_DOCK_RECORDING";
+      if (command == Command::FinishPolygon && !c.recording_collecting) return "POLYGON_COLLECTION_INACTIVE";
+      if (command == Command::EnableAutomaticCollection &&
+          (!c.recording_polygon || !c.recording_collecting || c.recording_automatic))
+        return "AUTOMATIC_COLLECTION_UNAVAILABLE";
+      if (command == Command::DisableAutomaticCollection &&
+          (!c.recording_polygon || !c.recording_collecting || !c.recording_automatic))
+        return "AUTOMATIC_COLLECTION_INACTIVE";
+      if (command == Command::SaveRecording && c.legacy_recording && c.recording_polygon && !c.recording_polygon_ready)
+        return "NO_RECORDED_BOUNDARY";
       return "";
     case Command::SkipSegment:
     case Command::SkipArea:
@@ -157,6 +187,7 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
   if (c.rain_hold) return "RAIN_HOLD";
   if (c.power_hold) return "CHARGE_OR_COOLING_HOLD";
   if (command == Command::Test) return "";
+  if (c.manual_pause) return "MANUAL_MOWING_HOLD";
   if (!c.mower_enabled) return "MOWER_DISABLED";
   if (!c.blade_feedback) return "BLADE_CONFIRMATION_UNAVAILABLE";
   if (command == Command::Resume && !c.has_job) return "NO_ACTIVE_MOWING_JOB";
@@ -220,6 +251,14 @@ std::string_view outcome(State state, Event event, const Conditions& c) {
         return c.has_dock && !c.test ? "job_finished_return" : "job_finished_idle";
       }
       break;
+    case Event::RecoverApproach: return state == State::Transit ? "recover_approach" : "";
+    case Event::RecoveryTryForward: return state == State::RecoveryBackup ? "recovery_try_forward" : "";
+    case Event::RetryApproach: return is_recovery_state(state) ? "approach_retry" : "";
+    case Event::FixRecovered:
+      return state == State::SpinUp || state == State::Cutting || state == State::Transfer ||
+                     state == State::NavigationTest
+                 ? "fix_recovered"
+                 : "";
     case Event::DockAligned: return state == State::DockTransit ? "dock_aligned" : "";
     case Event::Contact: return state == State::DockApproach ? "dock_contact" : "";
     case Event::Settled: return state == State::DockSettle ? "charge_confirmed" : "";
@@ -268,10 +307,14 @@ constexpr std::array rules{
     DestinationRule{"field_pose_ready", State::Planning},
     DestinationRule{"redock_pose_ready", State::DockTransit},
     DestinationRule{"dock_pose_reacquired", State::DockTransit},
-    DestinationRule{"plan_validated", State::Transit},
-    DestinationRule{"test_segment_ready", State::NavigationTest},
-    DestinationRule{"cut_segment_ready", State::SpinUp},
-    DestinationRule{"transfer_segment_ready", State::Transfer},
+    DestinationRule{"plan_validated", State::Transit, true},
+    DestinationRule{"recover_approach", State::RecoveryBackup},
+    DestinationRule{"recovery_try_forward", State::RecoveryForward},
+    DestinationRule{"approach_retry", State::Transit, true},
+    DestinationRule{"fix_recovered", State::Transit, true},
+    DestinationRule{"test_segment_ready", State::NavigationTest, true},
+    DestinationRule{"cut_segment_ready", State::SpinUp, true},
+    DestinationRule{"transfer_segment_ready", State::Transfer, true},
     DestinationRule{"blade_confirmed", State::Cutting},
     DestinationRule{"cut_verified", State::Transit, true},
     DestinationRule{"transfer_verified", State::Transit, true},

@@ -27,14 +27,16 @@ enum class State {
   DockReacquire,
   Paused,
   Emergency,
+  RecoveryBackup,
+  RecoveryForward,
   Extension
 };
 
-constexpr std::array states{State::Ready,        State::Docked,     State::Recording,      State::Undocking,
-                            State::Acquire,      State::Planning,   State::Transit,        State::SpinUp,
-                            State::Cutting,      State::Transfer,   State::NavigationTest, State::DockTransit,
-                            State::DockApproach, State::DockSettle, State::DockReacquire,  State::Paused,
-                            State::Emergency};
+constexpr std::array states{State::Ready,        State::Docked,         State::Recording,      State::Undocking,
+                            State::Acquire,      State::Planning,       State::Transit,        State::SpinUp,
+                            State::Cutting,      State::Transfer,       State::NavigationTest, State::DockTransit,
+                            State::DockApproach, State::DockSettle,     State::DockReacquire,  State::Paused,
+                            State::Emergency,    State::RecoveryBackup, State::RecoveryForward};
 
 enum class Command {
   Start,
@@ -59,6 +61,11 @@ enum class Command {
   Acknowledge,
   ToggleRecording,
   ToggleAutomaticCollection,
+  BeginPolygon,
+  FinishPolygon,
+  EnableAutomaticCollection,
+  DisableAutomaticCollection,
+  DiscardRecordingDraft,
   Unknown
 };
 
@@ -83,7 +90,12 @@ constexpr std::array commands{Command::Start,
                               Command::DeleteMaps,
                               Command::Acknowledge,
                               Command::ToggleRecording,
-                              Command::ToggleAutomaticCollection};
+                              Command::ToggleAutomaticCollection,
+                              Command::BeginPolygon,
+                              Command::FinishPolygon,
+                              Command::EnableAutomaticCollection,
+                              Command::DisableAutomaticCollection,
+                              Command::DiscardRecordingDraft};
 
 enum class Event {
   Stop,
@@ -104,7 +116,11 @@ enum class Event {
   Contact,
   Settled,
   RetryDock,
-  EmergencyCleared
+  EmergencyCleared,
+  RecoverApproach,
+  RecoveryTryForward,
+  RetryApproach,
+  FixRecovered
 };
 
 struct Conditions {
@@ -135,6 +151,12 @@ struct Conditions {
   bool redocking{false};
   bool manual_mowing{false};
   bool manual_input{false};
+  bool manual_pause{false};
+  bool legacy_recording{false};
+  bool recording_collecting{false};
+  bool recording_automatic{false};
+  bool recording_polygon_ready{false};
+  bool recording_polygon{false};
 };
 
 std::string_view name(State state);
@@ -142,6 +164,7 @@ std::string_view name(Command command);
 Command parse_command(std::string_view value);
 bool is_job_state(State state);
 bool is_navigation_state(State state);
+bool is_recovery_state(State state);
 bool is_dock_state(State state);
 bool needs_global_fix(State state);
 std::string_view rejection(State state, Command command, const Conditions& conditions);

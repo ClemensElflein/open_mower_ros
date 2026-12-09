@@ -110,11 +110,13 @@ global_costmap:
       footprint_padding: 0.01
       track_unknown_space: true
       always_send_full_costmap: true
-      plugins: [static_layer, inflation_layer]
+      plugins: [static_layer, outline_approach, inflation_layer]
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_topic: map
         map_subscribe_transient_local: true
+      outline_approach:
+        plugin: openmower_navigation::OutlineApproachLayer
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         inflation_radius: 0.60

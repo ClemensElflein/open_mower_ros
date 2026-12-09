@@ -216,12 +216,14 @@ int main() {
   try {
     Settings settings{};
     size_t islands = 0;
-    if (!(std::cin >> settings.fill_type >> settings.angle >> settings.spacing >> settings.outer_offset
-          >> settings.outline_count >> settings.overlap_count >> settings.skip_area >> settings.skip_holes
-          >> settings.skip_fill >> islands) || settings.fill_type > 1 || !std::isfinite(settings.angle) ||
-        !std::isfinite(settings.spacing) || settings.spacing < 0.02 || settings.spacing > 10.0 || !std::isfinite(settings.outer_offset) ||
-        settings.outer_offset < 0.0 || settings.outer_offset > 100.0 || settings.outline_count < 0 || settings.outline_count > 32 ||
-        settings.overlap_count < 0 || settings.overlap_count > settings.outline_count || islands > 10'000) {
+    if (!(std::cin >> settings.fill_type >> settings.angle >> settings.spacing >> settings.outer_offset >>
+          settings.outline_count >> settings.overlap_count >> settings.skip_area >> settings.skip_holes >>
+          settings.skip_fill >> islands) ||
+        settings.fill_type > 1 || !std::isfinite(settings.angle) || !std::isfinite(settings.spacing) ||
+        settings.spacing < 0.02 || settings.spacing > 10.0 || !std::isfinite(settings.outer_offset) ||
+        settings.outer_offset < 0.0 || settings.outer_offset > 100.0 || settings.outline_count < 0 ||
+        settings.outline_count > 255 || settings.overlap_count < 0 || settings.overlap_count > settings.outline_count ||
+        islands > 10'000) {
       throw std::invalid_argument("invalid Slic3r options");
     }
     PlannedPaths paths;

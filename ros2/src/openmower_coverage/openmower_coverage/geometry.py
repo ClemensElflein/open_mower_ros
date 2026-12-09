@@ -48,7 +48,7 @@ class Settings:
                 raise ValueError('coverage settings must be finite')
         if self.fill_type not in (0, 1) or not 0.02 <= self.spacing <= 10.0:
             raise ValueError('coverage requires a known fill type and a supported spacing')
-        if not 0 <= self.overlap_count <= self.outline_count <= 32 or not 0.0 <= self.outer_offset <= 100.0:
+        if not 0 <= self.overlap_count <= self.outline_count <= 255 or not -1.0 <= self.outer_offset <= 100.0:
             raise ValueError('coverage outline count, overlap or offset is unsupported')
         if (self.min_turn_radius < 0.0 or not 0.0 < self.cut_width <= 10.0 or
                 not 0.0 < self.clearance_radius <= 10.0 or not 0.0 < self.tracking_margin <= 10.0):

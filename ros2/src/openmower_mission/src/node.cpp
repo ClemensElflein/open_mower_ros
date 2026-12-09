@@ -70,6 +70,7 @@ std::string message_for(std::string_view code) {
   if (code == "NO_DOCK") return "Record a docking station and its approach.";
   if (code == "MANUAL_INPUT_REQUIRED") return "Hold a fresh manual drive input before starting the blade.";
   if (code == "MANUAL_MOWING_DOCKED") return "Leave the charging station before starting manual mowing.";
+  if (code == "MANUAL_MOWING_HOLD") return "Clear the manual mowing hold before starting or resuming.";
   if (code == "MOWER_DISABLED") return "Mowing is disabled. A blade-off navigation test is available when ready.";
   if (code == "BLADE_CONFIRMATION_UNAVAILABLE")
     return "Restore measured blade feedback or run a blade-off navigation test.";
@@ -226,6 +227,8 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   }
   navigate_action_ = declare_parameter<std::string>("navigate_action", "navigate_to_pose");
   follow_action_ = declare_parameter<std::string>("follow_action", "follow_path");
+  backup_action_ = declare_parameter<std::string>("backup_action", "backup");
+  forward_action_ = declare_parameter<std::string>("forward_action", "drive_on_heading");
   coverage_action_ = declare_parameter<std::string>("coverage_action", "coverage/plan");
   perimeter_action_ = declare_parameter<std::string>("perimeter_action", "perimeter/follow_path");
   perimeter_signal_ = declare_parameter("perimeter_signal", 0);
@@ -233,9 +236,10 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   if (perimeter_signal_ < -2 || perimeter_signal_ > 2 || (perimeter_undock_ && perimeter_signal_ == 0)) {
     throw std::invalid_argument("Invalid perimeter signal or undocking configuration");
   }
-  if (perimeter_signal_ != 0 && (perimeter_action_ == follow_action_ || perimeter_action_ == navigate_action_ ||
-                                 perimeter_action_ == coverage_action_)) {
-    throw std::invalid_argument("The perimeter action must have a distinct endpoint");
+  const std::set<std::string> actions{navigate_action_,  follow_action_, coverage_action_,
+                                      perimeter_action_, backup_action_, forward_action_};
+  if (actions.size() != 6 || actions.contains("")) {
+    throw std::invalid_argument("Mission actions must have distinct endpoints");
   }
   follow_controller_ = declare_parameter<std::string>("follow_controller_id", "FollowPath");
   dock_controller_ = declare_parameter<std::string>("dock_controller_id", "DockPath");
@@ -271,13 +275,25 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   dock_wait_seconds_ = positive("docking_waiting_time", 0.0, true);
   undock_wait_seconds_ = positive("undocking_waiting_time", 0.0, true);
   gps_convergence_seconds_ = positive("gps_wait_time", 0.0, true);
+  gps_timeout_ = positive("gps_timeout", 0.0, true);
+  max_position_accuracy_ = positive("max_position_accuracy", 0.2);
+  docking_extra_time_ = positive("docking_extra_time", 0.0, true);
+  manual_pause_mowing_ = declare_parameter("manual_pause_mowing", false);
+  randomize_mow_motor_direction_ = declare_parameter("randomize_mow_motor_direction", false);
+  add_fake_obstacle_ = declare_parameter("add_fake_obstacle", false);
+  const auto approach_attempts = declare_parameter("max_first_point_attempts", 3);
+  if (gps_timeout_ > 60.0 || max_position_accuracy_ < 0.01 || max_position_accuracy_ > 1.0 ||
+      docking_extra_time_ > 1.0 || approach_attempts < 1 || approach_attempts > 10) {
+    throw std::invalid_argument("Invalid legacy mission settings");
+  }
+  max_first_point_attempts_ = static_cast<unsigned>(approach_attempts);
   redock_enabled_ = declare_parameter("docking_redock", false);
   rain_mode_ = declare_parameter("rain_mode", 0);
   if (rain_mode_ < 0 || rain_mode_ > 3) throw std::invalid_argument("Invalid rain mode");
   mow_angle_absolute_ = declare_parameter("mow_angle_offset_is_absolute", false);
   settle_seconds_ = positive("dock_settle_seconds", 2.0);
   const auto retry_limit = declare_parameter("dock_retry_limit", 2);
-  if (retry_limit < 0 || retry_limit > 10) throw std::invalid_argument("Invalid dock retry count");
+  if (retry_limit < 0 || retry_limit > 50) throw std::invalid_argument("Invalid dock retry count");
   dock_retry_limit_ = static_cast<unsigned>(retry_limit);
   spinup_rpm_ = positive("blade_confirmed_rpm", 700);
   spinup_seconds_ = positive("blade_spinup_seconds", 8);
@@ -310,8 +326,9 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   coverage_settings_.fill_type = fill == "linear" ? Coverage::Goal::FILL_LINEAR : Coverage::Goal::FILL_CONCENTRIC;
   const auto count = declare_parameter("outline_count", 1);
   const auto overlap = declare_parameter("outline_overlap_count", 0);
-  if (!std::isfinite(coverage_settings_.outer_offset) || !std::isfinite(coverage_settings_.angle) || count < 0 ||
-      count > 255 || overlap < 0 || overlap > 255) {
+  if (!std::isfinite(coverage_settings_.outer_offset) || coverage_settings_.outer_offset < -1.0 ||
+      coverage_settings_.outer_offset > 100.0 || !std::isfinite(coverage_settings_.angle) || count < 0 || count > 255 ||
+      overlap < 0 || overlap > count) {
     throw std::invalid_argument("Invalid coverage settings");
   }
   coverage_settings_.outline_count = static_cast<std::uint8_t>(count);
@@ -339,12 +356,18 @@ MissionNode::MissionNode() : Node("openmower_mission") {
             }
             return static_cast<std::size_t>(index);
           };
+          const auto area = index_field("area_index");
           const auto path = index_field("path_index");
           const auto sample = index_field("progress_index");
           const auto angle = legacy.at("angle_increment_sum").get<double>();
           if (!std::isfinite(angle)) throw std::invalid_argument("Invalid legacy mowing angle");
           const auto job = legacy.at("job_id").get<std::string>();
           if (!job.empty()) checkpoint_.job_id = job;
+          if (job.empty() && area == 0 && path == 0 && sample == 0 && legacy.contains("plan_digest") &&
+              legacy.at("plan_digest").get<std::string>().empty()) {
+            checkpoint_.job_id.clear();
+            checkpoint_.plan_id.clear();
+          }
           checkpoint_.segment = path;
           checkpoint_.confirmed = sample;
           checkpoint_.angle_offset = std::remainder(angle, 360.) * std::numbers::pi / 180.;
@@ -388,6 +411,17 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   recording_pub_ = create_publisher<nav_msgs::msg::Path>("mission/recording_path", latched);
   gnss_pub_ = create_publisher<std_msgs::msg::Bool>("localization/use_gnss", latched);
   dock_reference_pub_ = create_publisher<Pose>("localization/dock_reference", latched);
+  outline_approach_pub_ =
+      create_publisher<geometry_msgs::msg::PoseStamped>("mission/outline_approach", rclcpp::QoS(1).reliable());
+  outline_approach_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "mission/outline_approach_applied", rclcpp::QoS(1).reliable(),
+      [this](const geometry_msgs::msg::PoseStamped& applied) {
+        if (outline_requested_after_ && applied.header.frame_id == "map" &&
+            rclcpp::Time(applied.header.stamp) >= *outline_requested_after_ &&
+            fresh(applied.header.stamp, Clock::now(), 0.6)) {
+          outline_approach_applied_ = true;
+        }
+      });
   plan_pub_ = create_publisher<std_msgs::msg::String>("mission/active_plan", latched);
   std_msgs::msg::Bool gnss;
   gnss.data = true;
@@ -408,15 +442,20 @@ MissionNode::MissionNode() : Node("openmower_mission") {
       pose_received_ = Clock::now();
     }
   });
-  nav_sub_ = create_subscription<Velocity>(
-      "cmd_vel", sensor, [this](Velocity::ConstSharedPtr velocity) { receive_velocity(*velocity, false); });
+  nav_sub_ = create_subscription<Velocity>("cmd_vel", sensor, [this](Velocity::ConstSharedPtr velocity) {
+    receive_velocity(*velocity, VelocitySource::Navigation);
+  });
   if (perimeter_signal_ != 0) {
     perimeter_sub_ = create_subscription<Velocity>(
         "perimeter/cmd_vel", sensor,
-        [this](Velocity::ConstSharedPtr velocity) { receive_velocity(*velocity, false, true); });
+        [this](Velocity::ConstSharedPtr velocity) { receive_velocity(*velocity, VelocitySource::Perimeter); });
   }
-  manual_sub_ = create_subscription<Velocity>(
-      "cmd_vel_manual", sensor, [this](Velocity::ConstSharedPtr velocity) { receive_velocity(*velocity, true); });
+  manual_sub_ = create_subscription<Velocity>("cmd_vel_manual", sensor, [this](Velocity::ConstSharedPtr velocity) {
+    receive_velocity(*velocity, VelocitySource::Manual);
+  });
+  recovery_velocity_sub_ = create_subscription<Velocity>(
+      "cmd_vel_recovery", sensor,
+      [this](Velocity::ConstSharedPtr velocity) { receive_velocity(*velocity, VelocitySource::Recovery); });
   command_srv_ = create_service<Control>(
       "mission/command", [this](const std::shared_ptr<Control::Request> request,
                                 std::shared_ptr<Control::Response> response) { handle(*request, *response); });
@@ -443,6 +482,8 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   coverage_client_ = journaled_client<Coverage>(*this, coverage_action_, before_send);
   follow_client_ = journaled_client<Follow>(*this, follow_action_, before_send);
   navigate_client_ = journaled_client<Navigate>(*this, navigate_action_, before_send);
+  backup_client_ = journaled_client<BackUp>(*this, backup_action_, before_send);
+  forward_client_ = journaled_client<DriveOnHeading>(*this, forward_action_, before_send);
   if (perimeter_signal_ != 0 || recovery_action_.starts_with(perimeter_action_ + ":")) {
     perimeter_client_ = journaled_client<Follow>(*this, perimeter_action_, before_send);
   }
@@ -466,7 +507,7 @@ void MissionNode::attach_viewer() {
   if (declare_parameter("publish_yasmin_viewer", true)) {
     viewer_ = std::make_shared<yasmin_viewer::YasminViewerPub>(graph_->machine(), graph_->machine()->get_name());
   }
-  initialize_coverage_tuning();
+  initialize_live_tuning();
 }
 
 bool MissionNode::fresh(const builtin_interfaces::msg::Time& stamp, Clock::time_point received, double seconds) const {
@@ -490,6 +531,26 @@ bool MissionNode::blade_running() const {
          std::abs(hardware_->blade_rpm) >= spinup_rpm_;
 }
 
+bool MissionNode::blade_stopped() const {
+  return hardware_fresh() && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
+         hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm) && std::abs(hardware_->blade_rpm) <= 5.;
+}
+
+void MissionNode::choose_blade_direction(bool new_job, bool manual) {
+  if (new_job) job_blade_reverse_.reset();
+  if (manual || !job_blade_reverse_) {
+    const bool direction =
+        randomize_mow_motor_direction_ && hardware_->blade_reversible &&
+        (last_powered_blade_direction_ ? !*last_powered_blade_direction_ : (std::random_device{}() & 1U) != 0);
+    if (!manual) job_blade_reverse_ = direction;
+    blade_reverse_ = direction;
+  } else {
+    blade_reverse_ = *job_blade_reverse_;
+  }
+  wait_for_blade_stop_ = last_powered_blade_direction_.value_or(false) != blade_reverse_ ||
+                         (randomize_mow_motor_direction_ && !last_powered_blade_direction_);
+}
+
 Conditions MissionNode::conditions() const {
   const bool hardware = hardware_fresh();
   const bool location = localization_ && fresh(localization_->header.stamp, localization_received_, 1.0);
@@ -500,7 +561,17 @@ Conditions MissionNode::conditions() const {
   c.drive_ready = hardware && hardware_->drive_ready;
   c.navigation_ready = navigation_ready();
   c.dock_contact = hardware && hardware_->dock_contact;
-  c.position_ready = location && localization_->position_valid && pose_fresh();
+  if (location && localization_->position_valid && pose_fresh()) {
+    const auto& covariance = pose_->pose.covariance;
+    const auto variance = std::max(covariance[0], covariance[7]);
+    const bool fused_accuracy_ok = std::isfinite(covariance[0]) && std::isfinite(covariance[7]) &&
+                                   covariance[0] >= 0.0 && covariance[7] >= 0.0 &&
+                                   variance <= max_position_accuracy_ * max_position_accuracy_;
+    const auto accuracy = localization_->position_accuracy;
+    c.position_ready =
+        fused_accuracy_ok && ((accuracy == -1.0 && variance > 0.0) ||
+                              (std::isfinite(accuracy) && accuracy > 0.0 && accuracy <= max_position_accuracy_));
+  }
   c.heading_ready =
       location && pose_fresh() && (localization_->heading_valid || (c.dock_contact && localization_->dock_pose_valid));
   c.odometry_ready = location && localization_->odometry_valid && pose_fresh();
@@ -525,6 +596,15 @@ Conditions MissionNode::conditions() const {
   c.power_hold = hardware && (hardware_->battery_low || hardware_->motor_hot);
   c.redocking = redocking_;
   c.manual_mowing = manual_mowing_;
+  c.manual_pause = manual_pause_mowing_;
+  if (state_ == State::Recording && recording_) {
+    c.legacy_recording = recording_->legacy;
+    c.recording_collecting = recording_->collecting;
+    c.recording_automatic = recording_->automatic;
+    c.recording_polygon = recording_->type != "dock";
+    c.recording_polygon_ready =
+        !recording_->area_id.empty() || (c.recording_polygon && recording_->samples.size() >= 3);
+  }
   c.manual_input = state_ == State::Recording && recording_ && recording_->neutral_seen && manual_velocity_ &&
                    fresh(manual_velocity_->header.stamp, manual_received_, 0.2) &&
                    (manual_velocity_->twist.linear.x != 0. || manual_velocity_->twist.angular.z != 0.);
@@ -546,25 +626,43 @@ void MissionNode::publish_outputs(bool inhibit) {
   const bool safe = !inhibit && storage_ok_ && state_ != State::Emergency && c.hardware_fresh && c.emergency_clear &&
                     recovery_action_.empty() && (!goal_ || !goal_->cancelling);
   if (safe && c.drive_ready) {
+    if (wait_for_blade_stop_ && blade_stopped()) wait_for_blade_stop_ = false;
+    const bool blade_direction_ok = !wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible);
     const bool local_motion = state_ == State::DockApproach || state_ == State::Undocking;
     const bool location_ok =
         local_motion ? c.odometry_ready && !localization_->gnss_enabled : c.position_ready && c.heading_ready;
     const bool manual = state_ == State::Recording && recording_ && !recording_pending_ && recording_->neutral_seen;
-    const bool navigation = c.navigation_ready && location_ok && is_navigation_state(state_) && goal_ &&
-                            goal_->accepted && goal_->owner == state_ && (state_ != State::Cutting || blade_running());
-    const bool manual_blade = manual && manual_mowing_ && c.manual_input && !c.dock_contact && c.position_ready &&
-                              c.heading_ready && c.mower_enabled && c.blade_feedback && !c.rain_hold && !c.power_hold &&
-                              (!manual_blade_confirmed_ || blade_running());
+    const bool job_held = c.manual_pause && is_job_state(state_) && !test_ && !redocking_;
+    const bool contact_fresh =
+        state_ != State::DockApproach || !c.dock_contact || fresh(hardware_->header.stamp, hardware_received_, 0.5);
+    const bool recovery_safe = !is_recovery_state(state_) || (c.odometry_ready && !c.dock_contact &&
+                                                              (blade_stopped() || (test_ && !c.blade_feedback)));
+    const bool navigation = c.navigation_ready && location_ok && !job_held && contact_fresh && recovery_safe &&
+                            is_navigation_state(state_) && goal_ && goal_->accepted && goal_->owner == state_ &&
+                            fix_lost_since_ == Clock::time_point{} && (state_ != State::Cutting || blade_running());
+    const bool manual_blade = blade_direction_ok && manual && manual_mowing_ && c.manual_input && !c.dock_contact &&
+                              c.position_ready && c.heading_ready && c.mower_enabled && c.blade_feedback &&
+                              !c.rain_hold && !c.power_hold && (!manual_blade_confirmed_ || blade_running());
     if (manual && c.manual_input && (!manual_mowing_ || (manual_blade && blade_running()))) {
       output.enable_drive = true;
       output.twist = manual_velocity_->twist;
     } else if (navigation && nav_velocity_ && fresh(nav_velocity_->header.stamp, nav_received_, 0.2)) {
       output.enable_drive = true;
       output.twist = nav_velocity_->twist;
+      if (state_ == State::DockApproach && c.dock_contact &&
+          (output.twist.linear.x <= 0.0 || output.twist.linear.x > 0.12 || std::abs(output.twist.angular.z) > 0.2)) {
+        output.enable_drive = false;
+        output.twist = geometry_msgs::msg::Twist{};
+      }
     }
-    output.enable_blade = manual_blade || (c.mower_enabled && !test_ && c.position_ready && c.heading_ready &&
-                                           c.blade_feedback && !c.rain_hold && !c.power_hold &&
+    output.enable_blade = manual_blade || (blade_direction_ok && c.mower_enabled && !c.manual_pause && !test_ &&
+                                           fix_lost_since_ == Clock::time_point{} && c.position_ready &&
+                                           c.heading_ready && c.blade_feedback && !c.rain_hold && !c.power_hold &&
                                            (state_ == State::SpinUp || (state_ == State::Cutting && blade_running())));
+  }
+  if (output.enable_blade) {
+    output.reverse_blade = blade_reverse_;
+    last_powered_blade_direction_ = blade_reverse_;
   }
   actuator_pub_->publish(output);
 }
@@ -612,10 +710,20 @@ MissionNode::Snapshot MissionNode::snapshot() const {
   result.plan_id = test_ ? test_plan_id_ : checkpoint_.plan_id;
   result.segment_index = static_cast<std::uint32_t>(test_ ? test_segment_ : checkpoint_.segment);
   result.confirmed_index = static_cast<std::uint32_t>(test_ ? 0 : checkpoint_.confirmed);
+  const auto area = std::ranges::find(map_.areas(), result.area_id);
+  if (area != map_.areas().end() &&
+      (is_job_state(state_) || (state_ == State::Paused && !checkpoint_.job_id.empty()))) {
+    const auto index = std::distance(map_.areas().begin(), area);
+    if (index <= std::numeric_limits<std::int16_t>::max()) result.current_area = static_cast<std::int16_t>(index);
+  }
+  result.recording_collecting = state_ == State::Recording && recording_ && recording_->collecting;
+  result.recording_automatic = state_ == State::Recording && recording_ && recording_->automatic;
   if (!recovery_action_.empty())
     result.substate = "PreviousActionPending";
   else if (goal_ && goal_->cancelling)
     result.substate = "Cancelling";
+  else if (fix_lost_since_ != Clock::time_point{})
+    result.substate = "WaitingForQualifiedFix";
   else if (ack_pending_ || ack_confirm_after_)
     result.substate = "AcknowledgementPending";
   else if (state_ == State::Recording && manual_mowing_)
@@ -688,6 +796,13 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
     if (next == State::Paused || next == State::Emergency || next == State::Ready || next == State::Recording)
       redocking_ = false;
     if (next != State::Recording) manual_mowing_ = manual_blade_confirmed_ = false;
+    if (next != State::DockApproach) dock_contact_since_ = {};
+    if (next == State::Planning || next == State::Paused || next == State::Ready || next == State::Emergency ||
+        next == State::SpinUp || next == State::Transfer || next == State::NavigationTest) {
+      approach_attempts_ = 0;
+    }
+    fix_lost_since_ = {};
+    if (is_recovery_state(next)) recovery_start_.reset();
     if (next == State::Undocking) {
       undock_start_.reset();
       undock_end_.reset();
@@ -703,6 +818,7 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
   }
   reason_ = std::move(code);
   detail_ = std::move(detail);
+  publish_outline_approach();
   std_msgs::msg::Bool gnss;
   gnss.data = next != State::DockApproach && next != State::DockSettle && next != State::Undocking;
   gnss_pub_->publish(gnss);
@@ -780,11 +896,14 @@ void MissionNode::observe_graph() {
                               c.heading_ready;
         const bool valid_job =
             test_ ? c.has_area && !segments_.empty() : c.has_job && c.resumable && c.mower_enabled && c.blade_feedback;
-        const bool qualified_job = may_move && valid_job && !c.rain_hold && !c.power_hold;
-        const bool qualified = *target == State::Ready || *target == State::Paused ||
-                               (*target == State::Docked && dock_verified) ||
-                               (*target == State::DockTransit && may_move && c.has_dock) ||
-                               ((*target == State::Transit || *target == State::Planning) && qualified_job);
+        const bool qualified_job = may_move && valid_job && !c.rain_hold && !c.power_hold && (test_ || !c.manual_pause);
+        const bool qualified =
+            *target == State::Ready || *target == State::Paused || (*target == State::Docked && dock_verified) ||
+            (*target == State::DockTransit && may_move && c.has_dock) ||
+            ((*target == State::Transit || *target == State::Planning) && qualified_job) ||
+            (*target == State::SpinUp && qualified_job && c.has_segment && c.cut_segment && !test_) ||
+            (*target == State::Transfer && qualified_job && c.has_segment && !c.cut_segment && !test_) ||
+            (*target == State::NavigationTest && qualified_job && test_);
         if (!qualified) {
           graph_->interrupt("fault");
           transition_to(state_, "PASSIVE_STATE_GUARD_REJECTED", "Fresh prerequisites are required to resume.");
@@ -877,15 +996,21 @@ void MissionNode::receive_hardware(const Hardware& status) {
   }
 }
 
-void MissionNode::receive_velocity(const Velocity& velocity, bool manual, bool perimeter) {
-  if (!manual && (!goal_ || goal_->perimeter != perimeter)) return;
+void MissionNode::receive_velocity(const Velocity& velocity, VelocitySource source) {
+  const bool manual = source == VelocitySource::Manual;
+  const bool perimeter = source == VelocitySource::Perimeter;
+  const bool recovery = source == VelocitySource::Recovery;
+  if (!manual && (!goal_ || goal_->source != source)) return;
   const auto stamp = rclcpp::Time(velocity.header.stamp, get_clock()->get_clock_type());
   const auto received = Clock::now();
   const double speed_ratio =
       std::max(std::abs(velocity.twist.linear.x) / drive_limit_, std::abs(velocity.twist.angular.z) / turn_limit_);
   if ((!velocity.header.frame_id.empty() && velocity.header.frame_id != "base_link") ||
       !valid_velocity(velocity.twist) || !fresh(velocity.header.stamp, received, 0.2) || !std::isfinite(speed_ratio) ||
-      ((manual || perimeter) && speed_ratio > 1.)) {
+      ((manual || perimeter) && speed_ratio > 1.) ||
+      (recovery && (std::abs(velocity.twist.linear.x) > .10 || velocity.twist.angular.z != 0. ||
+                    (state_ == State::RecoveryBackup && velocity.twist.linear.x > 0.) ||
+                    (state_ == State::RecoveryForward && velocity.twist.linear.x < 0.)))) {
     if (manual) {
       manual_velocity_.reset();
       stop_manual_mowing("MANUAL_INPUT_INVALID");
@@ -1092,7 +1217,9 @@ void MissionNode::start(bool preview, const std::string& area) {
       candidate.skipped = false;
       reset_plan(candidate);
     }
+    const bool new_job = checkpoint_.job_id.empty();
     checkpoint_ = std::move(candidate);
+    choose_blade_direction(new_job, false);
     if (!persist()) {
       pause("CHECKPOINT_UNAVAILABLE", "Cannot start a job without a durable checkpoint.");
       return;
@@ -1179,14 +1306,15 @@ void MissionNode::command(Command action, const std::string& argument) {
       return;
     case Command::Record: {
       if (map_.revision().empty()) throw std::invalid_argument("Wait for the map service before recording.");
-      if (!argument.empty() && argument != "manual" && argument != "automatic") {
-        throw std::invalid_argument("Use manual or automatic recording.");
+      if (!argument.empty() && argument != "manual" && argument != "automatic" && argument != "legacy") {
+        throw std::invalid_argument("Choose manual, automatic or legacy recording.");
       }
       publish_outputs(true);
       Recording recording;
       recording.map = map_.edit();
       recording.revision = map_.revision();
       recording.collecting = argument == "automatic";
+      recording.legacy = argument == "legacy";
       recording_ = std::move(recording);
       dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_STARTED");
       return;
@@ -1197,14 +1325,36 @@ void MissionNode::command(Command action, const std::string& argument) {
       }
       record_sample();
       return;
+    case Command::BeginPolygon:
+      if (!recording_->samples.empty()) finish_recording_part();
+      recording_->type = recording_->area_id.empty() ? "mow" : "obstacle";
+      recording_->collecting = true;
+      transition_to(state_, "RECORDING_COLLECTION_STARTED", {});
+      return;
+    case Command::FinishPolygon:
+      recording_->collecting = false;
+      if (recording_->samples.size() < 3) {
+        recording_->samples.clear();
+        recording_pub_->publish(nav_msgs::msg::Path{});
+        transition_to(state_, "RECORDING_POLYGON_TOO_SHORT", "Collect at least three points to keep a polygon.");
+      } else {
+        finish_recording_part();
+        transition_to(state_, "RECORDING_COLLECTION_STOPPED", {});
+      }
+      return;
     case Command::ToggleRecording: toggle_recording(); return;
+    case Command::EnableAutomaticCollection:
+    case Command::DisableAutomaticCollection:
     case Command::ToggleAutomaticCollection:
       if (!recording_ || recording_->type == "dock") {
         throw std::invalid_argument("Automatic point collection is available when recording a polygon.");
       }
-      recording_->automatic = !recording_->automatic;
+      recording_->automatic = action == Command::EnableAutomaticCollection ||
+                              (action == Command::ToggleAutomaticCollection && !recording_->automatic);
+      transition_to(state_, recording_->automatic ? "RECORDING_AUTOMATIC_ENABLED" : "RECORDING_AUTOMATIC_DISABLED", {});
       return;
     case Command::StartManualMowing:
+      choose_blade_direction(false, true);
       manual_mowing_ = true;
       manual_blade_confirmed_ = false;
       manual_mowing_started_ = Clock::now();
@@ -1215,15 +1365,21 @@ void MissionNode::command(Command action, const std::string& argument) {
     case Command::RecordNavigation:
     case Command::RecordDock:
       if (!recording_) throw std::logic_error("Recording is not initialized");
-      if (action == Command::RecordDock && argument == "sample") {
-        record_gamepad_dock();
+      if (action == Command::RecordDock && (argument == "sample" || argument == "legacy")) {
+        sample_dock();
         return;
       }
       finish_recording_part();
       recording_->type =
           action == Command::RecordHole ? "obstacle" : (action == Command::RecordNavigation ? "nav" : "dock");
       return;
-    case Command::SaveRecording: save_recording(argument); return;
+    case Command::SaveRecording:
+      if (argument == "mow_keep" || argument == "navigation_keep") {
+        save_recording(argument == "mow_keep" ? "mow" : "nav", true);
+      } else {
+        save_recording(argument);
+      }
+      return;
     case Command::DeleteMaps: {
       if (map_.revision().empty()) throw std::runtime_error("Wait for a saved map revision before clearing the map.");
       auto empty = map_.edit();
@@ -1233,6 +1389,11 @@ void MissionNode::command(Command action, const std::string& argument) {
       commit_map(map_.revision(), empty.dump(), true);
       return;
     }
+    case Command::DiscardRecordingDraft:
+      stop_manual_mowing("MANUAL_MOWING_STOPPED");
+      reset_recording_draft(true);
+      transition_to(state_, "RECORDING_DRAFT_DISCARDED", {});
+      return;
     case Command::DiscardRecording:
       recording_.reset();
       recording_pub_->publish(nav_msgs::msg::Path{});
@@ -1315,7 +1476,7 @@ void MissionNode::toggle_recording() {
   transition_to(state_, recording_->collecting ? "RECORDING_COLLECTION_STARTED" : "RECORDING_COLLECTION_STOPPED", {});
 }
 
-void MissionNode::record_gamepad_dock() {
+void MissionNode::sample_dock() {
   if (recording_->type != "dock") {
     if (recording_->collecting || !recording_->samples.empty() || !recording_->area_id.empty()) {
       throw std::invalid_argument("Save or discard the current polygon before recording a dock.");
@@ -1326,33 +1487,55 @@ void MissionNode::record_gamepad_dock() {
     recording_->type = "dock";
   }
   record_sample();
-  if (recording_->samples.size() == 2) save_recording({}, true);
+  if (recording_->samples.size() == 2) {
+    save_recording({}, true);
+  } else {
+    transition_to(state_, "DOCK_APPROACH_RECORDED", {});
+  }
+}
+
+void MissionNode::reset_recording_draft(bool preserve_collection_mode) {
+  const auto legacy = recording_->legacy;
+  const auto automatic = !preserve_collection_mode || recording_->automatic;
+  const auto neutral_seen = recording_->neutral_seen;
+  recording_ = Recording{};
+  recording_->legacy = legacy;
+  recording_->automatic = automatic;
+  recording_->neutral_seen = neutral_seen;
+  recording_->map = map_.edit();
+  recording_->revision = map_.revision();
+  recording_pub_->publish(nav_msgs::msg::Path{});
 }
 
 void MissionNode::save_recording(const std::string& kind, bool keep_recording) {
-  stop_manual_mowing("MANUAL_MOWING_STOPPED");
   if (!recording_ || !save_client_->service_is_ready())
     throw std::runtime_error("The map save service is unavailable.");
-  if (!kind.empty()) {
-    if (kind != "mow" && kind != "nav") throw std::invalid_argument("Use mow or nav to classify a polygon.");
-    if (recording_->type == "dock") throw std::invalid_argument("The dock is saved as a docking station.");
-    if (recording_->area_id.empty()) {
-      if (recording_->type == "obstacle" || recording_->samples.empty()) {
-        throw std::invalid_argument("Record the polygon boundary before saving it.");
-      }
-      recording_->type = kind;
-    } else {
-      for (auto& area : recording_->map.at("areas")) {
-        if (area.at("id") == recording_->area_id) area.at("properties")["type"] = kind;
+  const auto draft = *recording_;
+  try {
+    if (!kind.empty()) {
+      if (kind != "mow" && kind != "nav") throw std::invalid_argument("Use mow or nav to classify a polygon.");
+      if (recording_->type == "dock") throw std::invalid_argument("The dock is saved as a docking station.");
+      if (recording_->area_id.empty()) {
+        if (recording_->type == "obstacle" || recording_->samples.empty()) {
+          throw std::invalid_argument("Record the polygon boundary before saving it.");
+        }
+        recording_->type = kind;
+      } else {
+        for (auto& area : recording_->map.at("areas")) {
+          if (area.at("id") == recording_->area_id) area.at("properties")["type"] = kind;
+        }
       }
     }
+    recording_->collecting = false;
+    finish_recording_part();
+    const auto data = recording_->map.dump();
+    Map checked(recording_->revision, data, dock_approach_distance_);
+    stop_manual_mowing("MANUAL_MOWING_STOPPED");
+    commit_map(recording_->revision, data, false, keep_recording);
+  } catch (...) {
+    recording_ = draft;
+    throw;
   }
-  recording_->collecting = false;
-  finish_recording_part();
-  const auto data = recording_->map.dump();
-  // Check geometry and the two-pose dock before writing it.
-  Map checked(recording_->revision, data, dock_approach_distance_);
-  commit_map(recording_->revision, data, false, keep_recording);
 }
 
 void MissionNode::commit_map(std::string revision, std::string data, bool clearing, bool keep_recording) {
@@ -1364,9 +1547,10 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
   if (recording_) recording_->neutral_seen = false;
   manual_velocity_.reset();
   recording_pending_ = true;
+  const bool docking = recording_ && recording_->type == "dock";
   try {
-    save_client_->async_send_request(request, [this, data = std::move(data), clearing,
-                                               keep_recording](rclcpp::Client<SaveMap>::SharedFuture future) {
+    save_client_->async_send_request(request, [this, data = std::move(data), clearing, keep_recording,
+                                               docking](rclcpp::Client<SaveMap>::SharedFuture future) {
       recording_pending_ = false;
       try {
         const auto response = future.get();
@@ -1376,10 +1560,8 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
         }
         map_ = Map(response->revision, data, dock_approach_distance_);
         if (keep_recording && state_ == State::Recording) {
-          recording_ = Recording{};
-          recording_->map = map_.edit();
-          recording_->revision = map_.revision();
-          transition_to(state_, "DOCK_RECORDING_SAVED", {});
+          reset_recording_draft(recording_->legacy);
+          transition_to(state_, docking ? "DOCK_RECORDING_SAVED" : "RECORDING_SAVED", {});
           return;
         }
         recording_.reset();

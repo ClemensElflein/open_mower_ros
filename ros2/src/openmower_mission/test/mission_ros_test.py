@@ -48,6 +48,8 @@ class Fixture(Node):
     def __init__(self):
         super().__init__("mission_ros_test")
         self.x = self.dock
+        self.y = 0.0
+        self.position_accuracy = 0.02
         self.last = time.monotonic()
         self.command_received = 0.0
         self.output = ActuatorCommand()
@@ -167,6 +169,7 @@ class Fixture(Node):
         msg.header.stamp = stamp if stamp is not None else self.get_clock().now().to_msg()
         msg.header.frame_id = "map"
         msg.pose.position.x = x
+        msg.pose.position.y = self.y
         msg.pose.orientation.w = 1.0
         return msg
 
@@ -184,7 +187,8 @@ class Fixture(Node):
         dock_contact = abs(self.x - self.dock) < 0.024
         if self.dock_contact_override is not None:
             dock_contact = self.dock_contact_override
-        status = LocalizationStatus(position_valid=self.gnss_enabled, heading_valid=self.gnss_enabled,
+        status = LocalizationStatus(position_accuracy=self.position_accuracy, position_valid=self.gnss_enabled,
+                                    heading_valid=self.gnss_enabled,
                                     odometry_valid=True, dock_pose_valid=dock_contact, gnss_enabled=self.gnss_enabled)
         status.header = location.header
         self.localization_pub.publish(status)
@@ -296,8 +300,8 @@ class Fixture(Node):
         cmd.twist.linear.x = speed
         (self.manual_pub if manual else self.velocity_pub).publish(cmd)
 
-    def send(self, command, request_id):
-        request = MissionCommand.Request(command=command, request_id=request_id)
+    def send(self, command, request_id, argument=""):
+        request = MissionCommand.Request(command=command, request_id=request_id, argument=argument)
         future = self.command_client.call_async(request)
         until(future.done, command)
         return future.result()

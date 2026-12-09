@@ -72,7 +72,8 @@ int serve_navigation(const sigset_t & signals)
 {
   const auto planner = std::make_shared<nav2_planner::PlannerServer>();
   const auto controller = std::make_shared<nav2_controller::ControllerServer>();
-  const auto behavior = std::make_shared<behavior_server::BehaviorServer>();
+  const auto behavior = std::make_shared<behavior_server::BehaviorServer>(
+    rclcpp::NodeOptions().arguments({"--ros-args", "-r", "cmd_vel:=cmd_vel_recovery"}));
   const auto navigator = std::make_shared<nav2_bt_navigator::BtNavigator>();
   const auto dock = std::make_shared<opennav_docking::DockingServer>();
   const auto manager = std::make_shared<nav2_lifecycle_manager::LifecycleManager>(

@@ -60,6 +60,7 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="Transit" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="recover_approach" to="RecoveryBackup" />
     <Transition from="cut_segment_ready" to="SpinUp" />
     <Transition from="transfer_segment_ready" to="Transfer" />
     <Transition from="test_segment_ready" to="NavigationTest" />
@@ -71,6 +72,7 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="SpinUp" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="fix_recovered" to="Transit" />
     <Transition from="blade_confirmed" to="Cutting" />
     <Transition from="pause_requested" to="Paused" />
     <Transition from="return_requested" to="Paused" />
@@ -80,6 +82,7 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="Cutting" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="fix_recovered" to="Transit" />
     <Transition from="cut_verified" to="Transit" />
     <Transition from="area_verified" to="Planning" />
     <Transition from="job_finished_idle" to="Ready" />
@@ -92,6 +95,7 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="Transfer" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="fix_recovered" to="Transit" />
     <Transition from="transfer_verified" to="Transit" />
     <Transition from="area_verified" to="Planning" />
     <Transition from="job_finished_idle" to="Ready" />
@@ -104,10 +108,30 @@
     <Transition from="Shutdown" to="Shutdown" />
   </State>
   <State name="NavigationTest" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="fix_recovered" to="Transit" />
     <Transition from="test_segment_verified" to="Transit" />
     <Transition from="area_verified" to="Planning" />
     <Transition from="job_finished_idle" to="Ready" />
     <Transition from="job_finished_return" to="DockTransit" />
+    <Transition from="pause_requested" to="Paused" />
+    <Transition from="return_requested" to="Paused" />
+    <Transition from="skip_requested" to="Paused" />
+    <Transition from="fault" to="Paused" />
+    <Transition from="hardware_trip" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="RecoveryBackup" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="recovery_try_forward" to="RecoveryForward" />
+    <Transition from="approach_retry" to="Transit" />
+    <Transition from="pause_requested" to="Paused" />
+    <Transition from="return_requested" to="Paused" />
+    <Transition from="skip_requested" to="Paused" />
+    <Transition from="fault" to="Paused" />
+    <Transition from="hardware_trip" to="Emergency" />
+    <Transition from="Shutdown" to="Shutdown" />
+  </State>
+  <State name="RecoveryForward" type="cpp" class="openmower_mission/MissionState">
+    <Transition from="approach_retry" to="Transit" />
     <Transition from="pause_requested" to="Paused" />
     <Transition from="return_requested" to="Paused" />
     <Transition from="skip_requested" to="Paused" />

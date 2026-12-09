@@ -27,6 +27,7 @@
   <depend>nav2_bt_navigator</depend>
   <exec_depend>nav2_common</exec_depend>
   <depend>nav2_controller</depend>
+  <depend>nav2_costmap_2d</depend>
   <depend>nav2_lifecycle_manager</depend>
   <exec_depend>nav2_navfn_planner</exec_depend>
   <depend>nav2_planner</depend>

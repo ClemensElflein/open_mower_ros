@@ -92,7 +92,7 @@ class Sample(Node):
         pose.header.frame_id = 'map'
         pose.pose.pose.position.x = 2.0
         pose.pose.pose.orientation.w = 1.0
-        loc = LocalizationStatus(position_valid=True, heading_valid=True, odometry_valid=True, gnss_enabled=True)
+        loc = LocalizationStatus(position_accuracy=0.02, position_valid=True, heading_valid=True, odometry_valid=True, gnss_enabled=True)
         hardware.header.stamp = loc.header.stamp = pose.header.stamp
         self.hardware.publish(hardware)
         self.pose.publish(pose)

@@ -1,0 +1,212 @@
+"""Exercise the mission's bounded field recovery and typed legacy controls."""
+
+from contextlib import contextmanager
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from geometry_msgs.msg import TwistStamped
+from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParametersAtomically
+from rclpy.action import ActionServer
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.qos import qos_profile_sensor_data
+import rclpy
+
+from mission_ros_test import Fixture, stop, until
+
+
+class ParityFixture(Fixture):
+    def __init__(self):
+        super().__init__()
+        self.x = 0.55
+        self.emergency_active = False
+        self.emergency_latched = False
+        self.navigation_active = True
+        self.navigate_goals = []
+        self.backup_goals = []
+        self.forward_goals = []
+        self.set_parameters = self.create_client(SetParametersAtomically, "openmower_mission/set_parameters_atomically")
+        self.recovery_pub = self.create_publisher(TwistStamped, "cmd_vel_recovery", qos_profile_sensor_data)
+        group = ReentrantCallbackGroup()
+        for kind, name, execute in ((BackUp, "backup", self.backup),
+                                    (DriveOnHeading, "drive_on_heading", self.forward)):
+            self.servers.append(ActionServer(self, kind, name, execute, callback_group=group,
+                                             cancel_callback=self.cancel_goal))
+
+    def navigate(self, goal):
+        self.navigate_goals.append(goal.request.pose.pose.position.x)
+        if len(self.navigate_goals) == 1:
+            goal.abort()
+            return NavigateToPose.Result(error_msg="approach blocked")
+        return super().navigate(goal)
+
+    def backup(self, goal):
+        self.backup_goals.append(goal.request)
+        goal.abort()
+        return BackUp.Result(error_code=BackUp.Result.COLLISION_AHEAD, error_msg="obstacle behind")
+
+    def forward(self, goal):
+        self.forward_goals.append(goal.request)
+        start = self.x
+        deadline = time.monotonic() + 4
+        while self.x - start < 0.16 and time.monotonic() < deadline:
+            assert not self.output.enable_blade
+            self.velocity(-0.4)  # Wrong velocity source for the live recovery action.
+            cmd = TwistStamped()
+            cmd.header.stamp = self.get_clock().now().to_msg()
+            cmd.header.frame_id = "base_link"
+            cmd.twist.linear.x = goal.request.speed
+            self.recovery_pub.publish(cmd)
+            time.sleep(0.03)
+        if self.x - start >= 0.16:
+            goal.succeed()
+            return DriveOnHeading.Result()
+        goal.abort()
+        return DriveOnHeading.Result(error_msg="recovery drive timed out")
+
+    def pause_setting(self, enabled):
+        future = self.set_parameters.call_async(SetParametersAtomically.Request(parameters=[
+            Parameter(name="manual_pause_mowing", value=ParameterValue(
+                type=ParameterType.PARAMETER_BOOL, bool_value=enabled)),
+        ]))
+        until(future.done, "manual mowing hold setting")
+        assert future.result().result.successful, future.result()
+
+
+@contextmanager
+def mission(executable, chart, path, *settings):
+    args = [executable, "--ros-args", "-p", f"chart_path:={chart}", "-p", f"checkpoint_path:={path}",
+            "-p", "publish_yasmin_viewer:=false", "-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20",
+            "-p", "gps_timeout:=3.0"]
+    for setting in settings:
+        args.extend(("-p", setting))
+    process = subprocess.Popen(args)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            stop(process)
+
+
+def recovery(fixture):
+    fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
+                        "authorized fixture start")
+    assert fixture.send("StartMowing", "recovery-start").accepted
+    cutting = fixture.await_state(lambda value: value.state == "Cutting" and value.confirmed_index > 0,
+                                  "confirmed sample after bounded recovery")
+    assert cutting.current_area == 0
+    assert fixture.navigate_goals[:2] == [fixture.samples[0]] * 2
+    assert len(fixture.backup_goals) == len(fixture.forward_goals) == 1
+    assert not fixture.backup_goals[0].disable_collision_checks
+    assert not fixture.forward_goals[0].disable_collision_checks
+    assert fixture.backup_goals[0].target.x < 0 < fixture.forward_goals[0].target.x
+    assert {"APPROACH_RECOVERY", "RECOVERY_FORWARD_ATTEMPT", "RECOVERY_APPROACH_RETRY"} <= {
+        event.reason_code for event in fixture.events}
+    assert fixture.cut_starts == [fixture.samples[0]]
+
+    fixture.position_accuracy = 0.60
+    held = fixture.await_state(lambda value: value.reason_code == "LOCALIZATION_HOLD"
+                              and value.substate == "WaitingForQualifiedFix", "stopped after cancelled cutting")
+    assert held.confirmed_index >= cutting.confirmed_index
+    assert not fixture.output.enable_drive and not fixture.output.enable_blade
+    assert not any(event.reason_code == "JOB_VERIFIED_COMPLETE" for event in fixture.events)
+    fixture.position_accuracy = 0.02
+    fixture.await_state(lambda value: value.state == "Cutting" and len(fixture.cut_starts) == 2,
+                        "cut resumed after qualified pose")
+    assert fixture.cut_starts[1] == fixture.samples[held.confirmed_index]
+
+    fixture.pause_setting(True)
+    stopped = fixture.await_state(lambda value: value.reason_code == "MANUAL_MOWING_HOLD", "live manual hold")
+    assert stopped.job_id == cutting.job_id and stopped.confirmed_index >= held.confirmed_index
+    assert not fixture.output.enable_blade
+    fixture.await_state(lambda value: value.state == "Docked"
+                        and "StartMowing=MANUAL_MOWING_HOLD" in value.command_rejections,
+                        "job preserved and hold blocks a new start after docking")
+    fixture.pause_setting(False)
+    fixture.await_state(lambda value: "Resume" in value.allowed_commands, "hold cleared and job can resume")
+
+
+def recording(fixture):
+    assert fixture.send("StartRecording", "record-mode", "legacy").accepted
+    entered = fixture.await_state(lambda value: value.state == "Recording", "legacy recording ready")
+    assert entered.recording_automatic and not entered.recording_collecting
+    assert not fixture.send("SaveRecording", "empty-save", "mow_keep").accepted
+    assert fixture.send("BeginPolygon", "short-polygon").accepted
+    assert fixture.send("FinishPolygon", "finish-short-polygon").accepted
+    fixture.await_state(lambda value: value.reason_code == "RECORDING_POLYGON_TOO_SHORT"
+                        and not value.recording_collecting, "short polygon stops without a map change")
+    assert fixture.saved_map is None
+    assert fixture.send("BeginPolygon", "begin-polygon").accepted
+    assert not fixture.send("SampleRecording", "auto-sample-rejected").accepted
+    assert fixture.send("DisableAutomaticCollection", "manual-points").accepted
+    for index, (x, y) in enumerate(((0.2, 0.2), (1.0, 0.2), (1.0, 1.0), (0.2, 1.0))):
+        fixture.x, fixture.y = x, y
+        time.sleep(0.09)
+        assert fixture.send("SampleRecording", f"sample-{index}").accepted
+    assert fixture.send("FinishPolygon", "finish-polygon").accepted
+    fixture.await_state(lambda value: not value.recording_collecting, "finish closes only the polygon")
+    assert fixture.saved_map is None
+    assert fixture.send("SaveRecording", "save-polygon", "navigation_keep").accepted
+    saved = fixture.await_state(lambda value: value.reason_code == "RECORDING_SAVED", "explicit map save")
+    assert saved.state == "Recording" and not saved.recording_collecting
+    assert json.loads(fixture.saved_map[1])["areas"][-1]["properties"]["type"] == "nav"
+
+    assert fixture.send("BeginPolygon", "second-draft").accepted
+    assert fixture.send("EnableAutomaticCollection", "automatic-points").accepted
+    assert fixture.send("DiscardRecordingDraft", "discard-draft").accepted
+    discarded = fixture.await_state(lambda value: value.reason_code == "RECORDING_DRAFT_DISCARDED", "draft discarded")
+    assert discarded.state == "Recording" and not discarded.recording_collecting
+    assert fixture.send("DiscardRecording", "exit-mode").accepted
+
+
+def legacy_marker(fixture, executable, chart, directory):
+    fixture.x, fixture.y = 0.55, 0.0
+    for name, digest, expected in (("reset", "", "Ready"), ("uncertain", "legacy-digest", "Paused")):
+        path = directory / name
+        marker = path.with_suffix(".legacy.json")
+        marker.write_text(json.dumps(dict(format=1, verified=False, job_id="", area_index=0, path_index=0,
+                                          progress_index=0, angle_increment_sum=37.0, plan_digest=digest)))
+        prior = fixture.state.session_id
+        with mission(executable, chart, path):
+            state = fixture.await_state(lambda value: value.session_id != prior and value.state == expected,
+                                        f"legacy {name} checkpoint is {expected.lower()}")
+            assert bool(state.job_id) == bool(digest)
+            assert math.isclose(state.angle_offset_radians, math.radians(37.0))
+
+
+def main():
+    executable, chart = map(Path, sys.argv[1:])
+    rclpy.init()
+    fixture = ParityFixture()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(fixture)
+    worker = threading.Thread(target=executor.spin)
+    firmware = threading.Thread(target=fixture.run_plant)
+    worker.start()
+    firmware.start()
+    try:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with mission(executable, chart, directory / "parity"):
+                recovery(fixture)
+                recording(fixture)
+            legacy_marker(fixture, executable, chart, directory)
+    finally:
+        fixture.finish_plant.set()
+        firmware.join(timeout=3)
+        executor.shutdown()
+        worker.join(timeout=5)
+        fixture.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

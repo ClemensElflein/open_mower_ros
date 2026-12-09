@@ -168,6 +168,7 @@ def test_interrupted_legacy_job_is_kept_for_explicit_restart(tmp_path):
     saved = json.loads(marker.read_text())
     assert saved["verified"] is False and saved["job_id"] == job.job_id
     assert saved["area_index"] == 0 and saved["path_index"] == 1 and saved["progress_index"] == 7
+    assert saved["plan_digest"] == job.currentMowingPlanDigest
     assert import_checkpoint(tmp_path) == marker and bag.read_bytes() == original
 
 

@@ -22,6 +22,7 @@ from nav2_msgs.action import (
     BackUp, ComputePathThroughPoses, ComputePathToPose, DockRobot, DriveOnHeading,
     FollowPath, NavigateToPose, UndockRobot,
 )
+from nav2_msgs.msg import Costmap
 from nav2_msgs.srv import ManageLifecycleNodes
 from nav_msgs.msg import Odometry, Path
 from openmower_interfaces.action import PlanCoverage
@@ -61,6 +62,7 @@ class Plant(Node):
         self.linear_response = self.angular_response = 1.0
         self.command = None
         self.command_time = 0.0
+        self.recovery_commands = 0
         self.last = time.monotonic()
         self.dynamic_tf = TransformBroadcaster(self)
         self.static_tf = StaticTransformBroadcaster(self)
@@ -68,11 +70,16 @@ class Plant(Node):
         self.odom = self.create_publisher(Odometry, 'odom', 10)
         self.hardware = self.create_publisher(HardwareStatus, 'hardware/status', 10)
         self.create_subscription(TwistStamped, 'cmd_vel', self.velocity, 10)
+        self.create_subscription(TwistStamped, 'cmd_vel_recovery', self.recovery_velocity, 10)
         self.create_timer(0.02, self.step)
 
     def velocity(self, message):
         self.command = message.twist
         self.command_time = time.monotonic()
+
+    def recovery_velocity(self, message):
+        self.recovery_commands += 1
+        self.velocity(message)
 
     def transform(self, parent, child, x, y, yaw):
         transform = TransformStamped()
@@ -184,7 +191,10 @@ def assert_costmaps(node, namespace, footprint, padding, inflation):
         shape, pad, plugins, global_frame, base_frame, rolling_window, radius = configured.values
         assert json.loads(shape.string_value) == footprint, (path, shape)
         assert math.isclose(pad.double_value, padding[index]), (path, pad)
-        assert list(plugins.string_array_value) == ['static_layer', 'inflation_layer'], (path, plugins)
+        expected_plugins = ['static_layer', 'inflation_layer']
+        if name == 'global_costmap':
+            expected_plugins.insert(1, 'outline_approach')
+        assert list(plugins.string_array_value) == expected_plugins, (path, plugins)
         assert global_frame.string_value == frame and base_frame.string_value == 'base_link', path
         assert rolling_window.bool_value == rolling, path
         assert math.isclose(radius.double_value, inflation[index]), (path, radius)
@@ -234,6 +244,66 @@ def verify_namespaced_costmaps(node):
         assert_costmaps(node, namespace, footprint, padding, inflation)
         assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
             command=ManageLifecycleNodes.Request.CLEANUP)).success
+
+
+def spin_until(node, predicate, description, seconds=4):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, description
+        rclpy.spin_once(node, timeout_sec=0.05)
+
+
+def verify_outline_and_recovery(node):
+    cells = []
+    applied = []
+    subscription = node.create_subscription(Costmap, 'global_costmap/costmap_raw', cells.append, 1)
+    acknowledged = node.create_subscription(PoseStamped, 'mission/outline_approach_applied', applied.append, 1)
+    publisher = node.create_publisher(PoseStamped, 'mission/outline_approach', 1)
+
+    def cost_at(x, y):
+        costmap = cells[-1]
+        metadata = costmap.metadata
+        column = int((x - metadata.origin.position.x) / metadata.resolution)
+        row = int((y - metadata.origin.position.y) / metadata.resolution)
+        return costmap.data[row * metadata.size_x + column]
+
+    spin_until(node, lambda: cells and publisher.get_subscription_count(), 'costmap and outline layer available')
+    assert cost_at(4.65, 7.0) == 0
+    heartbeat = node.create_timer(0.10, lambda: publisher.publish(node.pose(4.0, 7.0)))
+    spin_until(node, lambda: applied and cost_at(4.65, 7.0) == 254, 'temporary outline cost and acknowledgment')
+    assert cost_at(4.0, 7.0) < 253 and cost_at(3.35, 7.0) == 0, 'target and entry remain clear'
+    node.destroy_timer(heartbeat)
+    spin_until(node, lambda: cost_at(4.65, 7.0) == 0, 'old outline cost expired after lost publisher')
+    node.destroy_subscription(subscription)
+    node.destroy_subscription(acknowledged)
+    node.destroy_publisher(publisher)
+
+    start = node.x
+    backward = BackUp.Goal(speed=0.08)
+    backward.target.x = -0.18
+    backward.time_allowance.sec = 5
+    node.action(BackUp, 'backup', backward)
+    assert node.x < start - 0.15 and node.recovery_commands > 0
+    forward = DriveOnHeading.Goal(speed=0.08)
+    forward.target.x = 0.18
+    forward.time_allowance.sec = 5
+    node.action(DriveOnHeading, 'drive_on_heading', forward)
+    assert abs(node.x - start) < 0.05
+
+    node.x, node.y = 6.60, 5.0
+    first = time.monotonic()
+    spin_until(node, lambda: time.monotonic() - first > 0.35, 'updated pose beside the real obstacle')
+    try:
+        node.action(DriveOnHeading, 'drive_on_heading', forward)
+    except RuntimeError as error:
+        assert f'error_code={DriveOnHeading.Result.COLLISION_AHEAD}' in str(error), error
+    else:
+        raise AssertionError('The real Nav2 footprint drove through the obstacle')
+    assert node.x < 6.72
+    node.x, node.y = start, 2.0
+    first = time.monotonic()
+    spin_until(node, lambda: time.monotonic() - first > 0.35, 'restore open test pose')
+    print('Verified temporary costmap overlay, leased recovery velocity and real footprint collision rejection', flush=True)
 
 
 def smoke(node, provider, coverage_only=False):
@@ -307,6 +377,7 @@ def smoke(node, provider, coverage_only=False):
             client.destroy()
     print(f'Discovered all {len(NAVIGATION_ACTIONS)} Nav2 action servers', flush=True)
     assert_costmaps(node, '', STOCK_FOOTPRINT, (0.01, 0.01), (0.55, 0.60))
+    verify_outline_and_recovery(node)
     verify_transit_progress(node)
 
     node.action(NavigateToPose, 'navigate_to_pose', NavigateToPose.Goal(pose=node.pose(3.0, 2.0)))

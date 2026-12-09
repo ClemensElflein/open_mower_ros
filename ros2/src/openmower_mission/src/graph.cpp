@@ -133,7 +133,6 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
   }
   machine_ = std::make_shared<yasmin::StateMachine>(required(*root, "name"), yasmin::Outcomes{"Shutdown"});
   std::set<std::string> registered;
-  std::size_t controller_states = 0;
   for (auto* element = root->FirstChildElement("State"); element; element = element->NextSiblingElement("State")) {
     const auto id = required(*element, "name");
     const auto type = required(*element, "class");
@@ -169,7 +168,6 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
 
     yasmin::State::SharedPtr behavior;
     if (state) {
-      ++controller_states;
       behavior = std::make_shared<MissionState>(connected);
     } else {
       if (std::ranges::find(passive_plugins, type) == passive_plugins.end()) {
@@ -186,7 +184,15 @@ Graph::Graph(const std::filesystem::path& file, State initial, const std::vector
     }
     machine_->add_state(id, std::move(behavior), edges);
   }
-  if (controller_states != states.size()) throw std::runtime_error("Incomplete mission chart");
+  for (const auto state : states) {
+    if (!is_recovery_state(state) && !registered.contains(std::string(name(state)))) {
+      throw std::runtime_error("Incomplete mission chart");
+    }
+  }
+  if (registered.contains(std::string(name(State::RecoveryBackup))) !=
+      registered.contains(std::string(name(State::RecoveryForward)))) {
+    throw std::runtime_error("An approach recovery chart must define both manoeuvre states");
+  }
 
   // Check initial reachability and every target independently of restoring
   // directly into a paused job or a latched trip.

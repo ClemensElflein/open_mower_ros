@@ -18,14 +18,12 @@ bool bounded_double(const rclcpp::Parameter& value, double minimum, double maxim
 
 }  // namespace
 
-void MissionNode::initialize_coverage_tuning() {
+void MissionNode::initialize_live_tuning() {
   tune_validation_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& updates) {
     rcl_interfaces::msg::SetParametersResult result;
-    if ((state_ != State::Ready && state_ != State::Docked) || !checkpoint_.job_id.empty() ||
-        !checkpoint_.pending_action.empty() || !recovery_action_.empty() || goal_ || recording_pending_ || test_) {
-      result.reason = "Mission must be idle with no active or recoverable mowing job before applying coverage settings.";
-      return result;
-    }
+    const bool may_tune_coverage = (state_ == State::Ready || state_ == State::Docked) && checkpoint_.job_id.empty() &&
+                                   checkpoint_.pending_action.empty() && recovery_action_.empty() && !goal_ &&
+                                   !recording_pending_ && !test_;
 
     auto outlines = static_cast<std::int64_t>(coverage_settings_.outline_count);
     auto overlap = static_cast<std::int64_t>(coverage_settings_.outline_overlap_count);
@@ -37,19 +35,39 @@ void MissionNode::initialize_coverage_tuning() {
         return result;
       }
       bool valid = false;
+      bool coverage = false;
       if (name == "outline_count" || name == "outline_overlap_count") {
+        coverage = true;
         if (value.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
           const auto count = value.as_int();
-          valid = count >= 0 && count <= 32;
+          valid = count >= 0 && count <= 255;
           (name == "outline_count" ? outlines : overlap) = count;
         }
       } else if (name == "outline_offset") {
-        valid = bounded_double(value, 0.0, 100.0);
+        coverage = true;
+        valid = bounded_double(value, -1.0, 100.0);
       } else if (name == "mow_angle_degrees" || name == "mow_angle_increment_degrees") {
+        coverage = true;
         valid = bounded_double(value, -360.0, 360.0);
+      } else if (name == "manual_pause_mowing" || name == "add_fake_obstacle" ||
+                 name == "randomize_mow_motor_direction") {
+        valid = value.get_type() == rclcpp::ParameterType::PARAMETER_BOOL;
+      } else if (name == "gps_timeout") {
+        valid = bounded_double(value, 0.0, 60.0);
+      } else if (name == "max_position_accuracy") {
+        valid = bounded_double(value, 0.01, 1.0);
+      } else if (name == "docking_extra_time") {
+        valid = bounded_double(value, 0.0, 1.0);
+      } else if (name == "max_first_point_attempts") {
+        valid =
+            value.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER && value.as_int() >= 1 && value.as_int() <= 10;
+      }
+      if (coverage && !may_tune_coverage) {
+        result.reason = "Mission must be idle with no active or recoverable job before applying coverage settings.";
+        return result;
       }
       if (!valid) {
-        result.reason = "A setting is outside the live coverage allowlist or its supported range.";
+        result.reason = "A setting is outside the live mission allowlist or its supported range.";
         return result;
       }
     }
@@ -65,6 +83,7 @@ void MissionNode::initialize_coverage_tuning() {
   // stores the parameters. Mission commands and parameter services share the
   // node's default mutually exclusive callback group.
   tune_commit_ = add_post_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& updates) {
+    bool safety_setting_changed = false;
     for (const auto& value : updates) {
       const auto& name = value.get_name();
       if (name == "outline_count") {
@@ -77,8 +96,27 @@ void MissionNode::initialize_coverage_tuning() {
         coverage_settings_.angle = value.as_double() * radians_per_degree;
       } else if (name == "mow_angle_increment_degrees") {
         mow_angle_increment_ = value.as_double() * radians_per_degree;
+      } else if (name == "manual_pause_mowing") {
+        manual_pause_mowing_ = value.as_bool();
+        safety_setting_changed = true;
+      } else if (name == "gps_timeout") {
+        gps_timeout_ = value.as_double();
+      } else if (name == "max_position_accuracy") {
+        max_position_accuracy_ = value.as_double();
+        safety_setting_changed = true;
+      } else if (name == "docking_extra_time") {
+        docking_extra_time_ = value.as_double();
+      } else if (name == "randomize_mow_motor_direction") {
+        // Direction can change only when authorizing a new job or manual run.
+        randomize_mow_motor_direction_ = value.as_bool();
+      } else if (name == "add_fake_obstacle") {
+        add_fake_obstacle_ = value.as_bool();
+      } else if (name == "max_first_point_attempts") {
+        max_first_point_attempts_ = static_cast<unsigned>(value.as_int());
       }
     }
+    if (safety_setting_changed) publish_outputs();
+    publish_state();
   });
 }
 
