@@ -12,6 +12,7 @@ from launch.actions import (
     RegisterEventHandler,
 )
 from launch.event_handlers import OnProcessIO
+from launch.logging import get_logger
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -25,6 +26,7 @@ from openmower_bringup.configuration import (
 )
 from openmower_bringup.bridge_log import BridgeLog
 from openmower_bringup.runtime import runtime
+from openmower_bringup.sound_sync import sound_parameters
 
 
 def share(package):
@@ -135,6 +137,13 @@ def start(context):
             node("openmower_coverage", "coverage_server", params["coverage"]),
         ]
     )
+    try:
+        sound = sound_parameters(cfg, config_path, data, share("openmower_bringup"), params["mower_comms"])
+    except ConfigError as error:
+        get_logger("openmower_bringup.sound").warning(str(error))
+    else:
+        if sound is not None:
+            actions.append(node("openmower_bringup", "sound_sync", sound))
     if option("start_mission") == "true":
         actions.extend([
             node("openmower_teleop", "teleop_node", params["teleop"]),

@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+from openmower_bringup.sound_sync import main
+
+if __name__ == "__main__":
+    main()

@@ -63,6 +63,19 @@ _register("HARDWARE_STATUS_STALE HARDWARE_STATUS_UNKNOWN HARDWARE_SESSION_CHANGE
 _register("HARDWARE_UNCOMMISSIONED", "operator", "The installation has not passed hardware commissioning.",
           "drive and blade", "Complete the hardware verification with the blade isolated.",
           "The commissioned board reports ready.")
+_register("SOUND_SYNC_FAILED SOUND_SYNC_BUSY SOUND_STATUS_STALE", "operator",
+          "V2 sound synchronization could not be confirmed.", "announcements",
+          "Check the local sound supervisor journal, soundctl installation and FileService availability.",
+          "The sound supervisor reports a completed synchronization.")
+_register("SOUND_DEVICE_UNREACHABLE", "operator", "The configured V2 SoundService is unavailable.",
+          "announcements", "Check the V2 sound hardware and the dedicated firmware link.",
+          "The firmware advertises SoundService and the synchronization completes.")
+_register("SOUND_CLIPS_UNAVAILABLE", "operator", "Some configured V2 announcements are missing or stale.",
+          "announcements", "Check the local sound supervisor journal and supply matching local recordings.",
+          "The required recordings are present during a completed synchronization.")
+_register("SOUND_VOLUME_UNCONFIRMED", "operator", "The configured V2 master volume could not be sent.",
+          "announcements", "Check the firmware link and SoundService after its definitions restart.",
+          "The firmware receives the configured volume.")
 _register("NTRIP_CORRECTIONS_UNAVAILABLE", "operator",
           "The correction connection is unavailable even if the GNSS receiver still reports fixes.",
           "precise position", "Check the configured NTRIP connection and mountpoint.",

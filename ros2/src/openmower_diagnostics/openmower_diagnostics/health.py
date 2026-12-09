@@ -95,6 +95,30 @@ def native_health(data_dir, include_journal=False):
     return max(reports, key=lambda report: report['at'], default=None)
 
 
+def sound_health(root, config, now):
+    hardware = config.get('hardware', {})
+    profile = hardware.get('profile') if isinstance(hardware, dict) else None
+    if profile != 'v2' and (profile != 'simulation' or hardware.get('simulation_firmware', 'v2') != 'v2'):
+        return None
+    sound = config
+    for key in ('parameters', 'll', 'services', 'sound'):
+        sound = sound.get(key, {}) if isinstance(sound, dict) else {}
+    if not isinstance(sound, dict) or sound.get('enabled') is not True:
+        return None
+    try:
+        record = parse_json(read_limited(root / 'run/sound-health.json', 2048))
+        if (isinstance(record, dict) and record.get('schema') == 1 and record.get('source') == 'sound_sync'
+                and type(record.get('at')) in (int, float) and 0 <= now - record['at'] <= NATIVE_MAX_AGE
+                and type(record.get('missing')) is int and 0 <= record['missing'] <= 9999
+                and record.get('code') in ('WAITING', 'SYNCING', 'READY', 'SOUND_SYNC_FAILED',
+                                           'SOUND_SYNC_BUSY', 'SOUND_DEVICE_UNREACHABLE',
+                                           'SOUND_CLIPS_UNAVAILABLE', 'SOUND_VOLUME_UNCONFIRMED')):
+            return record
+    except (OSError, ValueError, OverflowError, RecursionError):
+        pass
+    return {'at': now, 'code': 'SOUND_STATUS_STALE', 'missing': 0}
+
+
 def _paths(config):
     hardware = config.get('hardware', {})
     ll = config.get('parameters', {}).get('ll', {})
@@ -292,6 +316,11 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         add('GATEWAY_STATUS_STALE', 'gateway', safe_observations['gateway']['at'])
     elif gateway.get('local_connected') is False:
         add('BROKER_UNAVAILABLE', 'gateway', safe_observations['gateway']['at'])
+    sound = sound_health(root, config, now)
+    if sound:
+        add(sound['code'], 'sound_sync', sound['at'], missing_clips=sound['missing'])
+        if sound['missing']:
+            add('SOUND_CLIPS_UNAVAILABLE', 'sound_sync', sound['at'], missing_clips=sound['missing'])
     return {'schema': 1, 'catalog_version': CATALOG_VERSION,
             'first_failure': next(iter(faults), None), 'faults': list(faults.values()),
             'last_seen': now, 'observations': safe_observations,

@@ -6,8 +6,10 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import time
 
 import pytest
+import yaml
 
 from openmower_diagnostics.catalog import FAULTS
 from openmower_diagnostics.cli import main
@@ -276,3 +278,29 @@ def test_receiver_retention_and_deduplication(report, tmp_path):
     os.utime(path, (expired, expired))
     vault.expire()
     assert not path.exists()
+
+
+def test_v2_sound_health_is_local_and_profile_scoped(tmp_path):
+    config = tmp_path / "mower.yaml"
+    data = tmp_path / "data"
+    run = data / "run"
+    run.mkdir(parents=True)
+    enabled = {
+        "hardware": {"profile": "v2"},
+        "parameters": {"ll": {"services": {"sound": {"enabled": True}}}},
+    }
+    config.write_text(yaml.safe_dump(enabled))
+    now = time.time()
+    sound = run / "sound-health.json"
+    assert "SOUND_STATUS_STALE" in {fault["code"] for fault in assess(config, data, now=now)["faults"]}
+    sound.write_bytes(json_bytes({
+        "schema": 1, "source": "sound_sync", "at": now, "code": "SOUND_VOLUME_UNCONFIRMED", "missing": 2,
+    }))
+    status = assess(config, data, now=now)
+    faults = {fault["code"]: fault for fault in status["faults"] if fault["source"] == "sound_sync"}
+    assert set(faults) == {"SOUND_VOLUME_UNCONFIRMED", "SOUND_CLIPS_UNAVAILABLE"}
+    assert faults["SOUND_CLIPS_UNAVAILABLE"]["observed"] == {"missing_clips": 2}
+    assert status["first_failure"] != "SOUND_CLIPS_UNAVAILABLE"
+    enabled["hardware"]["profile"] = "v1"
+    config.write_text(yaml.safe_dump(enabled))
+    assert not any(fault["source"] == "sound_sync" for fault in assess(config, data, now=now)["faults"])
