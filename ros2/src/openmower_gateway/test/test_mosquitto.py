@@ -256,6 +256,13 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                        for row in json.loads(msg.payload))
 
         message(owner, 'actions/json', has_start)
+        # The bundled Flutter app compares enabled > 0 and sensor flags == 1.
+        enabled_integer = b'\x10enabled\x00\x01\x00\x00\x00'
+        actions = message(local, 'actions/bson', lambda msg: enabled_integer in msg.payload)
+        assert b'\x08enabled\x00' not in actions.payload
+        sensor_infos = message(local, 'sensor_infos/bson').payload
+        for flag in (b'has_min_max', b'has_critical_low', b'has_critical_high'):
+            assert b'\x10' + flag + b'\x00' in sensor_infos
         message(owner, 'map/json', lambda msg: bool(msg.payload))
         late = Mqtt(owner_port, 'garden/')
         try:

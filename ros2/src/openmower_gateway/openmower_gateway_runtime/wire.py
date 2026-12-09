@@ -57,6 +57,11 @@ def cstring(value):
     return value.encode().replace(b'\x00', b'') + b'\x00'
 
 
+def legacy_flag_rows(rows, *flags):
+    """The ROS 1 bridge encoded these ROS bool fields as BSON integers."""
+    return [{**row, **{name: int(row[name]) for name in flags}} for row in rows]
+
+
 def bson(document):
     """Encode the JSON value types used in legacy messages."""
     fields = bytearray()

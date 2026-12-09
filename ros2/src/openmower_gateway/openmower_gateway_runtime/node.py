@@ -34,7 +34,8 @@ from .rpc import Rpc
 from .simulation import Simulation
 from .transport import Broker, RemoteSocket
 from .wire import (
-    ACTIONS, ACTION_BY_ID, LEGACY_STATE, RpcError, action_enabled, bson, decode, encode, legacy_map, teleop,
+    ACTIONS, ACTION_BY_ID, LEGACY_STATE, RpcError, action_enabled, bson, decode, encode,
+    legacy_flag_rows, legacy_map, teleop,
 )
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -479,7 +480,8 @@ class Gateway(Node):
                             'lower_critical_value': 0, 'has_critical_high': False,
                             'upper_critical_value': 0})
         self.publish_json('sensor_infos/json', sensors, retained=True)
-        self.legacy_bson('sensor_infos', sensors, retained=True)
+        legacy_sensors = legacy_flag_rows(sensors, 'has_min_max', 'has_critical_low', 'has_critical_high')
+        self.legacy_bson('sensor_infos', legacy_sensors, retained=True)
 
     def sensor(self, name, value):
         if isinstance(value, str) or math.isfinite(value):
@@ -584,7 +586,7 @@ class Gateway(Node):
         actions = [{'action_id': action.id, 'action_name': action.label,
                     'enabled': action_enabled(action, mission)} for action in ACTIONS]
         self.publish('actions/json', encode(actions), retained=True, local_only=True)
-        self.legacy_bson('actions', actions, retained=True)
+        self.legacy_bson('actions', legacy_flag_rows(actions, 'enabled'), retained=True)
         if len(self.brokers) > 1:
             owner_actions = ([{**action, 'enabled': False} for action in actions]
                              if self.brokers[1].read_only else actions)
