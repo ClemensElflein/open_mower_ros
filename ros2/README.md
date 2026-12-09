@@ -107,6 +107,8 @@ Imported hardware starts uncommissioned. Measure the chassis polygon in meters a
 
 On V1, a fixed RTK position can arrive before the mower knows which way it faces. Heading can come from an aligned, confirmed dock or from motion measured by the receiver and wheel encoders. When using the receiver's course, localization also checks the gyro and the receiver's heading accuracy. If these observations expire, `openmower doctor` reports `HEADING_UNCONFIRMED`. Check the dock alignment, GNSS reception and encoder direction before resuming.
 
+Select `UBX` or `NMEA` with `parameters.ll.services.gps.protocol` in the central YAML. The V1 bridge reads the receiver's serial data directly. On V2 the board decodes the sentences and reports each current observation over xbot. Holding the same coordinates while parked is normal. If an older V2 board keeps reporting RTK fixed after the receiver has lost its fix, check the installed firmware revision and the upstream report. That board behavior makes a repeated old observation indistinguishable from a genuine stationary fix on the host. [V2 firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96)
+
 The xbot reference estimator is the default. CI also runs `robot_localization` on the same synthetic sensor stream. Its comparison with the reference is saved in `artifacts/localization/errors.json`.
 
 | Package | Operator or developer entry point |
