@@ -23,7 +23,7 @@ ROBOT = "YardForce-V4"
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
-def run(fixture, comms, release, artifacts, *, major=True):
+def run(fixture, comms, release, artifacts, *, major=True, supported=True):
     work = Path(tempfile.mkdtemp(prefix=f"{release}-", dir=artifacts))
     malformed = work / "malformed"
     voltage_missing = work / "voltage-missing"
@@ -61,10 +61,23 @@ def run(fixture, comms, release, artifacts, *, major=True):
             return None
 
         await_wire(lambda: f"Configured robot {ROBOT}" in fixture_log.read_text())
-        if not major:
-            await_wire(lambda: status and status[-1].fault_code == "XBOT_FIRMWARE_PENDING" and observed_firmware())
-            assert observed_firmware() == ("v2", "unknown"), observed_firmware()
-            assert not any(row.online or row.drive_ready for row in status), status[-1]
+        if not major or not supported:
+            reported_version = release if major else "unknown"
+            await_wire(lambda: status and status[-1].fault_code == "XBOT_FIRMWARE_PENDING" and twists
+                       and observed_firmware() == ("v2", reported_version))
+            for sequence in range(10):
+                request = ActuatorCommand(session_id=status[-1].session_id, sequence=sequence + 1,
+                                          enable_drive=True, enable_blade=True)
+                request.header.stamp = node.get_clock().now().to_msg()
+                request.twist.linear.x = 0.125
+                command.publish(request)
+                end = time.monotonic() + 0.06
+                while time.monotonic() < end:
+                    rclpy.spin_once(node, timeout_sec=0.02)
+            assert not any(row.online or row.drive_ready or row.blade_feedback_valid for row in status), status[-1]
+            assert all(row.twist.linear.x == 0.0 for row in twists)
+            assert "Mower duty " not in fixture_log.read_text()
+            print(f"{release}: motion stayed inhibited with firmware report {reported_version}", flush=True)
             return
 
         await_wire(lambda: status and status[-1].online and status[-1].drive_ready and status[-1].blade_feedback_valid
@@ -139,6 +152,7 @@ def main():
         for release in ("v1.4.0", "v1.4.1", "v1.4.2", "v1.4.3", "v1.5.0"):
             run(options.v15 if release == "v1.5.0" else options.v14, options.comms, release, options.artifacts)
         run(options.v14, options.comms, "v1.4.0", options.artifacts, major=False)
+        run(options.v14, options.comms, "v1.4.4", options.artifacts, supported=False)
     finally:
         rclpy.try_shutdown()
 
