@@ -117,6 +117,7 @@ struct Conditions {
   bool blade_feedback{false};
   bool mower_enabled{false};
   bool has_job{false};
+  bool job_area_current{false};
   bool resumable{false};
   bool has_segment{false};
   bool goal_idle{true};

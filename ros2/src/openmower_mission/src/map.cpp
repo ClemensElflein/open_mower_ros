@@ -68,11 +68,12 @@ Map::Map(std::string revision, const std::string& data, double approach_distance
   }
 
   const auto& stations = data_.at("docking_stations");
-  if (stations.empty()) return;
-  const auto selected = data_.value("selected_dock_id", std::string());
-  const auto found = selected.empty() ? stations.begin()
-                                      : std::find_if(stations.begin(), stations.end(),
-                                                     [&](const Json& station) { return station.at("id") == selected; });
+  const auto selected = data_.find("selected_dock_id");
+  const bool use_first = selected == data_.end() || selected->is_null();
+  if (stations.empty() && use_first) return;
+  const auto found = use_first ? stations.begin()
+                               : std::find_if(stations.begin(), stations.end(),
+                                              [&](const Json& station) { return station.at("id") == *selected; });
   if (found == stations.end()) throw std::invalid_argument("Selected dock does not exist");
 
   const auto heading = finite_number(found->at("heading"));

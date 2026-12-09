@@ -64,6 +64,7 @@ std::string message_for(std::string_view code) {
   if (code == "PREVIOUS_GOAL_NOT_IDLE") return "Wait for the previous action to stop.";
   if (code == "LOCALIZATION_NOT_READY") return "Wait for a usable pose and heading.";
   if (code == "NO_MOWING_AREA") return "Record an active mowing area.";
+  if (code == "JOB_AREA_UNAVAILABLE") return "Restore the job's map and active area, or explicitly restart an area.";
   if (code == "NAVIGATION_NOT_READY") return "Wait for Nav2 to finish activating its managed nodes.";
   if (code == "NO_DOCK") return "Record a docking station and its approach.";
   if (code == "MANUAL_INPUT_REQUIRED") return "Hold a fresh manual drive input before starting the blade.";
@@ -497,18 +498,21 @@ Conditions MissionNode::conditions() const {
   c.heading_ready =
       location && pose_fresh() && (localization_->heading_valid || (c.dock_contact && localization_->dock_pose_valid));
   c.odometry_ready = location && localization_->odometry_valid && pose_fresh();
-  const bool map_fresh = Clock::now() - map_observed_ <= 5s;
+  const bool map_fresh = map_observed_ != Clock::time_point{} && Clock::now() - map_observed_ <= 5s;
   c.has_dock = map_fresh && map_.dock().has_value();
   c.has_area = map_fresh && !map_.areas().empty();
   c.mower_enabled = get_parameter("enable_mower").as_bool();
   c.blade_feedback = hardware && fresh(hardware_->header.stamp, hardware_received_, 0.5) &&
                      hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm);
   c.has_job = !checkpoint_.job_id.empty();
+  c.job_area_current = map_fresh && !checkpoint_.map_revision.empty() &&
+                       checkpoint_.map_revision == map_.revision() &&
+                       std::ranges::find(map_.areas(), checkpoint_.area_id) != map_.areas().end();
   c.resumable = !restart_required_ && (checkpoint_.map_revision.empty() || checkpoint_.map_revision == map_.revision());
   c.has_segment = !checkpoint_.digest.empty() && checkpoint_.segment < segments_.size();
   c.goal_idle = !goal_ && recovery_action_.empty();
   c.return_pending = auto_return_;
-  c.writing = ack_pending_ || ack_confirm_after_ || recording_pending_;
+  c.writing = ack_pending_ || ack_confirm_after_ || recording_pending_ || pending_skip_.has_value();
   c.storage_ok = storage_ok_;
   c.rain_hold = rain_hold_;
   c.power_hold = hardware && (hardware_->battery_low || hardware_->motor_hot);
@@ -836,15 +840,17 @@ void MissionNode::request_map() {
   if (map_request_id_ || current - last_map_request_ < 1s || !map_client_->service_is_ready()) return;
   last_map_request_ = current;
   const auto sent = map_client_->async_send_request(
-      std::make_shared<GetMap::Request>(), [this](rclcpp::Client<GetMap>::SharedFuture future) {
+      std::make_shared<GetMap::Request>(), [this, current](rclcpp::Client<GetMap>::SharedFuture future) {
         map_request_id_.reset();
         try {
           const auto response = future.get();
           if (!response->success) {
+            map_observed_ = {};
             if (is_job_state(state_) || is_dock_state(state_)) pause("MAP_UNAVAILABLE", response->reason);
             return;
           }
           map_observed_ = Clock::now();
+          map_observed_request_ = current;
           if (response->revision == map_.revision()) return;
           const auto previous = map_.revision();
           map_ = Map(response->revision, response->map_json, dock_approach_distance_);
@@ -854,6 +860,7 @@ void MissionNode::request_map() {
           }
         } catch (const std::exception& error) {
           map_ = Map();
+          map_observed_ = {};
           pause("MAP_INVALID", error.what());
         }
       });

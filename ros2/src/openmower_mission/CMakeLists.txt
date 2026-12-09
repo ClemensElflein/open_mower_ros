@@ -64,6 +64,15 @@ if(BUILD_TESTING)
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=67")
+  add_executable(mission_map_dock_test test/map_dock_test.cpp src/map.cpp)
+  target_include_directories(mission_map_dock_test PRIVATE include)
+  target_link_libraries(mission_map_dock_test PRIVATE geometry_msgs::geometry_msgs
+    nlohmann_json::nlohmann_json openmower_interfaces::openmower_interfaces)
+  add_test(NAME mission_map_dock_test COMMAND mission_map_dock_test)
+  add_test(NAME mission_skip_map_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/skip_map_test.py" $<TARGET_FILE:mission_node>)
+  set_tests_properties(mission_skip_map_test PROPERTIES TIMEOUT 45 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=87")
 endif()
 
 ament_package()

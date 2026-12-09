@@ -124,6 +124,7 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
       if (!c.has_job || c.test || !(is_job_state(state) || state == State::Paused)) {
         return "NO_ACTIVE_MOWING_JOB";
       }
+      if (!c.job_area_current) return "JOB_AREA_UNAVAILABLE";
       if (command == Command::SkipSegment && !c.has_segment) return "NO_ACTIVE_SEGMENT";
       if (state == State::Paused && !c.goal_idle) return "PREVIOUS_GOAL_NOT_IDLE";
       return c.storage_ok ? "" : "CHECKPOINT_UNAVAILABLE";

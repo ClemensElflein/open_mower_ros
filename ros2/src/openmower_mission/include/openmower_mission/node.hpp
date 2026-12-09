@@ -72,6 +72,11 @@ class MissionNode final : public rclcpp::Node {
     bool reached_contact{false};
   };
 
+  struct PendingSkip {
+    bool area;
+    Clock::time_point check_map_after{};
+  };
+
   struct Recording {
     Json map;
     std::string revision;
@@ -127,6 +132,7 @@ class MissionNode final : public rclcpp::Node {
   nav_msgs::msg::Path dock_path() const;
   nav_msgs::msg::Path undock_path();
   void skip(bool area);
+  void finish_pending_skip(Clock::time_point current);
   void finish_segment();
   void dock_failed(const std::string& detail);
   void verify_progress(const Follow::Feedback& feedback);
@@ -153,6 +159,7 @@ class MissionNode final : public rclcpp::Node {
   Clock::time_point navigation_requested_{};
   Clock::time_point action_wait_since_{};
   Clock::time_point map_observed_{};
+  Clock::time_point map_observed_request_{};
   Clock::time_point last_dock_reference_{};
   Clock::time_point ack_deadline_{};
   Clock::time_point dry_after_{};
@@ -246,6 +253,7 @@ class MissionNode final : public rclcpp::Node {
   std::optional<geometry_msgs::msg::Pose> undock_start_;
   std::optional<geometry_msgs::msg::Pose> undock_end_;
   std::optional<Recording> recording_;
+  std::optional<PendingSkip> pending_skip_;
   std::optional<Hardware> hardware_;
   std::optional<Localization> localization_;
   std::optional<Pose> pose_;

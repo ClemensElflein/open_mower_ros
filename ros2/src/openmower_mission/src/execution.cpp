@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <iterator>
 #include <numbers>
 #include <random>
 #include <set>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <type_traits>
+#include <utility>
 
 #include "openmower_mission/node.hpp"
 #include "openmower_mission/undock.hpp"
@@ -147,6 +149,7 @@ void MissionNode::tick() {
     pause("TRACKING_EVIDENCE_STALE", "Cutting stopped because path feedback was no longer fresh.");
   }
 
+  finish_pending_skip(current);
   tick_schedule();
   if (state_ != State::Emergency) tick_run();
 
@@ -969,33 +972,70 @@ void MissionNode::finish_segment() {
 }
 
 void MissionNode::skip(bool area) {
+  if (!conditions().job_area_current) throw std::invalid_argument("The saved job area is no longer available.");
   publish_outputs(true);
   cancel_goal();
-  const auto reason = area ? "AREA_SKIPPED" : "SEGMENT_SKIPPED";
-  transition_to(State::Paused, reason, "Deliberate skip recorded separately from verified mowing.");
-  checkpoint_.skipped = true;
-  checkpoint_.confirmed = 0;
-  if (!area && ++checkpoint_.segment < segments_.size()) {
-    checkpoint_.segment_id = segments_[checkpoint_.segment].id;
-    checkpoint_.sample_id = segments_[checkpoint_.segment].sample_ids.front();
-  } else {
-    auto active = std::ranges::find(map_.areas(), checkpoint_.area_id);
-    reset_plan(checkpoint_);
-    if (active == map_.areas().end() || ++active == map_.areas().end()) {
-      checkpoint_.job_id.clear();
-      checkpoint_.area_id.clear();
-      checkpoint_.map_revision.clear();
-      checkpoint_.skipped = false;
-      resume_after_charge_ = auto_armed_ = false;
-    } else {
-      checkpoint_.area_id = *active;
-    }
-    segments_.clear();
+  pending_skip_ = PendingSkip{area};
+  transition_to(State::Paused, "SKIP_REQUESTED", "Verifying the stopped action and the saved map before skipping.");
+}
+
+void MissionNode::finish_pending_skip(Clock::time_point current) {
+  if (!pending_skip_) return;
+  if (state_ != State::Paused || !storage_ok_) {
+    pending_skip_.reset();
+    return;
   }
-  if (!persist())
+  if (goal_ || !recovery_action_.empty()) return;
+  auto& pending = *pending_skip_;
+  if (pending.check_map_after == Clock::time_point{}) {
+    pending.check_map_after = Clock::now();
+    return;
+  }
+  // The map response must belong to a read issued after the owned action stopped.
+  const bool checked = map_observed_ != Clock::time_point{} && map_observed_request_ >= pending.check_map_after;
+  if (!checked && current - pending.check_map_after < 5s) return;
+  const bool area = pending.area;
+  pending_skip_.reset();
+  if (!checked || !conditions().job_area_current) {
+    transition_to(State::Paused, "JOB_AREA_UNAVAILABLE", "The skip was not applied. The job and progress were preserved.");
+    return;
+  }
+
+  auto candidate = checkpoint_;
+  candidate.skipped = true;
+  candidate.confirmed = 0;
+  const bool next_segment = !area && ++candidate.segment < segments_.size();
+  std::string completed_job;
+  if (next_segment) {
+    candidate.segment_id = segments_[candidate.segment].id;
+    candidate.sample_id = segments_[candidate.segment].sample_ids.front();
+  } else {
+    const auto active = std::ranges::find(map_.areas(), candidate.area_id);
+    const auto next = std::next(active);
+    reset_plan(candidate);
+    if (next == map_.areas().end()) {
+      completed_job = candidate.job_id;
+      candidate.job_id.clear();
+      candidate.area_id.clear();
+      candidate.map_revision.clear();
+      candidate.skipped = false;
+    } else {
+      candidate.area_id = *next;
+    }
+  }
+  auto previous = std::exchange(checkpoint_, std::move(candidate));
+  if (!persist()) {
+    checkpoint_ = std::move(previous);
     pause("CHECKPOINT_UNAVAILABLE", "Could not durably record the skip.");
-  else
-    publish_state();
+    return;
+  }
+  if (!completed_job.empty()) resume_after_charge_ = auto_armed_ = false;
+  if (!next_segment) {
+    segments_.clear();
+    publish_plan({});
+  }
+  transition_to(State::Paused, area ? "AREA_SKIPPED" : "SEGMENT_SKIPPED",
+                "Deliberate skip recorded separately from verified mowing.", completed_job);
 }
 
 }  // namespace openmower_mission
