@@ -67,7 +67,7 @@ class Diagnostics(Node):
         code = safe_code(value)
         if code == 'COMPONENT_ERROR' and value != self.unknown_codes.get(source):
             self.unknown_codes[source] = value
-            self.get_logger().warn(f'{source}: COMPONENT_ERROR from local status code {value[:128]!r}')
+            self.get_logger().warning(f'{source}: COMPONENT_ERROR from local status code {value[:128]!r}')
         return code
 
     def hardware(self, message):

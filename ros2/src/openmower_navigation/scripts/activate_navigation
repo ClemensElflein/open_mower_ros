@@ -61,7 +61,7 @@ class Activation(Node):
                 rclpy.spin_until_future_complete(self, probe, timeout_sec=1.0)
                 if not probe.done():
                     client.remove_pending_request(probe)
-                    self.get_logger().warn(
+                    self.get_logger().warning(
                         f"Waiting for a lifecycle response from {name}.", throttle_duration_sec=5
                     )
                     break

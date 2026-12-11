@@ -49,6 +49,15 @@ def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
         assert statuses[-1]['motor_stop'] == 'unconfirmed'
         assert {'HEADING_UNCONFIRMED', 'BROKER_UNAVAILABLE', 'EMERGENCY_ACKNOWLEDGEMENT_REQUIRED'}.issubset(
             {event['code'] for event in statuses[-1]['faults']})
+        for observed, expected in (('UNRECOGNIZED_SENSOR_REASON', 'COMPONENT_ERROR'),
+                                   ('POSITION_UNAVAILABLE', 'POSITION_UNAVAILABLE')):
+            localization.publish(LocalizationStatus(fault_code=observed))
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                executor.spin_once(timeout_sec=0.1)
+                if statuses[-1]['observations']['localization']['code'] == expected:
+                    break
+            assert statuses[-1]['observations']['localization']['code'] == expected
         assert (tmp_path / 'run/diagnostics.json').exists()
         assert not (tmp_path / 'run/telemetry-pending').exists()
     finally:
