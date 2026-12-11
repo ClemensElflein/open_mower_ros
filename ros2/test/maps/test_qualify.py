@@ -3,10 +3,14 @@
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import OccupancyGrid, Path
+from nav_msgs.msg import OccupancyGrid, Path as RosPath
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import CoverageSegment
 import pytest
@@ -27,6 +31,28 @@ def test_discovery_uses_named_map_folders_and_ignores_non_maps(tmp_path):
     for relative in ('first/map.json', 'second/map.json', 'unrelated/custom.json', 'map.json'):
         (tmp_path / relative).write_text('{}')
     assert discover_maps(tmp_path) == [tmp_path / 'first/map.json', tmp_path / 'second/map.json']
+
+
+def test_repeated_corpus_qualification_releases_its_ros_actions(tmp_path):
+    maps = tmp_path / 'maps'
+    output = tmp_path / 'results'
+    qualifier = Path(__file__).with_name('qualify.py')
+    for name in ('first', 'second'):
+        shutil.copytree(qualifier.parent / 'ros1-starter', maps / name)
+    result = subprocess.run(
+        [sys.executable, str(qualifier), '--maps', str(maps), '--artifacts', str(output)],
+        env={**os.environ, 'ROS_DOMAIN_ID': '73', 'ROS_AUTOMATIC_DISCOVERY_RANGE': 'LOCALHOST'},
+        capture_output=True, text=True, timeout=60,
+    )
+    logs = result.stdout + result.stderr
+    assert result.returncode == 0, logs
+    assert 'Failed to remove timer jump callback' not in logs, logs
+    plans = []
+    for name in ('first', 'second'):
+        report = json.loads((output / name / 'coverage-plan.json').read_bytes())
+        assert not report['errors']
+        plans.append([area['plan_id'] for area in report['areas'] if area['outcome'] == 'planned'])
+    assert len(plans[0]) == 6 and plans[0] == plans[1]
 
 
 def test_unencodable_input_keeps_reports_for_every_map(tmp_path, monkeypatch):
@@ -73,7 +99,7 @@ def test_coverage_floor_rejects_a_shortened_plan_that_passes_clearance():
         pose.pose.position.x, pose.pose.position.y = x, 1.0
     result = PlanCoverage.Result(
         provider='slic3r', provider_version='test', plan_id='plan:shortened',
-        segments=[CoverageSegment(kind=CoverageSegment.CUT, path=Path(poses=poses))],
+        segments=[CoverageSegment(kind=CoverageSegment.CUT, path=RosPath(poses=poses))],
     )
     goal = PlanCoverage.Goal(clearance_radius=0.38, tracking_margin=0.13, cut_width=0.22)
     _, swath, _ = measure_plan(result, lawn, lawn, goal)

@@ -114,7 +114,7 @@ def planning_session(path, settings):
     service_executor = MultiThreadedExecutor(num_threads=4)
     executor = SingleThreadedExecutor()
     servers = []
-    observer = None
+    observer = planner = None
     worker = None
     try:
         for create in (MapServer, lambda: CoverageServer('slic3r'), CoverageServer):
@@ -125,9 +125,12 @@ def planning_session(path, settings):
         worker.start()
         observer = Node('saved_map_qualification')
         executor.add_node(observer)
-        yield observer, executor
+        planner = ActionClient(observer, PlanCoverage, 'coverage/plan')
+        yield observer, executor, planner
     finally:
         executor.shutdown()
+        if planner is not None:
+            planner.destroy()
         if observer is not None:
             observer.destroy_node()
         stopped = service_executor.shutdown(timeout_sec=PLAN_TIMEOUT_S + 1.0, wait_for_threads=False)
@@ -137,6 +140,12 @@ def planning_session(path, settings):
             rclpy.try_shutdown()
             raise RuntimeError('Saved-map ROS executor did not stop')
         for server in reversed(servers):
+            # Node.destroy_node() does not dispose action waitables. Their
+            # goal-expiry timers must be destroyed before the node's clock.
+            if isinstance(server, CoverageServer):
+                server.server.destroy()
+                if hasattr(server, 'remote'):
+                    server.remote.destroy()
             server.destroy_node()
         rclpy.try_shutdown()
 
@@ -361,13 +370,12 @@ def qualify_map(path, field, report, paths, raster_plot):
             zone.buffer(-setback, quad_segs=32).buffer(blade_radius, quad_segs=32).intersection(zone)
             for zone in cut_zones.values()
         ]).area
-        with planning_session(copy, settings) as (observer, executor):
+        with planning_session(copy, settings) as (observer, executor, planner):
             snapshots = {}
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             for name, kind in (('map', OccupancyGrid), ('map/json', String), ('map/selected_dock', PoseStamped)):
                 observer.create_subscription(kind, name, lambda message, name=name: snapshots.update({name: message}), latched)
             service = observer.create_client(GetMap, 'map/get')
-            planner = ActionClient(observer, PlanCoverage, 'coverage/plan')
             if not service.wait_for_service(timeout_sec=5.0) or not planner.wait_for_server(timeout_sec=5.0):
                 raise TimeoutError('Saved-map service or Slic3r broker unavailable')
             answer = wait(executor, service.call_async(GetMap.Request()), deadline, 'Saved-map read timed out')
