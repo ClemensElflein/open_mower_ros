@@ -239,6 +239,9 @@ def invalid_planner(case, work):
         scenario.launch('mower', launch_command(case, work))
         scenario.wait(lambda: exit_codes(work).get('activate_navigation') == 1
                       and exit_codes(work).get('navigation_host') == 0, 'isolated Nav2 exit', 25)
+        log = (work / 'mower.log').read_text()
+        assert "Parameter 'GridBased.plugin' selects unregistered global planner 'mower_test::InvalidPlanner'." in log
+        assert '[global_costmap.global_costmap]: Configuring' not in log
         scenario.wait(lambda: scenario.hardware and scenario.hardware.online and scenario.state
                       and diagnostics and scenario.broker_connected, 'live mower services after Nav2 exit')
         if scenario.state.state == 'Emergency':

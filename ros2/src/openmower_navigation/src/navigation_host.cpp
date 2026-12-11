@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <exception>
 #include <memory>
 #include <pthread.h>
@@ -17,6 +18,7 @@
 #include "opennav_docking/docking_server.hpp"
 #include "rclcpp/parameter_client.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcpputils/join.hpp"
 #include "rcpputils/scope_exit.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
@@ -24,6 +26,34 @@ namespace
 {
 using namespace std::chrono_literals;
 using Manage = nav2_msgs::srv::ManageLifecycleNodes;
+
+class PlannerServer : public nav2_planner::PlannerServer
+{
+protected:
+  nav2::CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override
+  {
+    // Nav2 starts the costmap executor before loading planners. A failed configuration
+    // can cancel that executor before it enters spin(), leaving cleanup stuck on join().
+    try {
+      nav2_planner::ParameterHandler parameters(shared_from_this(), get_logger());
+      const auto & config = *parameters.getParams();
+      for (std::size_t i = 0; i < config.planner_ids.size(); ++i) {
+        const auto & type = config.planner_types[i];
+        if (!gp_loader_.isClassAvailable(type)) {
+          RCLCPP_FATAL(get_logger(),
+            "Parameter '%s.plugin' selects unregistered global planner '%s'. Available plugins: %s.",
+            config.planner_ids[i].c_str(), type.c_str(),
+            rcpputils::join(gp_loader_.getDeclaredClasses(), ", ").c_str());
+          return nav2::CallbackReturn::FAILURE;
+        }
+      }
+    } catch (const std::exception & error) {
+      RCLCPP_FATAL(get_logger(), "Invalid global planner parameters: %s", error.what());
+      return nav2::CallbackReturn::FAILURE;
+    }
+    return nav2_planner::PlannerServer::on_configure(state);
+  }
+};
 
 void stop_navigation()
 {
@@ -70,7 +100,7 @@ void stop_navigation()
 
 int serve_navigation(const sigset_t & signals)
 {
-  const auto planner = std::make_shared<nav2_planner::PlannerServer>();
+  const auto planner = std::make_shared<PlannerServer>();
   const auto controller = std::make_shared<nav2_controller::ControllerServer>();
   const auto behavior = std::make_shared<behavior_server::BehaviorServer>(
     rclcpp::NodeOptions().arguments({"--ros-args", "-r", "cmd_vel:=cmd_vel_recovery"}));
