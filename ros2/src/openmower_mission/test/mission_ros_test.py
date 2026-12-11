@@ -356,9 +356,10 @@ class Fixture(Node):
 
     def await_state(self, predicate, description, timeout=15):
         try:
-            return until(lambda: predicate(self.state) and self.state, description, timeout)
+            return until(lambda: predicate(state := self.state) and state, description, timeout)
         except AssertionError as error:
-            recent = [(event.state, event.reason_code, event.detail) for event in self.events[-10:]]
+            recent = [(event.revision, event.state, event.substate, event.reason_code, event.request_id, event.detail)
+                      for event in self.events[-10:]]
             raise AssertionError(f"{error}. Recent events {recent}; current {self.state}") from error
 
 
