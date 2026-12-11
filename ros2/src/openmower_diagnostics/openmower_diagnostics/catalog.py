@@ -108,6 +108,22 @@ _register("HEADING_UNCONFIRMED LOCALIZATION_NOT_READY UNDOCK_LOCALIZATION_TIMEOU
           "waiting", "The mower has no verified heading yet.", "autonomous travel",
           "Check GNSS reception and the approved dock alignment or heading calibration.",
           "Localization reports a valid heading.")
+_register("HEADING_MOTION_STALE", "operator",
+          "A gap in rotation feedback interrupted the verified heading.", "autonomous travel",
+          "Check that the wheel and IMU timestamps are fresh and advancing.",
+          "Continuous rotation feedback supports an approved dock alignment or heading calibration.")
+_register("HEADING_MOTION_UNAVAILABLE", "operator",
+          "Unavailable wheel yaw interrupted the verified heading.", "autonomous travel",
+          "Check measured wheel yaw and the commissioned wheel calibration.",
+          "Usable wheel yaw supports an approved dock alignment or heading calibration.")
+_register("HEADING_MOTION_DISAGREEMENT", "operator",
+          "Disagreement between the wheel and IMU measurements interrupted the verified heading.", "autonomous travel",
+          "Check wheel traction and the configured wheel and IMU calibration.",
+          "Consistent rotation feedback supports an approved dock alignment or heading calibration.")
+_register("HEADING_CONFIDENCE_EXHAUSTED", "waiting",
+          "The heading uncertainty exceeds the limit for autonomous travel.", "autonomous travel",
+          "Check GNSS reception and the approved dock alignment or heading calibration.",
+          "Localization reports a heading with sufficient confidence.")
 _register("LOCAL_ODOMETRY_STALE TRACKING_EVIDENCE_STALE TRACKING_EVIDENCE_INVALID TRACKING_FRAME_UNAVAILABLE "
           "TRACKING_CONTINUITY_LOST TRACKING_START_UNVERIFIED",
           "operator", "The mower cannot verify its motion from fresh localization evidence.", "autonomous travel",

@@ -138,6 +138,7 @@ def test_catalog_is_actionable():
     'MANUAL_MOWING_HOLD', 'ALIGNMENT_BLADE_NOT_STOPPED', 'RECOVERY_MOTION_FAILED',
     'RECORDING_POLYGON_TOO_SHORT', 'GPS_TIMEOUT', 'BLADE_REST_UNCONFIRMED',
     'BLADE_DIRECTION_WAIT_TIMEOUT', 'HARDWARE_BLADE_TIMING_UNVERIFIED', 'HARDWARE_BLADE_DUTY_ZERO',
+    'HEADING_MOTION_STALE', 'HEADING_MOTION_UNAVAILABLE', 'HEADING_MOTION_DISAGREEMENT', 'HEADING_CONFIDENCE_EXHAUSTED',
 ])
 def test_reported_faults_have_local_help_without_widening_telemetry(code):
     assert safe_code(code) == code
@@ -250,12 +251,17 @@ def test_run_uses_fresh_job_map_and_actual_plan(tmp_path, mower_map):
     now[0] = 3
     run.blade(True, 2800.0)
     run.mission(SECRET, 'Cutting', False)
+    run.faults(['HEADING_MOTION_STALE'])
     run.pose(456797, 5432103, 0, [1, 0])
     now[0] = 4
+    run.faults(['HEADING_CONFIDENCE_EXHAUSTED'])
     outgoing = run.mission('', 'Ready', False)
     assert outgoing is not None
     assert len(outgoing['plan']) == 1
     assert outgoing['events'][1]['state'] == 'measured_moving'
+    assert [event for event in outgoing['events'] if event['type'] == 'fault'] == [
+        {'type': 'fault', 'code': 'HEADING_UNCONFIRMED', 'elapsed_s': 3},
+    ]
     assert SECRET not in json.dumps(outgoing)
 
 

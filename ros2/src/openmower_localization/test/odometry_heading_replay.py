@@ -57,8 +57,9 @@ def main():
 
     def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False,
              dock_variance=None, fix=True, absolute=False, repeated_fix=None,
-             repeated_wheel=None, repeated_gyro=None, complete=None):
+             repeated_wheel=None, repeated_gyro=None, complete=None, wheel_delay=0.012, previous_wheel=None):
         nonlocal x, y, yaw, fix_position
+        start = node.get_clock().now()
         last = time.monotonic()
         stop = last + duration
         first = len(status)
@@ -73,8 +74,10 @@ def main():
             y += speed * math.sin(yaw) * dt
 
             encoder = TwistStamped()
-            encoder.header.stamp = repeated_wheel or (stamp - Duration(seconds=0.012)).to_msg()
-            encoder.twist.linear.x, encoder.twist.angular.z = speed, wheel
+            capture = stamp - Duration(seconds=wheel_delay)
+            encoder.header.stamp = repeated_wheel or capture.to_msg()
+            encoder.twist.linear.x = speed
+            encoder.twist.angular.z = previous_wheel if previous_wheel is not None and capture < start else wheel
             wheels.publish(encoder)
             imu = Imu()
             imu.header.stamp = repeated_gyro or stamp.to_msg()
@@ -159,12 +162,14 @@ def main():
         assert emit(0.6)[-1].heading_valid
 
         old = node.get_clock().now().to_msg()
-        assert not emit(0.40, repeated_wheel=old, gyro=0.4, turn=0.4)[-1].heading_valid
+        frozen_wheel = emit(0.40, repeated_wheel=old, gyro=0.4, turn=0.4)[-1]
+        assert frozen_wheel.position_valid and not frozen_wheel.heading_valid
         assert not emit(0.5)[-1].heading_valid, "Resumed stationary packets restored an interrupted heading"
         recover_heading(-0.34, "Supported reverse baseline did not restore yaw")
 
         old = node.get_clock().now().to_msg()
-        assert not emit(0.40, repeated_gyro=old, wheel=0.4, turn=0.4)[-1].heading_valid
+        frozen_gyro = emit(0.40, repeated_gyro=old, wheel=0.4, turn=0.4)[-1]
+        assert frozen_gyro.position_valid and not frozen_gyro.heading_valid
         assert not emit(0.5)[-1].heading_valid, "Resumed gyro after unobserved rotation restored yaw"
         recover_heading(0.34, "Supported forward baseline did not restore yaw")
 
@@ -192,6 +197,33 @@ def main():
         resumed = emit(0.55)[-1]
         assert resumed.position_valid and not resumed.heading_valid, "Restored wheel rate revived an old heading"
         recover_heading(0.34, "Restored wheel rate did not qualify a new motion baseline")
+
+        # A quarter-radian anchor leaves 0.05 rad of the heading budget. During
+        # this turn the valid, delayed encoder data trails the current gyro
+        # angle by about 0.064 rad. This difference is motion between epochs.
+        delay = 0.08
+        assert emit(0.5, contact=True, dock_variance=0.0625, wheel_delay=delay)[-1].dock_pose_valid
+        steady_from = node.get_clock().now() + Duration(seconds=0.30)
+        turning = emit(0.75, turn=0.8, gyro=0.8, wheel=0.8, wheel_delay=delay, previous_wheel=0.0)
+        steady_turn = [row for row in turning if Time.from_msg(row.header.stamp) >= steady_from]
+        assert steady_turn and all(row.heading_valid for row in steady_turn), "Wheel latency spent verified turning yaw"
+        check_yaw()
+
+        # Start the rate change just after a status so the next status sees
+        # fresh wheel samples that still describe the earlier turn rate.
+        first = len(status)
+        emit(2 * STATUS_PERIOD, turn=0.8, gyro=0.8, wheel=0.8, wheel_delay=delay,
+             complete=lambda: len(status) > first)
+        pending = emit(0.12, turn=3.0, gyro=3.0, wheel=3.0, wheel_delay=0.12, previous_wheel=0.8)
+        assert any(row.position_valid and row.odometry_valid and not row.heading_valid
+                   and row.fault_code == "HEADING_CONFIDENCE_EXHAUSTED" for row in pending), (
+            "Unbracketed and uncorroborated rotation qualified heading"
+        )
+
+        assert frozen_wheel.fault_code == frozen_gyro.fault_code == "HEADING_MOTION_STALE"
+        assert disputed.fault_code == "HEADING_MOTION_DISAGREEMENT"
+        assert uncertain.fault_code == "HEADING_CONFIDENCE_EXHAUSTED"
+        assert unknown_rate.fault_code == "HEADING_MOTION_UNAVAILABLE"
     finally:
         if estimator.poll() is None:
             os.killpg(estimator.pid, signal.SIGINT)

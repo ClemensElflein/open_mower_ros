@@ -167,7 +167,7 @@ class ReferenceNode : public rclcpp::Node {
         if (!std::isfinite(angular) || std::abs(angular) > 12.0) {
           // A board with unknown wheel yaw units can still report measured forward speed.
           heading_wheels_.clear();
-          tracked_heading_.reset();
+          lose_tracked_heading("HEADING_MOTION_UNAVAILABLE");
           baseline_.reset();
           dock_aligned_ = false;
         } else {
@@ -359,12 +359,22 @@ class ReferenceNode : public rclcpp::Node {
            std::chrono::duration<double>(after.received - before.received).count() <= window;
   }
 
+  void lose_tracked_heading(const char* fault) {
+    tracked_heading_.reset();
+    last_heading_fault_ = fault;
+  }
+
   void anchor_heading(double yaw, double variance, const Sample& sample) {
     if (!fresh(sample, heading_window()) || !wheel_yaw_available(sample.stamp) || !std::isfinite(variance) ||
         variance <= 0 || variance >= max_heading_uncertainty * max_heading_uncertainty) return;
     heading_seeded_ = true;
     tracked_heading_ = TrackedHeading{sample, yaw, std::sqrt(variance)};
+    last_heading_fault_ = "HEADING_UNCONFIRMED";
     update_tracked_heading();
+  }
+
+  static double gyro_error_rate(double gyro) {
+    return gyro_residual_bias + gyro_scale_uncertainty * std::abs(gyro);
   }
 
   void update_tracked_heading() {
@@ -377,7 +387,7 @@ class ReferenceNode : public rclcpp::Node {
       if (sample.stamp > wheel_.stamp) break;  // wait for the wheel observation bracketing the gyro
       const auto wheel = motion_at(heading_wheels_, sample.stamp, window);
       if (!wheel || !continuous(track.through, sample, window)) {
-        tracked_heading_.reset();
+        lose_tracked_heading("HEADING_MOTION_STALE");
         return;
       }
       const double dt = sample.stamp - track.through.stamp;
@@ -391,17 +401,41 @@ class ReferenceNode : public rclcpp::Node {
       const double disagreement =
           std::max(0.0, std::abs(track.average_gyro - track.average_wheel) - wheel_slip_allowance * shared_rate);
       if (disagreement > max_unmatched_yaw_rate) {
-        tracked_heading_.reset();
+        lose_tracked_heading("HEADING_MOTION_DISAGREEMENT");
         return;
       }
       track.yaw += gyro.value * dt;
       // Allow for residual bias, scale error and the observed disagreement.
       // Treat the error as accumulating coherently, including at a standstill.
-      track.uncertainty += (gyro_residual_bias + gyro_scale_uncertainty * std::abs(gyro.value) + disagreement) * dt;
+      track.uncertainty += (gyro_error_rate(gyro.value) + disagreement) * dt;
       track.through = sample;
     }
-    if (!fresh(track.through, window) || !fresh(wheel_, window) || !fresh(imu_, window) ||
-        track.uncertainty >= max_heading_uncertainty) tracked_heading_.reset();
+    if (!fresh(track.through, window) || !fresh(wheel_, window) || !fresh(imu_, window))
+      lose_tracked_heading("HEADING_MOTION_STALE");
+    else if (track.uncertainty >= max_heading_uncertainty)
+      lose_tracked_heading("HEADING_CONFIDENCE_EXHAUSTED");
+  }
+
+  const char* tracked_heading_fault() {
+    if (!tracked_heading_) return last_heading_fault_;
+    const auto& track = *tracked_heading_;
+    auto through = track.through;
+    auto yaw = track.yaw;
+    auto uncertainty = track.uncertainty;
+    // The EKF has already integrated gyro samples still waiting for a later
+    // wheel sample. Compare the headings at the same epoch. Until the wheel
+    // bracket arrives, charge the full mismatch to the latest wheel rate.
+    for (const auto& gyro : heading_gyros_) {
+      if (gyro.observation.stamp <= through.stamp) continue;
+      if (!continuous(through, gyro.observation, heading_window()) || heading_wheels_.empty())
+        return "HEADING_MOTION_STALE";
+      const auto dt = gyro.observation.stamp - through.stamp;
+      yaw += gyro.value * dt;
+      uncertainty += (gyro_error_rate(gyro.value) + std::abs(gyro.value - heading_wheels_.back().value)) * dt;
+      through = gyro.observation;
+    }
+    const auto residual = std::abs(std::remainder(filter_.getState().theta() - yaw, 2 * pi));
+    return uncertainty + residual < max_heading_uncertainty ? nullptr : "HEADING_CONFIDENCE_EXHAUSTED";
   }
   void update_course() {
     if (!course_) return;
@@ -607,16 +641,14 @@ class ReferenceNode : public rclcpp::Node {
     status.dock_pose_valid = dock_aligned_ && contact_ && fresh(hardware_, max_age_) && status.odometry_valid;
     status.position_valid =
         gps_enabled_ && fix_good_ && fresh(fix_, max_age_) && fresh(wheel_, max_age_) && fresh(imu_, max_age_);
-    const bool tracked = tracked_heading_ &&
-        tracked_heading_->uncertainty + std::abs(std::remainder(filter_.getState().theta() - tracked_heading_->yaw,
-                                                               2 * pi)) < max_heading_uncertainty;
+    const auto heading_fault = tracked_heading_fault();
     status.heading_valid = status.dock_pose_valid ||
-        (status.position_valid && (tracked || fresh(absolute_heading_, heading_age_)));
+        (status.position_valid && (!heading_fault || fresh(absolute_heading_, heading_age_)));
     status.position_accuracy = gps_enabled_ && fix_good_ && fresh(fix_, max_age_) ? position_accuracy_ : -1.0;
     if (!status.position_valid)
       status.fault_code = "POSITION_UNAVAILABLE";
     else if (!status.heading_valid)
-      status.fault_code = "HEADING_UNCONFIRMED";
+      status.fault_code = heading_fault;
     status_pub_->publish(status);
   }
 
@@ -636,6 +668,7 @@ class ReferenceNode : public rclcpp::Node {
   double signed_distance_{};
   MotionHistory heading_wheels_, heading_gyros_;
   std::optional<TrackedHeading> tracked_heading_;
+  const char* last_heading_fault_ = "HEADING_UNCONFIRMED";
   double position_accuracy_{NAN};
   MotionHistory course_wheels_, course_gyros_;
   std::string course_fix_frame_;

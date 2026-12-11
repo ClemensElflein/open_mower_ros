@@ -10,6 +10,10 @@ from .local import parse_json, read_limited
 START_STATES = {'Undocking', 'Acquire', 'Planning'}
 END_STATES = {'Docked', 'Ready', 'Emergency'}
 COLLECTION_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
+LOCAL_HEADING_CODES = frozenset({
+    'HEADING_MOTION_STALE', 'HEADING_MOTION_UNAVAILABLE', 'HEADING_MOTION_DISAGREEMENT',
+    'HEADING_CONFIDENCE_EXHAUSTED',
+})
 
 
 class RunCapture:
@@ -129,7 +133,8 @@ class RunCapture:
 
     def faults(self, codes):
         if self.job is not None:
-            allowed = LOG_CODES.intersection(codes)
+            allowed = LOG_CODES.intersection('HEADING_UNCONFIRMED' if code in LOCAL_HEADING_CODES else code
+                                             for code in codes)
             for code in sorted(allowed - self.last_faults):
                 self._event('fault', code=code)
             self.last_faults = allowed
