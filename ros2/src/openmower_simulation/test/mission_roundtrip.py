@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -31,11 +32,13 @@ from openmower_interfaces.msg import (
     ActuatorCommand, GnssCourse, GnssHeading, HardwareStatus, HardwareTelemetry, LocalizationStatus, MissionState,
 )
 from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
+from report_mission import write_mission_report
 from swept_footprint import verify_outlines, verify_travel
 
 
 MEASURED_GNSS_HEADING = "/localization/comparison/gnss_heading"
 ACCEPTED_GNSS_HEADING = "/localization/comparison/accepted_gnss_heading"
+FILL_MINIMUM_COVERAGE_PERCENT = 95.0
 
 
 def area(name, kind, xmin, ymin, xmax, ymax):
@@ -47,7 +50,7 @@ def area(name, kind, xmin, ymin, xmax, ymax):
     }
 
 
-def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
+def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="UBX"):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
@@ -87,6 +90,13 @@ def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
             {"x": -2.0, "y": -1.5}, {"x": -1.4, "y": -1.15},
         ]
         field["areas"][1] = area("access", "nav", -4.8, -2.0, 0.7, 3.4)
+    if multi_pass:
+        field["areas"][0] = area("cut", "mow", -3.0, -1.4, -0.4, 0.65)
+        field["areas"][1] = area("access", "nav", -3.6, -2.0, 0.7, 1.4)
+        # Five parallel passes cross this marked interior. It is defined by the
+        # fixture so a shortened plan cannot shrink the coverage denominator.
+        target = {"bounds_m": [-2.25, -0.75, -1.15, 0.0], "minimum_coverage_percent": FILL_MINIMUM_COVERAGE_PERCENT}
+        (work / "coverage-target.json").write_text(json.dumps(target) + "\n")
     (data / "map.json").write_text(json.dumps(field))
     return source, data
 
@@ -195,12 +205,13 @@ def nmea_heading_evidence(bag, firmware, resumed_session, job_id):
 
 
 class Scenario:
-    def __init__(self, work, firmware, bridge, backend, outlines=False, gps_protocol="UBX"):
+    def __init__(self, work, firmware, bridge, backend, outlines=False, gps_protocol="UBX", multi_pass=False):
         self.work = work
         self.firmware = firmware
         self.bridge = bridge
         self.backend = backend
         self.outlines = outlines
+        self.multi_pass = multi_pass
         self.gps_protocol = gps_protocol
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
@@ -390,7 +401,8 @@ class Scenario:
                   and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
 
     def run(self):
-        source, data = prepare(self.work, self.firmware, outlines=self.outlines, gps_protocol=self.gps_protocol)
+        source, data = prepare(self.work, self.firmware, outlines=self.outlines, multi_pass=self.multi_pass,
+                               gps_protocol=self.gps_protocol)
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder = self.launch(
@@ -408,7 +420,7 @@ class Scenario:
                 "-b",
                 "16777216",
                 "--max-bag-files",
-                "3",
+                "6" if self.outlines or self.multi_pass else "3",
                 "--include-hidden-topics",
                 "--topics",
                 "/mission/state",
@@ -545,7 +557,7 @@ class Scenario:
             return any(t.reason_code == "JOB_VERIFIED_COMPLETE" and t.job_id == saved.job_id
                        for t in self.transitions)
 
-        self.wait(completed, "verified whole job", 400 if self.outlines else 120)
+        self.wait(completed, "verified whole job", 400 if self.outlines or self.multi_pass else 120)
         self.wait(
             lambda: self.state.state == "Docked"
             and self.hardware.dock_contact
@@ -570,12 +582,14 @@ class Scenario:
         metrics["gps_protocol"] = self.gps_protocol
         metrics["qualified_gnss_positions"] = self.fixed_positions
         metrics["receiver_direction_observations"] = self.receiver_directions
+        assert self.active_plan and self.active_plan["plan_id"] == saved.plan_id
+        planned = {i for i, segment in enumerate(self.active_plan["segments"]) if segment["kind"] == "cut"}
+        verified = {t.segment_index for t in self.transitions
+                    if t.reason_code == "SEGMENT_CUT" and (t.job_id, t.plan_id) == (saved.job_id, saved.plan_id)}
+        assert planned and planned == verified, (planned, verified)
+        if self.multi_pass:
+            assert len(verified) >= 5, f"Expected five cutting passes, verified {len(verified)}"
         if self.outlines:
-            assert self.active_plan and self.active_plan["plan_id"] == saved.plan_id
-            planned = {i for i, segment in enumerate(self.active_plan["segments"]) if segment["kind"] == "cut"}
-            verified = {t.segment_index for t in self.transitions
-                        if t.reason_code == "SEGMENT_CUT" and t.job_id == saved.job_id}
-            assert planned == verified, (planned, verified)
             metrics.update(verify_outlines(self.physical_trace, field))
         self.check_simulator_controls()
         self.stop(recorder)
@@ -601,20 +615,55 @@ def main():
     parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
     parser.add_argument("--gps-protocol", choices=("UBX", "NMEA"), default="UBX",
                         help="Receiver protocol in the central mower configuration")
-    parser.add_argument("--outlines", action="store_true", help="Mow both sides of a lawn with an interior exclusion")
+    patterns = parser.add_mutually_exclusive_group()
+    patterns.add_argument("--outlines", action="store_true", help="Mow both sides of a lawn with an interior exclusion")
+    patterns.add_argument("--multi-pass", action="store_true", help="Mow a lawn with a measured five-pass interior")
     args = parser.parse_args()
     args.artifacts.mkdir(parents=True, exist_ok=True)
     rclpy.init()
     work = Path(tempfile.mkdtemp(prefix=f"{args.firmware}-{args.backend}-", dir=args.artifacts))
     print(f"Mission artifacts in {work}", flush=True)
-    scenario = Scenario(work, args.firmware, args.bridge, args.backend, args.outlines, args.gps_protocol)
+    pattern = "Mowing and recovery"
+    if args.outlines:
+        pattern = "Boundary and obstacle outlines"
+    elif args.multi_pass:
+        pattern = "Multi-pass fill"
+    plant = "Gazebo Jetty" if args.backend == "gazebo" else "Fast plant"
+    label = f"{args.firmware.upper()} · {plant} · {args.gps_protocol} · {pattern}"
+    scenario = Scenario(work, args.firmware, args.bridge, args.backend, args.outlines, args.gps_protocol, args.multi_pass)
+    completed = False
     try:
         scenario.run()
+        completed = True
     finally:
         for child in reversed(scenario.children.copy()):
             scenario.stop(child)
         scenario.node.destroy_node()
         rclpy.shutdown()
+        # A partial plot can explain a failed assertion. Keep the original error
+        # when the recorder itself failed or the bag could not be finalized.
+        try:
+            outcome = "Mission completed" if completed else "Incomplete run"
+            report = write_mission_report(work, scenario=label, outcome=outcome)
+        except Exception as error:
+            if completed:
+                raise
+            print(f"Could not render the incomplete mission in {work}: {error}", file=sys.stderr)
+
+    assert report["evidence_status"] == "complete", (
+        f"Incomplete measurement of this mowing run: {report['evidence_notes']}. See {work / 'mowing-coverage.json'}")
+    assert report["planned_cut_area_m2"] and report["observed_cut_area_m2"], (
+        f"Missing the accepted plan or measured cut swath in {work / 'mowing-coverage.json'}")
+    if args.multi_pass:
+        # With the 22 cm deck and 18 cm spacing, missing one pass leaves more
+        # than 5% of the fixed test interior untouched.
+        area = report["target_area_m2"]
+        assert area is not None and math.isclose(area, 0.825), f"The fixed 0.825 m² target changed to {area}"
+        coverage = report["target_cut_percent"]
+        assert coverage is not None and coverage >= FILL_MINIMUM_COVERAGE_PERCENT, (
+            f"Expected at least {FILL_MINIMUM_COVERAGE_PERCENT:g}% of the marked interior to be cut, "
+            f"measured {coverage}% in {work}")
+    print(f"Driven path and coverage: {work / 'mowing-path.png'}")
 
 
 if __name__ == "__main__":

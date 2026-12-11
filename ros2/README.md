@@ -23,7 +23,7 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
-Set `plant_backend:=gazebo` on the same launch command to use headless Jetty physics. Both backends support `simulation_firmware:=v1` and `simulation_firmware:=v2`. V1 models the board, wheel ESCs and GNSS receiver as serial devices behind the standalone bridge. The V1 receiver emits UBX by default. Set `parameters.ll.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path. V2 speaks the firmware's xbot services. Gazebo supplies chassis pose, wheel motion and charger contact. The default yard includes a dock, lawn and raised bed. The tests compare the swept blade and chassis against saved geometry and exercise forced process death with a recoverable job.
+The default `fast` backend uses a custom differential-drive model. It integrates wheel motion and models the blade, battery, sensors and dock contact. With `plant_backend:=gazebo`, Gazebo Jetty runs the wheels, chassis collisions and charging contact in a 3D yard with a dock and raised bed. Both backends run the production mission, navigation, localization and mower communications. Select `simulation_firmware:=v1` to connect the standalone V1 bridge to emulated serial devices, or `simulation_firmware:=v2` to exercise the firmware’s xbot services. The V1 receiver emits UBX by default. Set `parameters.ll.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path.
 
 The V1 and V2 position-only NMEA missions use a longer lawn to leave room for each profile's GNSS heading baseline after resuming. Each mission checks its recording for a new heading that localization accepted from GNSS displacement, a matching RTK fix and valid undocked localization after explicit `Resume` and before physical dock contact. The mission ends with confirmed charging.
 
@@ -46,6 +46,43 @@ The state message lists the commands the mower can accept and explains rejected 
 The mower saves the job and checks readiness again before moving. If blade feedback expires during that write, the command returns `BLADE_CONFIRMATION_UNAVAILABLE` and the saved job stays Paused. Check the blade feedback in `openmower doctor`. If this recurs with live sensor readings, check storage latency and mission process timing. Once the state lists `Resume`, a new request ID can resume the saved job.
 
 Each full mission test records a bounded MCAP trace. Run `ros2 bag info <mission-trace-directory>` to inspect it. Use the replay command below to see positions and mission transitions.
+
+### Watch the live Gazebo yard
+
+This command starts the mower and opens Gazebo in a sourced ROS 2 workspace with a graphical display.
+
+```sh
+ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=true
+```
+
+The window shows the mower, dock and raised bed. Closing it leaves the simulated mower running. To attach a viewer to an existing headless Gazebo run, use `GZ_IP=127.0.0.1 gz sim -g` in the same container and Gazebo partition.
+
+On Linux with X11 or XWayland, use this version of the Docker shell command above. It passes a display cookie to the container and supports software rendering. Run the same `source /work/build/install/setup.bash` and launch commands inside.
+
+```sh
+xauth_file=$(mktemp)
+xauth nlist "$DISPLAY" | sed 's/^..../ffff/' | xauth -f "$xauth_file" nmerge -
+docker run --rm -it --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e DISPLAY -e XAUTHORITY=/tmp/openmower.xauth -e QT_X11_NO_MITSHM=1 -e LIBGL_ALWAYS_SOFTWARE=1 \
+  -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "$xauth_file:/tmp/openmower.xauth:ro" \
+  -v "$PWD:/repo:ro" -v "$PWD/.ros2-work:/work" openmower-ros2:local bash
+rm -f -- "$xauth_file"
+```
+
+### Inspect the driven paths and mowing coverage
+
+Open the **ROS 2 simulation** GitHub Actions run and select **Download driven paths and measured mowing coverage** in its summary. The small `mowing-paths-<runner>` artifact contains a `mowing-path.png` and `mowing-coverage.json` for each recorded mission. Successful pull requests publish these plots too. Locally, look in the build directory under `artifacts/mission`, `artifacts/mission-outlines` and `artifacts/mission-fill`. [CI workflow](../.github/workflows/ros2-simulation.yaml)
+
+The plot puts the accepted coverage plan beside the path measured by the simulated chassis. It distinguishes travel with a stopped blade, travel at cutting RPM and intervals with unknown feedback. The shaded area uses the configured deck width. Overlapping passes count once. The whole-lawn percentage uses the saved mowable surface with obstacles and holes removed. A second percentage compares the measured cut against the planned swaths. This is a geometric estimate of the cut.
+
+CI checks the swept chassis and blade against the map, verifies completion of the planned cut segments, interrupts and resumes the job, and requires measured charging on return. A separate outline mission follows the lawn and the interior exclusion. The five-pass fill mission must cover at least 95% of a fixed 0.825 m² interior rectangle, independent of the planner’s answer. Each completed plot ends at the verified return to charging, before the fixture exercises its placement controls. Failed runs keep partial observations when available.
+
+To regenerate a plot from a retained test mission, extract its full qualification artifact and run this in the sourced build container. Supply the individual run directory containing `mission-trace`, `mower.yaml` and `data/map.json`.
+
+```sh
+python3 /repo/ros2/src/openmower_simulation/test/report_mission.py /work/path/to/mission-run \
+  --output-dir /work/mowing-report
+```
 
 ## Run the packaged mower
 

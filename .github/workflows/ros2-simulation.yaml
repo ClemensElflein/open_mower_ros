@@ -59,6 +59,22 @@ jobs:
           docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/mower-build:/work" \
             openmower-ros2-ci:local /repo/ros2/tools/test-workspace /work test
+      - name: Upload driven paths and measured coverage
+        id: mowing-plots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mowing-paths-${{ matrix.runner }}
+          retention-days: 30
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/mower-build/artifacts/mission*/**/mowing-path.png
+            ${{ runner.temp }}/mower-build/artifacts/mission*/**/mowing-coverage.json
+      - name: Link the mowing plots in the run summary
+        if: always() && steps.mowing-plots.outputs.artifact-url != ''
+        env:
+          PLOTS_URL: ${{ steps.mowing-plots.outputs.artifact-url }}
+        run: echo "[Download driven paths and measured mowing coverage]($PLOTS_URL)" >> "$GITHUB_STEP_SUMMARY"
       - name: Capture the classic client MQTT wire fixture
         if: matrix.runner == 'ubuntu-24.04'
         run: |

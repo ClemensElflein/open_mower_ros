@@ -90,6 +90,9 @@ done
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
   --outlines --artifacts "$work_dir/artifacts/mission-outlines"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_simulation/test/mission_roundtrip.py" \
+  --multi-pass --artifacts "$work_dir/artifacts/mission-fill"
 export GZ_PARTITION="openmower-clock-$$"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_simulation/test/physics_startup.py" --artifacts "$work_dir/artifacts/physics-startup"
