@@ -57,6 +57,8 @@ ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=
 
 The window shows the mower, dock and raised bed. Closing it leaves the simulated mower running. To attach a viewer to an existing headless Gazebo run, use `GZ_IP=127.0.0.1 gz sim -g` in the same container and Gazebo partition.
 
+![Gazebo yard with the mower beside the charging dock and the raised bed in the foreground](docs/gazebo-yard.png)
+
 On Linux with X11 or XWayland, use this version of the Docker shell command above. It passes a display cookie to the container and supports software rendering. Run the same `source /work/build/install/setup.bash` and launch commands inside.
 
 ```sh
@@ -76,6 +78,8 @@ Open the **ROS 2 simulation** GitHub Actions run and select **Download driven pa
 The plot puts the accepted coverage plan beside the path measured by the simulated chassis. It distinguishes travel with a stopped blade, travel at cutting RPM and intervals with unknown feedback. The shaded area uses the configured deck width. Overlapping passes count once. The whole-lawn percentage uses the saved mowable surface with obstacles and holes removed. A second percentage compares the measured cut against the planned swaths. This is a geometric estimate of the cut.
 
 CI checks the swept chassis and blade against the map, verifies completion of the planned cut segments, interrupts and resumes the job, and requires measured charging on return. A separate outline mission follows the lawn and the interior exclusion. The five-pass fill mission must cover at least 95% of a fixed 0.825 m² interior rectangle, independent of the planner’s answer. Each completed plot ends at the verified return to charging, before the fixture exercises its placement controls. Failed runs keep partial observations when available.
+
+![Five-pass CI run showing the accepted plan beside the driven path, confirmed blade swath and marked interior](docs/mowing-path.png)
 
 To regenerate a plot from a retained test mission, extract its full qualification artifact and run this in the sourced build container. Supply the individual run directory containing `mission-trace`, `mower.yaml` and `data/map.json`.
 
