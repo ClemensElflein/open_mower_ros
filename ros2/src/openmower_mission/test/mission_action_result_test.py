@@ -144,7 +144,8 @@ def start_undock(fixture, checkpoint, *, force_discovery_stop=False):
                             "docked after explicit startup acknowledgement")
         assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
 
-    assert fixture.send("StartMowing", "undock").accepted
+    receipt = fixture.send("StartMowing", "undock")
+    assert receipt.accepted, receipt
     fixture.await_state(lambda value: value.state == "Undocking", "active undock")
     uuid = until(lambda: fixture.undock_id, "exact undock UUID")
     fields = saved_checkpoint(checkpoint)
