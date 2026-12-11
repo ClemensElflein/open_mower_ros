@@ -625,8 +625,7 @@ Conditions MissionNode::conditions() const {
       c.position_ready = std::isfinite(accuracy) && accuracy > 0.0 && accuracy <= max_position_accuracy_;
     }
   }
-  c.heading_ready =
-      location && pose_fresh() && (localization_->heading_valid || (c.dock_contact && localization_->dock_pose_valid));
+  c.heading_ready = location && pose_fresh() && localization_->heading_valid;
   c.odometry_ready = location && localization_->odometry_valid && pose_fresh();
   const bool map_fresh = map_observed_ != Clock::time_point{} && Clock::now() - map_observed_ <= 5s;
   c.map_available = map_fresh && !map_.revision().empty();
@@ -684,8 +683,9 @@ void MissionNode::publish_outputs(bool inhibit) {
     if (wait_for_blade_stop_ && blade_stopped() && blade_off_motion_ready()) wait_for_blade_stop_ = false;
     const bool blade_direction_ok = !wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible);
     const bool local_motion = state_ == State::DockApproach || state_ == State::Undocking;
-    const bool location_ok =
-        local_motion ? c.odometry_ready && !localization_->gnss_enabled : c.position_ready && c.heading_ready;
+    const bool departure_ready = state_ != State::Undocking || redocking_ || undock_motion_permitted_ || c.heading_ready;
+    const bool location_ok = local_motion ? c.odometry_ready && !localization_->gnss_enabled && departure_ready
+                                         : c.position_ready && c.heading_ready;
     const bool manual = state_ == State::Recording && recording_ && !recording_pending_ && recording_->neutral_seen;
     const bool job_held = c.manual_pause && is_job_state(state_) && !test_ && !redocking_;
     const bool contact_fresh =
@@ -747,6 +747,12 @@ void MissionNode::publish_outputs(bool inhibit) {
     }
   }
   actuator_pub_->publish(output);
+  // The initial permit needs heading evidence. After departure begins, the
+  // local trajectory continues when charging contact opens and GNSS is gated.
+  if (state_ == State::Undocking && output.enable_drive &&
+      (output.twist.linear.x != 0.0 || output.twist.angular.z != 0.0)) {
+    undock_motion_permitted_ = true;
+  }
 }
 
 void MissionNode::stop_manual_mowing(std::string code) {
@@ -903,6 +909,7 @@ void MissionNode::transition_to(State next, std::string code, std::string detail
     if (next == State::Undocking) {
       undock_start_.reset();
       undock_end_.reset();
+      undock_motion_permitted_ = false;
     }
 
     nav_velocity_.reset();

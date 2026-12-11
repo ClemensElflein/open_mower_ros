@@ -173,6 +173,8 @@ void MissionNode::tick() {
     // All motion stays inhibited until the fix and owned-action state are resolved.
   } else if ((state_ == State::DockApproach || state_ == State::Undocking) && !c.odometry_ready) {
     pause("LOCAL_ODOMETRY_STALE", "The local pose estimate is stale during docking or undocking.");
+  } else if (state_ == State::Undocking && !redocking_ && !undock_motion_permitted_ && !c.heading_ready) {
+    pause("LOCALIZATION_NOT_READY", "The heading was lost before leaving the dock. Resume after alignment.");
   } else if (is_job_state(state_) && !redocking_ && !test_ && !c.mower_enabled) {
     pause("MOWER_DISABLED", "Mowing was disabled while the job was active.");
   } else if (is_job_state(state_) && !redocking_ && (rain_hold_ || c.power_hold)) {

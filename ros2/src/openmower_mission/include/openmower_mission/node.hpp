@@ -386,6 +386,7 @@ class MissionNode final : public rclcpp::Node {
   std::optional<geometry_msgs::msg::Pose> recovery_start_;
   std::optional<geometry_msgs::msg::Pose> undock_start_;
   std::optional<geometry_msgs::msg::Pose> undock_end_;
+  bool undock_motion_permitted_{false};
   std::optional<Recording> recording_;
   std::optional<PendingSkip> pending_skip_;
   std::optional<Hardware> hardware_;

@@ -151,6 +151,14 @@ def main():
         assert not any(row.heading_valid for row in emit(0.5)), "Stationary GNSS cannot anchor yaw"
         permit.publish(Bool(data=False))
         assert emit(0.5, contact=True, dock_variance=0.0064)[-1].dock_pose_valid
+        for stream in ("repeated_wheel", "repeated_gyro"):
+            frozen = {stream: node.get_clock().now().to_msg()}
+            held = emit(0.34, contact=True, **frozen)[-1]
+            assert held.dock_pose_valid and held.odometry_valid and not held.position_valid
+            assert not held.heading_valid and held.fault_code == "HEADING_MOTION_STALE", stream
+            assert not emit(0.35, contact=True)[-1].heading_valid, "Stationary feedback revived the dock heading"
+            renewed = emit(0.5, contact=True, dock_variance=0.0064)[-1]
+            assert renewed.dock_pose_valid and renewed.heading_valid, "A fresh dock reference did not restore yaw"
         turning = emit(0.55, turn=0.7, wheel=0.7, gyro=0.7)
         assert not turning[-1].gnss_enabled and not turning[-1].position_valid
         assert not emit(1.0, speed=-0.3)[-1].heading_valid, "Gated GNSS must keep field pose unavailable"
