@@ -18,6 +18,15 @@ STATUSES = ('hardware', 'localization', 'mission', 'ntrip', 'gateway')
 MAX_AGE = 5
 NATIVE_MAX_AGE = 16
 KNOWN_STATES = MISSION_STATES
+# MissionState detail includes the configured ROS name. Keep only the known
+# observation token for local status and sanitized support reports.
+NAVIGATION_OBSERVATIONS = {
+    'service_discovery': 'Waiting to discover the Nav2 lifecycle readiness service',
+    'first_reply_pending': 'Waiting for the first Nav2 lifecycle readiness reply',
+    'request_timeout': 'The Nav2 lifecycle readiness request timed out',
+    'inactive_reply': 'The Nav2 lifecycle manager reported inactive managed nodes',
+    'active_reply_expired': 'The last active Nav2 lifecycle readiness reply expired',
+}
 NATIVE_FIELDS = {'board_ready', 'esc_feedback_ready', 'board_errno', 'left_errno', 'right_errno', 'blade_errno',
                  'board_frames_rejected', 'esc_frames_rejected', 'commissioned', 'config_readback_length',
                  'config_mismatch'}
@@ -35,6 +44,13 @@ def safe_code(code):
     if not isinstance(code, str) or not code:
         return ''
     return code if code in FAULTS or code in WAITING_CODES else 'COMPONENT_ERROR'
+
+
+def navigation_observation(detail):
+    _, marker, suffix = detail.rpartition(' [nav2:')
+    if marker and suffix.endswith(']') and (token := suffix[:-1]) in NAVIGATION_OBSERVATIONS:
+        return token
+    return None
 
 
 def _journal():
@@ -225,7 +241,8 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         'hardware': {'code', 'online', 'emergency_known', 'emergency_latched', 'emergency_active', 'drive_ready',
                      'blade_feedback_valid', 'dock_contact', 'charging', 'battery_low', 'motor_hot', 'rain'},
         'localization': {'code', 'position_valid', 'heading_valid', 'odometry_valid', 'dock_pose_valid'},
-        'mission': {'code', 'state', 'start_allowed', 'navigation_ready', 'has_job', 'blade_off_test', 'rejections'},
+        'mission': {'code', 'state', 'start_allowed', 'navigation_ready', 'navigation_observation',
+                    'has_job', 'blade_off_test', 'rejections'},
         'ntrip': {'code', 'rtcm_recent'},
         'gateway': {'local_connected', 'owner_connected'},
     }
@@ -236,7 +253,10 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         report = {'at': value['at']}
         for key in fields[source]:
             item = value.get(key)
-            if isinstance(item, bool):
+            if key == 'navigation_observation':
+                if value.get('navigation_ready') is False and isinstance(item, str) and item in NAVIGATION_OBSERVATIONS:
+                    report[key] = item
+            elif isinstance(item, bool):
                 report[key] = item
             elif key == 'code':
                 if source == 'ntrip':
@@ -312,6 +332,10 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         for rejection in mission.get('rejections', []):
             if rejection != 'STOP_MISSION_FIRST':
                 add(rejection, 'mission', mission['at'], command_rejected=True)
+        nav_fault = faults.get('NAVIGATION_NOT_READY')
+        if nav_fault is not None and (observation := mission.get('navigation_observation')):
+            nav_fault['observed']['navigation_observation'] = observation
+            nav_fault['check'] = f"{NAVIGATION_OBSERVATIONS[observation]}. {nav_fault['check']}"
     if hardware.get('dock_contact') and hardware.get('charging') is False:
         add('DOCK_CHARGING_UNCONFIRMED', 'hardware', hardware['at'], dock_contact=True, charging=False)
     if 'gateway' in safe_observations and 'gateway' not in live:

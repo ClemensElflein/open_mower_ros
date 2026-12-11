@@ -175,7 +175,7 @@ _register("RECORDING_SAVE_FAILED", "operator", "The map recording did not save."
           "Keep the editor or recording open. Note the saved revision below, check storage, and retry the save.",
           "The server confirms the new revision was written.")
 _register("NAVIGATION_NOT_READY", "waiting", "Navigation is not ready to move the mower.", "autonomous travel",
-          "Give Nav2 time to start. If this persists, check the lifecycle manager and its managed nodes.",
+          "Check the Nav2 lifecycle manager and its managed nodes.",
           "Nav2 reports active managed nodes and the mower can offer Start mowing or Resume.")
 _register("ACTION_OWNER_MISMATCH", "operator",
           "Movement was paused because the navigation reply did not match the mower's active request.",

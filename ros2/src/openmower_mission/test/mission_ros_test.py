@@ -412,10 +412,11 @@ def operator_doctor(fixture, directory):
     observer = subprocess.Popen([executable, "--ros-args", "-p", f"config_path:={config}",
                                  "-p", f"data_dir:={directory}"])
 
-    def read_state(state, nav_ready):
+    def read_state(state, nav_ready, observation=None):
         status = json.loads(subprocess.check_output(doctor, timeout=5))
         mission = status["observations"].get("mission", {})
-        if (status["state"] == state and status["mainboard_ready"] and mission.get("navigation_ready") is nav_ready):
+        if (status["state"] == state and status["mainboard_ready"] and mission.get("navigation_ready") is nav_ready
+                and (observation is None or mission.get("navigation_observation") == observation)):
             return status
         return None
 
@@ -429,10 +430,12 @@ def operator_doctor(fixture, directory):
 
 def check_dock_diagnostics(fixture, directory):
     with operator_doctor(fixture, directory) as read_state:
-        blocked = until(lambda: read_state("Docked", False), "doctor reporting the docked readiness problem", timeout=6)
+        blocked = until(lambda: read_state("Docked", False, "inactive_reply"),
+                        "doctor reporting an inactive navigation reply while docked", timeout=6)
         assert not blocked["ready_to_start"] and blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
         fault = blocked["faults"][0]
         assert "lifecycle manager" in fault["check"] and "active" in fault["recovery"], fault
+        assert fault["observed"]["navigation_observation"] == "inactive_reply", fault
         fixture.navigation_active = True
         fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
                             "acknowledged, inhibited, ready")
@@ -451,8 +454,10 @@ def check_paused_diagnostics(fixture, directory):
                            and "StartMowing=NAVIGATION_NOT_READY" in state.command_rejections),
             "paused by the inactive navigation guard",
         )
-        blocked = until(lambda: read_state("Paused", False), "doctor reporting the paused navigation problem", timeout=6)
+        blocked = until(lambda: read_state("Paused", False, "inactive_reply"),
+                        "doctor reporting an inactive navigation reply while paused", timeout=6)
         assert blocked["first_failure"] == "NAVIGATION_NOT_READY", blocked
+        assert blocked["faults"][0]["observed"]["navigation_observation"] == "inactive_reply", blocked
         receipt = fixture.send("StartMowing", "paused-nav-inactive")
         assert not receipt.accepted and receipt.reason_code == "NAVIGATION_NOT_READY", receipt
 
@@ -468,6 +473,63 @@ def check_paused_diagnostics(fixture, directory):
         assert fixture.send("StartMowing", "paused-nav-inactive") == receipt
         current = fixture.send("StartMowing", "paused-blade-unavailable")
         assert not current.accepted and current.reason_code == "BLADE_CONFIRMATION_UNAVAILABLE", current
+
+
+def navigation_readiness_scenario(fixture, executable, chart, directory):
+    service_name = "/test_navigation/lifecycle/is_active"
+    allow_reply = threading.Event()
+    received_request = threading.Event()
+    last_active_reply = 0.0
+
+    def reply(_, response):
+        nonlocal last_active_reply
+        received_request.set()
+        if allow_reply.wait(timeout=8) and fixture.navigation_active:
+            last_active_reply = time.monotonic()
+            response.success = True
+        return response
+
+    def await_detail(phrase):
+        return fixture.await_state(lambda value: value.state == "Docked" and not value.navigation_ready
+                                   and phrase in value.detail and f"({service_name})" in value.detail,
+                                   phrase, timeout=5)
+
+    fixture.emergency_active = fixture.emergency_latched = False
+    process = subprocess.Popen([executable, "--ros-args", "-p", f"checkpoint_path:={directory / 'checkpoint'}",
+                                "-p", f"chart_path:={chart}", "-p", "publish_yasmin_viewer:=false",
+                                "-p", f"nav2_readiness_service:={service_name}", "-p", "enable_mower:=true"])
+    try:
+        initial = fixture.await_state(lambda value: value.state in ("Docked", "Emergency"),
+                                      "docked startup or hardware rediscovery")
+        if initial.state == "Emergency":
+            assert initial.reason_code == "HARDWARE_STATUS_UNKNOWN" and not initial.job_id, initial
+            fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands,
+                                "a clear hardware cause after startup rediscovery")
+            assert fixture.send("AcknowledgeEmergency", "readiness-startup-discovery-ack").accepted
+        await_detail("Waiting to discover")
+        fixture.create_service(Trigger, service_name, reply, callback_group=ReentrantCallbackGroup())
+        until(received_request.is_set, "the first readiness request")
+        await_detail("Waiting for the first")
+        await_detail("request timed out")
+        allow_reply.set()
+        await_detail("reported inactive")
+        fixture.navigation_active = True
+        fixture.await_state(lambda value: value.navigation_ready and "StartMowing" in value.allowed_commands,
+                            "a fresh active reply enables StartMowing", timeout=5)
+        allow_reply.clear()
+        until(lambda: time.monotonic() - last_active_reply >= 1.5, "positive reply approaching expiry")
+        assert fixture.state.navigation_ready, fixture.state
+        await_detail("request timed out")
+        assert time.monotonic() - last_active_reply >= 1.9
+        denied = fixture.send("StartMowing", "no-fresh-navigation-reply")
+        assert not denied.accepted and denied.reason_code == "NAVIGATION_NOT_READY", denied
+        allow_reply.set()
+        fixture.await_state(lambda value: value.state == "Docked" and value.navigation_ready
+                            and "StartMowing" in value.allowed_commands, "recovery after a stopped readiness service")
+        assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+    finally:
+        allow_reply.set()
+        stop(process)
 
 
 def scenario(fixture, executable, chart, directory):
@@ -734,6 +796,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
     parser.add_argument("chart", type=Path)
+    parser.add_argument("--navigation-readiness-only", action="store_true")
     args = parser.parse_args()
     rclpy.init()
     fixture = Fixture()
@@ -745,7 +808,8 @@ def main():
     firmware.start()
     try:
         with tempfile.TemporaryDirectory() as directory:
-            scenario(fixture, args.executable, args.chart, Path(directory))
+            test = navigation_readiness_scenario if args.navigation_readiness_only else scenario
+            test(fixture, args.executable, args.chart, Path(directory))
     finally:
         fixture.finish_plant.set()
         firmware.join(timeout=3)

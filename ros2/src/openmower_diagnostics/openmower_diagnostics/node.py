@@ -14,7 +14,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from std_msgs.msg import String, UInt8MultiArray
 
 from .catalog import FAULTS
-from .health import NTRIP_CODES, assess, safe_code
+from .health import NTRIP_CODES, assess, navigation_observation, safe_code
 from .local import atomic_write, json_bytes, parse_json
 from .low import LowCapture, LowOutbox
 from .privacy import Privacy
@@ -87,6 +87,8 @@ class Diagnostics(Node):
         value.update(code=self.log_code('mission', message.reason_code), has_job=bool(message.job_id),
                      start_allowed='StartMowing' in message.allowed_commands,
                      navigation_ready=getattr(message, 'navigation_ready', None))
+        if value['navigation_ready'] is False:
+            value['navigation_observation'] = navigation_observation(message.detail)
         # Rejections describe all possible commands, including irrelevant
         # operations. The operator status prioritizes StartMowing.
         value['rejections'] = [item.split('=', 1)[1] for item in message.command_rejections

@@ -10,6 +10,7 @@
 #include <numbers>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <yasmin_viewer/yasmin_viewer_pub.hpp>
 
 namespace openmower_mission {
@@ -43,7 +44,7 @@ std::string message_for(std::string_view code) {
   if (code == "NO_MOWING_AREA") return "Record an active mowing area.";
   if (code == "JOB_AREA_UNAVAILABLE") return "Restore the job's map and active area, or explicitly restart an area.";
   if (code == "PASSIVE_STATE_ACTIVE") return "Wait for the current passive behavior or pause it.";
-  if (code == "NAVIGATION_NOT_READY") return "Wait for Nav2 to finish activating its managed nodes.";
+  if (code == "NAVIGATION_NOT_READY") return "Check Nav2 lifecycle readiness in the mission status.";
   if (code == "NO_DOCK") return "Record a docking station and its approach.";
   if (code == "MANUAL_INPUT_REQUIRED") return "Hold a fresh manual drive input before starting the blade.";
   if (code == "MANUAL_MOWING_DOCKED") return "Leave the charging station before starting manual mowing.";
@@ -865,12 +866,16 @@ MissionNode::Snapshot MissionNode::snapshot() const {
     result.substate = hardware_fresh() && hardware_->charging ? "Charging" : "ContactOnly";
   const auto c = conditions();
   result.navigation_ready = c.navigation_ready;
-  if (!c.navigation_ready && (state_ == State::Ready || state_ == State::Docked)) {
-    result.detail = message_for("NAVIGATION_NOT_READY");
-  }
   if (action_wait_since_ != Clock::time_point{}) {
     result.substate = "WaitingForActionServer";
-    result.detail = "Waiting for the mission action server and Nav2 readiness.";
+    result.detail = "Waiting for the mission action server.";
+  }
+  if (!c.navigation_ready && (state_ == State::Ready || state_ == State::Docked ||
+                              reason_ == "NAVIGATION_NOT_READY" || action_wait_since_ != Clock::time_point{})) {
+    result.detail = navigation_detail();
+  } else if (c.navigation_ready && state_ == State::Paused && reason_ == "NAVIGATION_NOT_READY" &&
+             action_wait_since_ == Clock::time_point{}) {
+    result.detail = "Nav2 readiness is confirmed. The mission remains paused.";
   }
   for (const auto command : commands) {
     const auto denied = rejection(state_, command, c);
@@ -1246,15 +1251,32 @@ bool MissionNode::navigation_ready() const {
   return !require_nav2_lifecycle_ || (navigation_active_ && Clock::now() - navigation_observed_ <= 2s);
 }
 
+std::string MissionNode::navigation_detail() const {
+  // Doctor reads the fixed token at the end of the existing snapshot detail.
+  std::pair<const char*, const char*> notice{"active_reply_expired", "The last active Nav2 lifecycle readiness reply expired"};
+  if (!navigation_service_discovered_)
+    notice = {"service_discovery", "Waiting to discover the Nav2 lifecycle readiness service"};
+  else if (navigation_request_timed_out_)
+    notice = {"request_timeout", "The Nav2 lifecycle readiness request timed out"};
+  else if (navigation_observed_ == Clock::time_point{})
+    notice = {"first_reply_pending", "Waiting for the first Nav2 lifecycle readiness reply"};
+  else if (!navigation_active_)
+    notice = {"inactive_reply", "The Nav2 lifecycle manager reported inactive managed nodes"};
+  const auto& [token, detail] = notice;
+  return std::string(detail) + " (" + nav_ready_client_->get_service_name() + "). [nav2:" + token + "]";
+}
+
 void MissionNode::poll_navigation() {
   if (!nav_ready_client_) return;
   const auto current = Clock::now();
   if (nav_ready_request_id_ && current - navigation_requested_ > 1s) {
     nav_ready_client_->remove_pending_request(*nav_ready_request_id_);
     nav_ready_request_id_.reset();
+    navigation_request_timed_out_ = true;
   }
-  if (nav_ready_request_id_ || current - navigation_requested_ < 500ms || !nav_ready_client_->service_is_ready())
-    return;
+  if (nav_ready_request_id_ || current - navigation_requested_ < 500ms) return;
+  navigation_service_discovered_ = nav_ready_client_->service_is_ready();
+  if (!navigation_service_discovered_) return;
   navigation_requested_ = current;
   using Trigger = std_srvs::srv::Trigger;
   const auto sent = nav_ready_client_->async_send_request(std::make_shared<Trigger::Request>(),
@@ -1262,6 +1284,7 @@ void MissionNode::poll_navigation() {
                                                             nav_ready_request_id_.reset();
                                                             navigation_active_ = future.get()->success;
                                                             navigation_observed_ = Clock::now();
+                                                            navigation_request_timed_out_ = false;
                                                           });
   nav_ready_request_id_ = sent.request_id;
 }

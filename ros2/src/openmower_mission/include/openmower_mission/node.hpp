@@ -195,6 +195,7 @@ class MissionNode final : public rclcpp::Node {
   void request_map();
   void poll_navigation();
   bool navigation_ready() const;
+  std::string navigation_detail() const;
   void acknowledge();
   void handle(const Control::Request& request, Control::Response& response);
   std::string_view command(Command command, const std::string& argument);
@@ -287,6 +288,8 @@ class MissionNode final : public rclcpp::Node {
   bool storage_ok_{true};
   bool require_nav2_lifecycle_{true};
   bool navigation_active_{false};
+  bool navigation_service_discovered_{false};
+  bool navigation_request_timed_out_{false};
   double action_ready_timeout_{15.0};
   std::optional<std::int64_t> nav_ready_request_id_;
   std::optional<std::int64_t> map_request_id_;

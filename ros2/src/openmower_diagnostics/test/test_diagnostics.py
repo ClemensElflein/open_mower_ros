@@ -14,7 +14,7 @@ import yaml
 from openmower_diagnostics.catalog import FAULTS
 from openmower_diagnostics.cli import main
 from openmower_diagnostics.full import LOG_CODES, decode_report, make_report
-from openmower_diagnostics.health import assess, safe_code, support_view
+from openmower_diagnostics.health import NAVIGATION_OBSERVATIONS, assess, navigation_observation, safe_code, support_view
 from openmower_diagnostics.local import json_bytes
 from openmower_diagnostics.low_policy import FAULT_CODES
 from openmower_diagnostics.privacy import Privacy
@@ -202,6 +202,41 @@ def test_navigation_diagnosis_rechecks_retained_pause_reason(
     stale = assess(config, data, now=510)
     assert not stale['ready_to_start']
     assert 'NAVIGATION_NOT_READY' not in {fault['code'] for fault in stale['faults']}
+
+
+@pytest.mark.parametrize('token', NAVIGATION_OBSERVATIONS)
+def test_navigation_observation_discards_service_name(token):
+    detail = f'Nav2 reports a readiness observation (/{SECRET}/is_active). [nav2:{token}]'
+    assert navigation_observation(detail) == token
+    assert navigation_observation(f'{detail} trailing text') is None
+    assert navigation_observation(f'Unknown [nav2:{SECRET}]') is None
+
+
+@pytest.mark.parametrize('observation', ['request_timeout', None, SECRET, True, [SECRET], {'service': SECRET}])
+@pytest.mark.parametrize(('state', 'code', 'rejections'), [
+    ('Docked', 'DOCK_CONTACT', ['NAVIGATION_NOT_READY']),
+    ('Paused', 'NAVIGATION_NOT_READY', []),
+])
+def test_navigation_observation_is_allowlisted_on_doctor_reread(
+        installation, mower_map, observation, state, code, rejections):
+    config, data = installation
+    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    (data / 'map.json').write_bytes(json_bytes(mower_map))
+    observations = {'hardware': {'at': 501, 'online': True},
+                    'mission': {'at': 501, 'state': state, 'code': code, 'navigation_ready': False,
+                                'rejections': rejections, 'navigation_observation': observation, 'detail': SECRET}}
+    snapshot = data / 'run/diagnostics.json'
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(json_bytes({'schema': 1, 'observations': observations}))
+    status = assess(config, data, now=502)
+    assert status['first_failure'] == 'NAVIGATION_NOT_READY'
+    fault = status['faults'][0]
+    expected = 'request_timeout' if observation == 'request_timeout' else None
+    assert fault['observed'].get('navigation_observation') == expected
+    assert ('request timed out' in fault['check']) == (expected is not None)
+    assert SECRET not in json.dumps(status)
+    assert SECRET not in json.dumps(support_view(status))
+    assert 'NAVIGATION_NOT_READY' not in {fault['code'] for fault in assess(config, data, now=510)['faults']}
 
 
 def test_report_geo_free_geometry_and_receiver_rejection(report):
