@@ -14,11 +14,17 @@
     </link></model>
     <model name="dock"><static>true</static><pose>0.327 0 0.115 0 0 0</pose><link name="station">
       <collision name="charge_plate"><geometry><box><size>0.06 0.35 0.12</size></box></geometry></collision>
-      <visual name="station"><geometry><box><size>0.06 0.35 0.12</size></box></geometry></visual>
+      <visual name="station">
+        <geometry><box><size>0.06 0.35 0.12</size></box></geometry>
+        <material><ambient>0.28 0.34 0.42 1</ambient><diffuse>0.43 0.54 0.66 1</diffuse></material>
+      </visual>
     </link></model>
     <model name="flower_bed"><static>true</static><pose>-2.50 1.20 0.125 0 0 0</pose><link name="border">
       <collision name="forbidden"><geometry><box><size>0.6 0.6 0.25</size></box></geometry></collision>
-      <visual name="bed"><geometry><box><size>0.6 0.6 0.25</size></box></geometry></visual>
+      <visual name="bed">
+        <geometry><box><size>0.6 0.6 0.25</size></box></geometry>
+        <material><ambient>0.38 0.19 0.10 1</ambient><diffuse>0.58 0.32 0.19 1</diffuse></material>
+      </visual>
     </link></model>
     <model name="mower">
       <link name="chassis">
@@ -26,14 +32,17 @@
         <collision name="body"><pose>-0.012 0 0.14 0 0 0</pose><geometry><box><size>0.576 0.44 0.1</size></box></geometry></collision>
         <collision name="charge_bumper"><pose>0.288 0 0.13 0 0 0</pose><geometry><box><size>0.024 0.25 0.09</size></box></geometry></collision>
         <sensor name="dock_switch" type="contact"><always_on>true</always_on><update_rate>50</update_rate><contact><collision>charge_bumper</collision><topic>/simulation/contacts</topic></contact></sensor>
-        <visual name="body"><pose>0 0 0.14 0 0 0</pose><geometry><box><size>0.6 0.44 0.1</size></box></geometry></visual>
+        <visual name="housing">
+          <pose>0 0 0.14 0 0 0</pose><geometry><box><size>0.6 0.44 0.1</size></box></geometry>
+          <material><ambient>0.74 0.29 0.07 1</ambient><diffuse>0.95 0.43 0.10 1</diffuse></material>
+        </visual>
         <collision name="caster"><pose>-0.23 0 0.035 0 0 0</pose><geometry><sphere><radius>0.035</radius></sphere></geometry><surface><friction><ode><mu>0.01</mu><mu2>0.01</mu2></ode></friction></surface></collision>
       </link>
       <link name="left_wheel">
         <pose>0 0.188 0.09 1.57079632679 0 0</pose>
         <inertial><mass>0.38</mass><inertia><ixx>0.0009</ixx><iyy>0.0009</iyy><izz>0.0016</izz></inertia></inertial>
         <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></collision>
-        <visual name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
+        <visual name="tread"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
       </link>
       <joint name="left_joint" type="revolute">
         <parent>chassis</parent><child>left_wheel</child>
@@ -43,7 +52,7 @@
         <pose>0 -0.188 0.09 1.57079632679 0 0</pose>
         <inertial><mass>0.38</mass><inertia><ixx>0.0009</ixx><iyy>0.0009</iyy><izz>0.0016</izz></inertia></inertial>
         <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></collision>
-        <visual name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
+        <visual name="tread"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
       </link>
       <joint name="right_joint" type="revolute">
         <parent>chassis</parent><child>right_wheel</child>

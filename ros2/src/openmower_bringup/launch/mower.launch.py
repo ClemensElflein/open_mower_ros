@@ -64,7 +64,8 @@ def start(context):
             get_logger("openmower_bringup.import").warning(str(exc))
     if not simulated:
         migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
-    common = {"use_sim_time": simulated and option("plant_backend") == "gazebo"}
+    plant_backend = option("plant_backend")
+    common = {"use_sim_time": simulated and plant_backend == "gazebo"}
     actions = []
     try:
         recordings = recorder_commands(cfg, data, use_sim_time=common["use_sim_time"])
@@ -107,16 +108,20 @@ def start(context):
         if simulated_firmware == "v1":
             from openmower_bringup.v1_simulation import v1_simulation_actions
 
-            if option("plant_backend") == "gazebo":
-                actions.append(include("openmower_simulation", "plant.launch.py",
-                                       {"plant_backend": "gazebo", "serial_firmware": "true"}))
-            actions.extend(v1_simulation_actions(params, data, bridge_binary, option("plant_backend")))
+            if plant_backend == "gazebo":
+                actions.append(
+                    include(
+                        "openmower_simulation", "plant.launch.py",
+                        {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "serial_firmware": "true"},
+                    )
+                )
+            actions.extend(v1_simulation_actions(params, data, bridge_binary, plant_backend))
         else:
             actions.append(
                 include(
                     "openmower_simulation",
                     "plant.launch.py",
-                    {"plant_backend": option("plant_backend"), "bind_ip": "127.0.0.1"},
+                    {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "bind_ip": "127.0.0.1"},
                 )
             )
     elif profile == "v1" and option("start_v1_bridge") == "true":
@@ -242,6 +247,10 @@ def generate_launch_description():
                 "data_dir", default_value=str(Path.home() / ".local/share/openmower/ros2-simulation")
             ),
             DeclareLaunchArgument("plant_backend", default_value="fast", choices=["fast", "gazebo"]),
+            DeclareLaunchArgument(
+                "gazebo_gui", default_value="false", choices=["true", "false"],
+                description="Open the live Gazebo yard view with the simulation profile and Gazebo plant.",
+            ),
             DeclareLaunchArgument("simulation_firmware", default_value="", choices=["", "v1", "v2"]),
             DeclareLaunchArgument("start_v1_bridge", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("start_mission", default_value="true", choices=["true", "false"]),
