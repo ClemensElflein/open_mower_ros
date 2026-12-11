@@ -13,8 +13,15 @@ from openmower_interfaces.msg import HardwareStatus, LocalizationStatus
 import rclpy
 from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.time import Time
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool
+
+
+HEADING_BASELINE = 0.25
+FIX_PERIOD = 0.10
+STATUS_PERIOD = 0.10
+MOTION_PERIOD = 0.020
 
 
 def main():
@@ -37,11 +44,12 @@ def main():
             sys.argv[1], "--ros-args", "-r", "__ns:=" + namespace,
             "-p", "local_cartesian:=true",
             "-p", "sensor_timeout:=0.45", "-p", "heading_timeout:=0.25",
-            "-p", "heading_baseline:=0.25",
+            "-p", f"heading_baseline:={HEADING_BASELINE}",
         ],
         start_new_session=True,
     )
     x = y = 0.0
+    fix_position = (x, y)
     yaw = 0.6
 
     def orientation(pose):
@@ -49,8 +57,8 @@ def main():
 
     def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False,
              dock_variance=None, fix=True, absolute=False, repeated_fix=None,
-             repeated_wheel=None, repeated_gyro=None):
-        nonlocal x, y, yaw
+             repeated_wheel=None, repeated_gyro=None, complete=None):
+        nonlocal x, y, yaw, fix_position
         last = time.monotonic()
         stop = last + duration
         first = len(status)
@@ -77,11 +85,12 @@ def main():
             hardware.publish(power)
 
             if now >= next_fix:
-                next_fix += 0.10
+                next_fix += FIX_PERIOD
                 position = PoseWithCovarianceStamped()
                 position.header.frame_id = "map"
                 position.header.stamp = repeated_fix or stamp.to_msg()
-                position.pose.pose.position.x, position.pose.pose.position.y = x, y
+                fix_position = x, y
+                position.pose.pose.position.x, position.pose.pose.position.y = fix_position
                 position.pose.covariance[0] = position.pose.covariance[7] = 0.0004 if fix else -1.0
                 position.pose.covariance[35] = 0.0009 if absolute else -1.0
                 position.pose.pose.orientation.w = 1.0
@@ -93,16 +102,38 @@ def main():
                     position.pose.covariance[35] = dock_variance
                     orientation(position.pose.pose)
                     dock.publish(position)
-            until = time.monotonic() + 0.020
+            until = time.monotonic() + MOTION_PERIOD
             while time.monotonic() < until:
                 rclpy.spin_once(node, timeout_sec=0.004)
             assert estimator.poll() is None
+            if complete is not None and complete():
+                break
         assert status[first:], "Localization status missing"
         return status[first:]
 
     def check_yaw():
         q = poses[-1].pose.pose.orientation
         assert abs(math.remainder(2 * math.atan2(q.z, q.w) - yaw, 2 * math.pi)) < 0.10
+
+    def recovery_duration(speed):
+        # A straight baseline starts after the 150 ms motion qualification.
+        # Allow receiver epochs for both endpoints and one best-effort delivery gap,
+        # then a status publication and the following independently stamped pose.
+        return 0.15 + HEADING_BASELINE / abs(speed) + 3 * FIX_PERIOD + STATUS_PERIOD + 2 * MOTION_PERIOD
+
+    def recover_heading(speed, error):
+        start = x, y
+        first = len(status)
+
+        def confirmed():
+            if len(status) == first or not status[-1].heading_valid:
+                return False
+            assert math.dist(start, fix_position) >= HEADING_BASELINE, "Heading recovered before sufficient GNSS travel"
+            return bool(poses) and Time.from_msg(poses[-1].header.stamp) >= Time.from_msg(status[-1].header.stamp)
+
+        emit(recovery_duration(speed), speed=speed, complete=confirmed)
+        assert confirmed(), f"{error} after {math.dist(start, fix_position):.3f} m of GNSS travel"
+        check_yaw()
 
     try:
         deadline = time.monotonic() + 10
@@ -130,14 +161,12 @@ def main():
         old = node.get_clock().now().to_msg()
         assert not emit(0.40, repeated_wheel=old, gyro=0.4, turn=0.4)[-1].heading_valid
         assert not emit(0.5)[-1].heading_valid, "Resumed stationary packets restored an interrupted heading"
-        assert emit(1.1, speed=-0.34)[-1].heading_valid, "Supported reverse baseline did not restore yaw"
-        check_yaw()
+        recover_heading(-0.34, "Supported reverse baseline did not restore yaw")
 
         old = node.get_clock().now().to_msg()
         assert not emit(0.40, repeated_gyro=old, wheel=0.4, turn=0.4)[-1].heading_valid
         assert not emit(0.5)[-1].heading_valid, "Resumed gyro after unobserved rotation restored yaw"
-        assert emit(1.1, speed=0.34)[-1].heading_valid, "Supported forward baseline did not restore yaw"
-        check_yaw()
+        recover_heading(0.34, "Supported forward baseline did not restore yaw")
 
         disputed = emit(0.4, wheel=0.45)[-1]
         assert disputed.position_valid and not disputed.heading_valid, "Fresh contradictory rotation was accepted"
@@ -151,8 +180,10 @@ def main():
         unknown_rate = emit(0.55, wheel=math.nan, contact=True, dock_variance=0.0064)[-1]
         assert unknown_rate.position_valid and unknown_rate.odometry_valid, "Unknown yaw disabled linear odometry"
         assert not unknown_rate.dock_pose_valid and not unknown_rate.heading_valid
-        unsupported = emit(1.15, speed=-0.34, wheel=math.nan)[-1]
-        assert unsupported.position_valid and not unsupported.heading_valid, "Unknown yaw qualified a motion baseline"
+        unsupported = emit(recovery_duration(-0.34), speed=-0.34, wheel=math.nan)
+        assert unsupported[-1].position_valid and not any(row.heading_valid for row in unsupported), (
+            "Unknown yaw qualified a motion baseline"
+        )
         assert math.isclose(odometry[-1].twist.twist.linear.x, -0.34), "Wheel speed was lost with wheel yaw"
         direct = emit(0.55, wheel=math.nan, absolute=True, gyro=0.4, turn=0.4)[-1]
         assert direct.odometry_valid and direct.position_valid and direct.heading_valid
@@ -160,8 +191,7 @@ def main():
         check_yaw()
         resumed = emit(0.55)[-1]
         assert resumed.position_valid and not resumed.heading_valid, "Restored wheel rate revived an old heading"
-        assert emit(1.1, speed=0.34)[-1].heading_valid, "Restored wheel rate did not qualify a new motion baseline"
-        check_yaw()
+        recover_heading(0.34, "Restored wheel rate did not qualify a new motion baseline")
     finally:
         if estimator.poll() is None:
             os.killpg(estimator.pid, signal.SIGINT)
