@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 #include <xbot-service-interface/XbotServiceInterface.hpp>
@@ -399,7 +400,12 @@ void run(const char* executable) {
     std::vector<uint8_t> corrections(317);
     for (size_t i = 0; i < corrections.size(); ++i) corrections[i] = static_cast<uint8_t>(i);
     require(gps.SendRTCM(corrections.data(), 255) && gps.SendRTCM(corrections.data() + 255, 62), "RTCM chunks were rejected");
-    require(until([&] { return fixture.receiver.size() >= corrections.size(); }, 500ms, true, true), "missing short RTCM tail");
+    if (!until([&] { return fixture.receiver.size() >= corrections.size(); }, 500ms, true, true)) {
+      const bool matches_prefix = std::equal(fixture.receiver.begin(), fixture.receiver.end(), corrections.begin());
+      throw std::runtime_error("missing short RTCM tail (" + std::to_string(fixture.receiver.size()) + " of " +
+          std::to_string(corrections.size()) + " bytes received, expected prefix match " +
+          (matches_prefix ? "yes" : "no") + ")");
+    }
     require(fixture.receiver == corrections, "RTCM bytes changed order or value");
     const std::string nmea = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
     fixture.gps.send({reinterpret_cast<const uint8_t*>(nmea.data()), nmea.size()});
