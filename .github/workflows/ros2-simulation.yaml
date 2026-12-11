@@ -103,17 +103,17 @@ jobs:
           FLUTTER="$RUNNER_TEMP/flutter/bin/flutter" OPENMOWER_FLUTTER_ISOLATE=1 \
             ros2/tools/test-classic-flutter .ci/classic-flutter \
               "$RUNNER_TEMP/mower-build/artifacts/classic-flutter/mqtt-bson.json"
-      - name: Check out the Home Assistant integration fixture
+      - name: Download the OpenMower 0.6.3 HACS release
         if: matrix.runner == 'ubuntu-24.04'
-        uses: actions/checkout@v4
-        with:
-          repository: vermut/ha_openmower
-          ref: b8765305dfdfe55b90916f5f9eb41f5ab78589b5
-          path: .ci/ha-integration
-          persist-credentials: false
+        run: |
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/vermut/ha_openmower/releases/download/v0.6.3/openmower.zip \
+            --output "$RUNNER_TEMP/openmower-hacs-v0.6.3.zip"
       - name: Check retained Home Assistant identities and a saved automation after restart
         if: matrix.runner == 'ubuntu-24.04'
-        run: ros2/tools/test-home-assistant "$RUNNER_TEMP/mower-build" .ci/ha-integration openmower-ros2-ci:local
+        run: >-
+          ros2/tools/test-home-assistant "$RUNNER_TEMP/mower-build"
+          "$RUNNER_TEMP/openmower-hacs-v0.6.3.zip" openmower-ros2-ci:local
       - name: Package the tested install and boot it without a checkout
         run: |
           ros2/tools/package-image "$RUNNER_TEMP/mower-build/install" openmower-mower:tested openmower-ros2-ci:local

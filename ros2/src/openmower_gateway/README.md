@@ -75,4 +75,6 @@ input_boolean:
 
 Initialize `automations.yaml` to an empty list. Keep the fixture instance disposable because the test writes an integration entry, registry and automation.
 
+Run `ros2/tools/test-home-assistant BUILT_WORKSPACE OPENMOWER_RELEASE_ZIP ROS_IMAGE` to reproduce the CI check in Docker. The runner verifies the SHA-256 and manifest version of the HACS release archive before installing it. You can also pass a local integration checkout instead of the release archive. [OpenMower 0.6.3 HACS release](https://github.com/vermut/ha_openmower/releases/tag/v0.6.3)
+
 For browser tests, build each app in its own source checkout and serve its output against the simulation broker. The classic Flutter decoder reads action, sensor and overlay flags as integers on BSON topics. The broker tests exercise those wire types and the JSON used by newer clients. [Classic Flutter decoder](https://github.com/ClemensElflein/OpenMowerApp/blob/5333e435b8d4943b0c096239c6768e06068fedea/lib/io/mqtt_connection.dart) · [Modern app source](https://github.com/xtech/openmower-app)
