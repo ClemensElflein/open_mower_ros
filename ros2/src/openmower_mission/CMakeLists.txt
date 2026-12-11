@@ -101,6 +101,17 @@ if(BUILD_TESTING)
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
   set_tests_properties(mission_blade_rest_test PROPERTIES TIMEOUT 55 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=91")
+  add_test(NAME mission_rest_checkpoint_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_rest_checkpoint_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml" $<TARGET_FILE:checkpoint_delay>)
+  set_tests_properties(mission_rest_checkpoint_test PROPERTIES TIMEOUT 35 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=95")
+  add_test(NAME mission_rest_checkpoint_failure_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_rest_checkpoint_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml" $<TARGET_FILE:checkpoint_delay>
+      --fail-write)
+  set_tests_properties(mission_rest_checkpoint_failure_test PROPERTIES TIMEOUT 35 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=96")
   add_test(NAME mission_blade_direction_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_blade_direction_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")

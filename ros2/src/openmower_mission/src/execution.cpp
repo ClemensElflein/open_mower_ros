@@ -64,7 +64,7 @@ void MissionNode::tick() {
   poll_navigation();
   if (checkpoint_write_.valid() && checkpoint_write_.wait_for(0s) == std::future_status::ready &&
       !finish_checkpoint_write()) {
-    pause("CHECKPOINT_UNAVAILABLE", "Could not durably record the active cut.");
+    pause("CHECKPOINT_UNAVAILABLE", "Could not durably write the mission checkpoint.");
   }
   if (!recovery_action_.empty()) recover_goal();
   const auto c = conditions();

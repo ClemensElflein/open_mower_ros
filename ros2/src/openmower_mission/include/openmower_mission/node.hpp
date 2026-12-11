@@ -165,6 +165,7 @@ class MissionNode final : public rclcpp::Node {
   bool blade_stopped() const;
   bool blade_off_motion_ready() const;
   bool blade_status_matches(std::uint64_t request, std::uint8_t evidence) const;
+  bool advance_blade_rest_clear();
   Clock::duration blade_rest_timeout() const;
   bool blade_direction_waiting() const;
   bool blade_spinup_confirmed() const;
@@ -184,8 +185,9 @@ class MissionNode final : public rclcpp::Node {
   void chart_fault(const std::string& detail);
   void pause(std::string code, std::string detail);
   void trip(std::string code, std::string detail);
+  enum class CheckpointWrite { Current, ClearBladeRest };
   bool persist();
-  bool persist_async();
+  bool persist_async(CheckpointWrite kind = CheckpointWrite::Current);
   bool finish_checkpoint_write();
   void checkpoint_write_failed(const std::exception& error);
   void receive_hardware(const Hardware& status);
@@ -281,6 +283,7 @@ class MissionNode final : public rclcpp::Node {
   std::unique_ptr<CheckpointLock> checkpoint_lock_;
   Checkpoint checkpoint_;
   std::future<void> checkpoint_write_;
+  CheckpointWrite checkpoint_write_kind_{CheckpointWrite::Current};
   bool storage_ok_{true};
   bool require_nav2_lifecycle_{true};
   bool navigation_active_{false};
@@ -373,6 +376,12 @@ class MissionNode final : public rclcpp::Node {
   std::optional<std::int64_t> ack_request_id_;
   std::optional<rclcpp::Time> first_charge_stamp_;
   std::uint64_t blade_power_request_{}, blade_rest_request_{};
+  struct BladeRestClear {
+    std::string session;
+    std::uint64_t request;
+    std::optional<rclcpp::Time> feedback_after;
+  };
+  std::optional<BladeRestClear> blade_rest_clear_;
   std::optional<rclcpp::Time> outline_requested_after_;
   std::size_t last_controller_index_{};
   Clock::time_point recovery_last_cancel_{};

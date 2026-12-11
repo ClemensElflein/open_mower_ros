@@ -549,6 +549,34 @@ bool MissionNode::blade_status_matches(std::uint64_t request, std::uint8_t evide
          hardware_->blade_feedback_valid && std::isfinite(hardware_->blade_rpm);
 }
 
+bool MissionNode::advance_blade_rest_clear() {
+  if (!blade_rest_clear_ || !storage_ok_ || checkpoint_write_.valid()) return true;
+  auto& clear = *blade_rest_clear_;
+  if (!clear.feedback_after) {
+    if (!hardware_ || hardware_->session_id.empty() || blade_rest_request_ == 0) return true;
+    clear.session = hardware_->session_id;
+    clear.request = blade_rest_request_;
+  }
+  const bool rest_confirmed = hardware_ && hardware_->session_id == clear.session && blade_rest_request_ == clear.request &&
+                              blade_status_matches(clear.request, Hardware::BLADE_REST_CONFIRMED) && blade_stopped();
+  if (!clear.feedback_after && !rest_confirmed) return true;
+
+  // Keep the old rest request active through the write. A post-write status
+  // from that request must still confirm rest before any permit can rearm.
+  if (clear.feedback_after && rest_confirmed) {
+    if (rclcpp::Time(hardware_->header.stamp, get_clock()->get_clock_type()) <= *clear.feedback_after) return true;
+    checkpoint_.blade_rest_required = false;
+    blade_rest_request_ = 0;
+    blade_rest_clear_.reset();
+    return true;
+  }
+
+  // Restore the required bit if feedback no longer confirms a committed clear.
+  if (persist_async(rest_confirmed ? CheckpointWrite::ClearBladeRest : CheckpointWrite::Current)) return true;
+  pause("CHECKPOINT_UNAVAILABLE", "Could not queue the blade-rest checkpoint.");
+  return false;
+}
+
 Clock::duration MissionNode::blade_rest_timeout() const {
   const auto hold = checkpoint_.blade_rest_required && hardware_ ?
       std::chrono::milliseconds(hardware_->blade_rest_hold_ms) : 0ms;
@@ -669,6 +697,7 @@ Conditions MissionNode::conditions() const {
 }
 
 void MissionNode::publish_outputs(bool inhibit) {
+  if (!inhibit && !advance_blade_rest_clear()) return;
   if (!hardware_ || hardware_->session_id.empty()) return;
   Actuator output;
   output.header.stamp = now();
@@ -676,7 +705,8 @@ void MissionNode::publish_outputs(bool inhibit) {
   output.session_id = hardware_->session_id;
   output.sequence = ++sequence_;
   const auto c = conditions();
-  const bool safe = !inhibit && storage_ok_ && state_ != State::Emergency && c.hardware_fresh && c.emergency_clear &&
+  const bool safe = !inhibit && storage_ok_ && !blade_rest_clear_ && state_ != State::Emergency &&
+                    c.hardware_fresh && c.emergency_clear &&
                     recovery_action_.empty() && !cut_result_observation_ &&
                     (!goal_ || (!goal_->cancelling && !goal_->result_overdue));
   if (safe && c.drive_ready) {
@@ -738,10 +768,10 @@ void MissionNode::publish_outputs(bool inhibit) {
       if (checkpoint_.blade_rest_required) {
         if (blade_rest_request_ == 0) blade_rest_request_ = output.sequence;
         output.blade_request_id = blade_rest_request_;
-        if (blade_status_matches(blade_rest_request_, Hardware::BLADE_REST_CONFIRMED) && blade_stopped()) {
-          checkpoint_.blade_rest_required = false;
-          blade_rest_request_ = 0;
-          if (!persist()) return;
+        if (!inhibit && !blade_rest_clear_ && blade_status_matches(blade_rest_request_, Hardware::BLADE_REST_CONFIRMED) &&
+            blade_stopped()) {
+          blade_rest_clear_.emplace(BladeRestClear{hardware_->session_id, blade_rest_request_, std::nullopt});
+          if (!advance_blade_rest_clear()) return;
         }
       }
     }
@@ -1055,6 +1085,15 @@ bool MissionNode::finish_checkpoint_write() {
   if (checkpoint_write_.valid()) {
     try {
       checkpoint_write_.get();
+      if (blade_rest_clear_) {
+        if (checkpoint_write_kind_ == CheckpointWrite::ClearBladeRest) {
+          // Also exclude the current sample if its stamp leads the mission clock.
+          blade_rest_clear_->feedback_after =
+              std::max(now(), rclcpp::Time(hardware_->header.stamp, get_clock()->get_clock_type()));
+        } else {
+          blade_rest_clear_->feedback_after.reset();
+        }
+      }
     } catch (const std::exception& error) {
       checkpoint_write_failed(error);
     }
@@ -1062,12 +1101,15 @@ bool MissionNode::finish_checkpoint_write() {
   return storage_ok_;
 }
 
-bool MissionNode::persist_async() {
+bool MissionNode::persist_async(CheckpointWrite kind) {
   if (!storage_ok_ || checkpoint_write_.valid()) return false;
   try {
-    checkpoint_write_ = std::async(std::launch::async, [path = checkpoint_path_, value = checkpoint_] {
+    auto value = checkpoint_;
+    if (kind == CheckpointWrite::ClearBladeRest) value.blade_rest_required = false;
+    checkpoint_write_ = std::async(std::launch::async, [path = checkpoint_path_, value = std::move(value)] {
       write_checkpoint(path, value);
     });
+    checkpoint_write_kind_ = kind;
     last_checkpoint_ = Clock::now();
     return true;
   } catch (const std::exception& error) {
@@ -1081,6 +1123,8 @@ bool MissionNode::persist() {
   if (!finish_checkpoint_write()) return false;
   try {
     write_checkpoint(checkpoint_path_, checkpoint_);
+    // A later sync write contains the still-required rest bit and supersedes the candidate clear.
+    if (blade_rest_clear_) blade_rest_clear_->feedback_after.reset();
     last_checkpoint_ = Clock::now();
     return true;
   } catch (const std::exception& error) {

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -30,6 +31,15 @@ extern "C" int fsync(int fd) {
   static const auto sync = reinterpret_cast<Sync>(dlsym(RTLD_NEXT, "fsync"));
   const auto* checkpoint = std::getenv("OPENMOWER_TEST_DELAY_CHECKPOINT");
   const auto* markers = std::getenv("OPENMOWER_TEST_DELAY_MARKERS");
+  static thread_local bool await_rest_directory_sync{};
+  if (await_rest_directory_sync) {
+    // write_checkpoint syncs the parent directory after the temporary file
+    // has been closed and renamed. Only that second sync completes the write.
+    await_rest_directory_sync = false;
+    const int result = sync(fd);
+    if (result == 0) std::ofstream(markers, std::ios::app) << "blade rest end\n";
+    return result;
+  }
   if (checkpoint && markers) {
     std::array<char, 4096> path{};
     const auto link = "/proc/self/fd/" + std::to_string(fd);
@@ -37,8 +47,24 @@ extern "C" int fsync(int fd) {
         std::string_view(path.data()).starts_with(std::string(checkpoint) + ".")) {
       try {
         const auto value = openmower_mission::read_checkpoint(path.data());
+        const auto* release_rest = std::getenv("OPENMOWER_TEST_RELEASE_BLADE_REST");
         const auto* release_start = std::getenv("OPENMOWER_TEST_RELEASE_START");
-        if (release_start && !value.job_id.empty() && value.pending_action.empty() && value.plan_id.empty()) {
+        if (release_rest) {
+          static std::atomic_bool delayed_rest{};
+          if (!value.job_id.empty() && !value.blade_rest_required && std::filesystem::exists(checkpoint) &&
+              openmower_mission::read_checkpoint(checkpoint).blade_rest_required &&
+              !delayed_rest.exchange(true)) {
+            std::ofstream(markers, std::ios::app) << "blade rest begin\n";
+            wait_for_release(release_rest);
+            if (std::getenv("OPENMOWER_TEST_FAIL_BLADE_REST")) {
+              errno = EIO;
+              return -1;
+            }
+            const int result = sync(fd);
+            await_rest_directory_sync = result == 0;
+            return result;
+          }
+        } else if (release_start && !value.job_id.empty() && value.pending_action.empty() && value.plan_id.empty()) {
           static std::atomic_bool delayed_start{};
           if (!delayed_start.exchange(true)) {
             std::ofstream(markers, std::ios::app) << "start begin\n";
