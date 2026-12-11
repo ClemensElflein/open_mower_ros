@@ -68,7 +68,21 @@ The ROS 1 starter garden contains six mowing areas, four access areas, eight obs
 
 The stock Slic3r planner produced 215 cutting segments across the six areas. Their combined planned swath covers 70.19 m² of the 149.58 m² mapped mowing surface, counting overlaps once. With the stock clearance and 0.22 m deck, approximately 70.38 m² lies within geometric blade reach. The drive test uses the V2 fast simulator in a selected lawn. Its report records the stationary in-field placement separately from authorized travel. The physical suitability of this berth and garden for a particular mower remains a field measurement. [Map, qualification commands and artifacts](test/maps/README.md)
 
-On *Liegefläche*, the mower drove 5.34 m at cutting RPM and stopped with confirmed progress after three of five fill passes. The measured swath overlapped 1.164 m² of the 1.209 m² planned for those passes (96.3%). That run swept 17.6% of the selected lawn and 0.8% of the entire garden. The recording contains a stationary chassis, zero blade RPM and a paused job at the end. [Driven path](docs/ros1-starter-drive.png)
+On *Liegefläche*, source `a374438` drove 5.35 m at cutting RPM and stopped with confirmed progress after three of five fill passes. The measured swath overlapped 1.165 m² of the 1.209 m² planned for those passes (96.4%). That run swept 17.6% of the selected lawn and 0.8% of the entire garden. The recording ends with a stationary chassis, zero blade RPM and a paused job. [Driven path](docs/ros1-starter-drive.png)
+
+### Mission and wire checks
+
+The x86_64 build of `a374438` passed 16 saved-map checks and both standalone V1 tests in the ROS build image. Colcon reported 269 tests across 14 packages with zero errors, zero failures and one Home Assistant skip. That test passed in the separate Home Assistant installation. The editable app contracts, owner console and packaged amd64 mower also passed their checks. The packaged Gazebo GUI displayed the 3D yard and reported advancing chassis odometry.
+
+All six complete mowing scenarios reached measured dock contact and charging. V1 and V2 each resumed a saved job on both the fast plant with NMEA and Gazebo with UBX. In the five-pass fill scenario, the measured swath reached 96.06% of the planned swath and covered the full 0.825 m² fixed interior. The outline scenario verified all six segments and measured 0.173 m of chassis clearance from the obstacle. [Run the suite and view its plots](README.md#inspect-the-driven-paths-and-mowing-coverage)
+
+A V1 fast run at `2ef14dc` stayed parked for 14.5 seconds after Nav2 reported all five managed nodes active. All 447 actuator commands inhibited drive and blade. The recording lacks the mission's readiness service replies. Three stationary cold starts and a later V1 mowing run obtained readiness within 40 ms of activation. The mission now reports its own discovery, timeout and reply observations in the operator tools. [Checking navigation readiness](README.md#run-the-simulator)
+
+The action recovery regression also reproduced a ROS cancellation ambiguity. A repeated cancel request returned the same code for a goal that was still stopping and one that had stopped. Recovery now keeps the saved goal and inhibits motion until it observes terminal status for that exact goal. The regression holds the server in its stopping state, checks the durable goal and inhibited commands, then releases the server and verifies cleanup after its terminal status. [Mission action recovery](src/openmower_mission/README.md#stopped-server-recovery)
+
+One additional run paused during its initial `StartMowing` request, before any navigation action started. The fixture did not retain the rejection reason. It now includes the rejected service receipt in the failure output. The integrated binary passed all five action-result scenarios with that assertion.
+
+In a separate ROS-free host test of the V1 bridge, the emulated receiver saw fewer than 317 RTCM bytes within 500 ms. Three consecutive runs of the same binaries received both chunks intact and in order within the original deadline. The first run did not capture where the missing bytes were delayed or lost. The test now reports the received byte count and whether those bytes match the expected prefix. Include RTCM delivery at the receiver in the V1 bench qualification. [Standalone bridge wire tests](../native/README.md)
 
 ## Field gates
 

@@ -8,6 +8,8 @@ The ROS 2 workspace targets ROS 2 Lyrical and Gazebo Jetty. Start with the [loca
 
 The [production qualification plan](ros2/PRODUCTION_READINESS.md) tracks software evidence and the outstanding physical release gates.
 
+ROS 2 simulation CI discovers garden exports in `ros2/test/maps/<yard>/map.json` and publishes plots of the planned and driven paths. [Add a test map or view the starter garden](ros2/test/maps/README.md)
+
 [![Build](https://github.com/ClemensElflein/open_mower_ros/actions/workflows/build-image.yaml/badge.svg)](https://github.com/ClemensElflein/open_mower_ros/actions/workflows/build-image.yaml)
 
 This folder is the ROS workspace, which should be used to build the OpenMower ROS software.

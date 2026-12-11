@@ -45,6 +45,8 @@ The state message lists the commands the mower can accept and explains rejected 
 
 The mower saves the job and checks readiness again before moving. If blade feedback expires during that write, the command returns `BLADE_CONFIRMATION_UNAVAILABLE` and the saved job stays Paused. Check the blade feedback in `openmower doctor`. If this recurs with live sensor readings, check storage latency and mission process timing. Once the state lists `Resume`, a new request ID can resume the saved job.
 
+If the mower reports `NAVIGATION_NOT_READY`, run `openmower doctor`. It distinguishes service discovery, an unanswered or expired readiness check, and a manager that reported inactive nodes. The mission state names the service it checked. In a sourced shell on the same ROS domain, query the default service with `ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger '{}'`. The mower needs its own fresh active reply. A paused mower still needs a separate `Resume` command.
+
 Each full mission test records a bounded MCAP trace. Run `ros2 bag info <mission-trace-directory>` to inspect it. Use the replay command below to see positions and mission transitions.
 
 ### Watch the live Gazebo yard
