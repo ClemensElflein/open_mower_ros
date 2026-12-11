@@ -1,6 +1,6 @@
 # ROS 2 production qualification plan
 
-The reference release is the ROS 1 tree at `f8dca4e`. The ROS 2 starting point for this qualification is `ac88984`. Qualification applies to a combination of mower model, board, ESC, receiver, antenna mounting, firmware revision and drive calibration. A passing simulator test covers the specified software scenario. Hardware release requires measurements on the named combination.
+The reference release is the ROS 1 tree at `f8dca4e`. The ROS 2 starting point for this qualification is `ac88984`. Qualification applies to a combination of mower model, board, ESC, receiver, antenna mounting, firmware revision and drive calibration. A passing simulator test covers the specified software scenario. Hardware release requires measurements on the named combination. [Module migration plan and alternatives](../ROS2_MIGRATION_PLAN.md)
 
 ## Implementation and evidence
 
@@ -34,12 +34,32 @@ The normal test entry point is `ros2/tools/test-workspace BUILD_DIRECTORY all`. 
 - `artifacts/wire-telemetry` includes standalone GNSS, real NTRIP exchange on loopback, RTK acquisition, no-fix, silence and stationary reacquisition. `artifacts/operator-recording` covers snapshots, clock-correct playback and observation isolation.
 - Both fast-plant missions select NMEA. The Gazebo missions select UBX. Each run counts qualified fixes and records whether the receiver supplied directional evidence. V1 serial NMEA gets a separate raw checksum, coordinate, UTC and quality test in `artifacts/v1-nmea`.
 
+## Local qualification on 11 December 2026
+
+On x86_64, source `7d481f708aa26e5c92aaaa89a8592951b5462a03` passed the complete `test-workspace all` run on isolated loopback with ROS 2 Lyrical, Gazebo Jetty and Fields2Cover enabled. Colcon reported 215 tests across 14 packages, zero errors, zero failures and one skip. The skipped case ran separately against the released Home Assistant integration. The standalone V1 bridge passed both native tests on a ROS-free host and in the ROS build image.
+
+| Firmware | Plant | GNSS | Mission process killed | Blade at kill (RPM) | Time to measured standstill (s) | Restored path sample |
+|---|---|---|---|---:|---:|---:|
+| V1 | Fast plant | NMEA | After a verified pause | 0 | 0.100 | 2 |
+| V1 | Gazebo Jetty | UBX | During a verified cut | 3250 | 0.800 | 6 |
+| V2 | Fast plant | NMEA | During a verified cut | 3250 | 0.801 | 6 |
+| V2 | Gazebo Jetty | UBX | After a verified pause | 0 | 0.100 | 2 |
+
+Each run restored the job, plan, segment and last confirmed sample. After an explicit Resume, each mower verified its cut and returned to measured dock contact and charging. The separate outline run verified all six cutting segments around the lawn and its raised bed. The simulated blade travelled 17.57 m. Minimum clearance between the moving chassis and the obstacle was 0.172 m.
+
+The editable classic Flutter app decoded the captured MQTT exchange. The modern app passed its schema and generated RPC checks. Home Assistant 2026.11.3 retained its entity identities and existing automation with the official OpenMower HACS 0.6.3 release. In Chrome, the owner console applied, saved and restored settings. It also displayed the sharing previews and handled consent downgrade and revocation. The packaged amd64 image `openmower-mower:7d481f708a` started unprivileged with zero motion permits and retained the simulation map across container runs.
+
+Regression tests cover charging ending while the stationary mower still touches the dock, a stale rotation estimate while parked, delayed or missing action results, and a fresh permit arriving during the hardware status poll. The mission queries the original goal ID. When its result remains unavailable, the mission retains confirmed mowing progress and requires an explicit Resume. In a separate startup under load, the Nav2 costmap waited for its map transform. All 822 recorded actuator commands inhibited the drive and blade. Include transform discovery and worst-case sensor-to-estimator delay in the Pi timing measurements.
+
+The qualification workstation keeps the JSON measurements, MCAP files and logs in `.ros2-work/production/qualification-7d481f708a/artifacts`. The client and browser records are in `.ros2-work/production/clients/7d481f708a`. CI produces corresponding scenario evidence under the selected build directory. [Test entry point](tools/test-workspace) · [CI workflow](../.github/workflows/ros2-simulation.yaml)
+
 ## Field gates
 
 | Gate | Evidence to record |
 |---|---|
-| Target computer | Native ARM64 build and boot on the supported Pi/OS, loaded image digest, device permissions, idle and mowing RAM/CPU, sensor rates, power-loss restart, and operator rollback rehearsal. |
+| Target computer | Native ARM64 build and boot on the supported Pi/OS, loaded image digest, device permissions, idle and mowing RAM/CPU, transform discovery, sensor rates and end-to-end timing under load, power-loss restart, and operator rollback rehearsal. |
 | Inhibited bench | Board/ESC/receiver identifiers and revisions, matching configured units, electrical direction, blade feedback capability, charge current and voltage limits. Record independent stop timing for stop/lift/bump, loss of board communications, and process death with a physically isolated blade. |
+| Controls on the mower | Verify the physical panel, target phones, manual controls and any deployed perimeter receiver against the same guarded state transitions. Record the board, driver and app versions used. |
 | Controlled lawn | Compare with ROS 1 on the same permitted course and calibrated mower. Record XY/yaw errors, reacquisition, cut/overlap, obstacle and boundary clearance, cross-track error, stopping distance and dock contact/charging for repeated approaches. Preserve the measured limits with the model profile. |
 | Optional telemetry service | Verify relay and aggregator operator independence, retention, access logging and opt-out against the actual deployment before enabling uploads. The mower remains usable at `NONE`. Removing a GPS datum preserves recognizable garden shapes in `FULL`. |
 
