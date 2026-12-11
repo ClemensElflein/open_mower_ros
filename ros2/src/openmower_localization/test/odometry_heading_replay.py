@@ -59,7 +59,8 @@ def main():
 
     def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False, charging=None,
              dock_variance=None, fix=True, absolute=False, repeated_fix=None,
-             repeated_wheel=None, repeated_gyro=None, complete=None, wheel_delay=0.012, previous_wheel=None):
+             repeated_wheel=None, repeated_gyro=None, complete=None, wheel_delay=0.012, previous_wheel=None,
+             wheel_through=None):
         nonlocal x, y, yaw, fix_position
         start = node.get_clock().now()
         last = time.monotonic()
@@ -77,6 +78,8 @@ def main():
 
             encoder = TwistStamped()
             capture = stamp - Duration(seconds=wheel_delay)
+            if wheel_through is not None:
+                capture = min(capture, wheel_through)
             encoder.header.stamp = repeated_wheel or capture.to_msg()
             encoder.twist.linear.x = speed
             encoder.twist.angular.z = previous_wheel if previous_wheel is not None and capture < start else wheel
@@ -232,15 +235,18 @@ def main():
         assert steady_turn and all(row.heading_valid for row in steady_turn), "Wheel latency spent verified turning yaw"
         check_yaw()
 
-        # Start the rate change just after a status so the next status sees
-        # fresh wheel samples that still describe the earlier turn rate.
+        # Start the rate change just after a status. Deliver fresh delayed
+        # wheel history through the earlier turn only, without bracketing the
+        # faster gyro. Keep the delay fixed so wheel epochs never jump back.
         first = len(status)
         emit(2 * STATUS_PERIOD, turn=0.8, gyro=0.8, wheel=0.8, wheel_delay=delay,
              complete=lambda: len(status) > first)
-        pending = emit(0.12, turn=3.0, gyro=3.0, wheel=3.0, wheel_delay=0.12, previous_wheel=0.8)
+        wheel_through = node.get_clock().now()
+        pending = emit(0.12, turn=3.0, gyro=3.0, wheel=0.8, wheel_delay=delay, wheel_through=wheel_through)
         assert any(row.position_valid and row.odometry_valid and not row.heading_valid
                    and row.fault_code == "HEADING_CONFIDENCE_EXHAUSTED" for row in pending), (
-            "Unbracketed and uncorroborated rotation qualified heading"
+            "Expected confidence exhaustion from unbracketed rotation",
+            [(row.position_valid, row.odometry_valid, row.heading_valid, row.fault_code) for row in pending],
         )
 
         assert frozen_wheel.fault_code == frozen_gyro.fault_code == "HEADING_MOTION_STALE"
