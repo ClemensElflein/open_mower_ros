@@ -177,7 +177,24 @@ int main() {
   check(authority.command(session, 1, {.linear = 0.2, .blade = true}, now, now));
   check(authority.target(now + 100ms).blade);
   check(!authority.command(session, 1, {.linear = 0.2, .blade = true}, now, now + 200ms));
-  check(authority.target(now + 251ms).linear == 0);
+  check(authority.target(now + 250ms - 1ns).blade);
+  check(authority.target(now + 250ms).linear == 0);
+
+  // The hardware snapshot can predate a permit accepted while the writer waits.
+  const auto snapshot_time = now + 300ms;
+  const auto issued = snapshot_time + 40ms;
+  const auto accepted = issued + 100ms;
+  const Target permit{.linear = 0.2, .blade = true, .blade_request_id = 42};
+  check(!authority.command(session, 2, permit, accepted + 1ns, accepted));
+  check(!authority.command(session, 2, permit, accepted - 250ms, accepted));
+  check(authority.command(session, 2, permit, issued, accepted));
+  check(authority.target(snapshot_time).blade_request_id == 0);
+  check(authority.target(accepted - 1ns).linear == 0);
+  const auto active = authority.target(accepted);
+  check(active.linear == permit.linear && active.blade && active.blade_request_id == permit.blade_request_id);
+  check(authority.target(issued + 250ms - 1ns).blade_request_id == permit.blade_request_id);
+  const auto expired = authority.target(issued + 250ms);
+  check(expired.linear == 0 && !expired.blade && expired.blade_request_id == 0);
   authority.invalidate();
   authority.update(ready, now);
   check(!authority.command(session, 2, {.linear = 0.2}, now, now));

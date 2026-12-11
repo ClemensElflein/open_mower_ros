@@ -96,7 +96,7 @@ class Authority {
   uint64_t epoch_{}, sequence_{};
   Evidence evidence_{};
   Target target_{};
-  Clock::time_point target_time_{}, ack_time_{}, rearm_after_{};
+  Clock::time_point target_time_{}, target_expires_{}, ack_time_{}, rearm_after_{};
   bool commissioned_{};
   bool latched_{};
   bool storage_ok_{true};

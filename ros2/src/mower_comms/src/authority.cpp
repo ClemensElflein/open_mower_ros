@@ -14,6 +14,7 @@
 namespace mower_comms {
 namespace {
 constexpr auto blade_sample_max_age = 1500ms;
+constexpr auto permit_lifetime = 250ms;
 // Upper bounds include the command watchdog, its scheduling interval and
 // transport/actuator margin. RPM delays bound caching before the wire report.
 constexpr BladeTiming native_blade_timing{1200ms, 300ms};
@@ -160,7 +161,8 @@ bool Authority::drive_ready() const {
 }
 
 bool Authority::command(const std::string& session, uint64_t sequence, Target target, Clock::time_point issued, Clock::time_point now) {
-  if (session != session_ || sequence <= sequence_ || issued <= rearm_after_ || !drive_ready()) return false;
+  if (session != session_ || sequence <= sequence_ || issued <= rearm_after_ || issued > now ||
+      now - issued >= permit_lifetime || !drive_ready()) return false;
   sequence_ = sequence;
   if (!std::isfinite(target.linear) || !std::isfinite(target.angular)) {
     target_ = {};
@@ -170,6 +172,7 @@ bool Authority::command(const std::string& session, uint64_t sequence, Target ta
   target.blade = target.blade && evidence_.blade_healthy;
   target_ = target;
   target_time_ = now;
+  target_expires_ = issued + permit_lifetime;
   return true;
 }
 
@@ -197,10 +200,11 @@ void Authority::storage_complete(bool value, bool ok, Clock::time_point now) {
 }
 
 Target Authority::target(Clock::time_point now) {
-  if (!drive_ready() || target_time_ == Clock::time_point{} || now < target_time_ || now - target_time_ >= 250ms) {
+  if (!drive_ready() || target_time_ == Clock::time_point{} || now >= target_expires_) {
     target_ = {};
     target_time_ = {};
   }
-  return target_;
+  // An older observation cannot use a permit accepted after it.
+  return now < target_time_ ? Target{} : target_;
 }
 }  // namespace mower_comms

@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <thread>
@@ -159,6 +160,7 @@ class Supervisor final {
     Clock::time_point next_heartbeat{}, next_diagnostic{}, next_telemetry{};
     while (!stop.stop_requested() && rclcpp::ok()) {
       const auto sample = shared_.get();
+      std::unique_lock lock(mutex_);
       const auto now = Clock::now();
       const bool online = sample.peers_match && sample.compatible && safety_services_claimed(sample);
       constexpr uint16_t unclear = EmergencyReason::SERVICE_NOT_READY | EmergencyReason::TIMEOUT_INPUTS |
@@ -217,27 +219,24 @@ class Supervisor final {
           config_.motor_hot, config_.motor_cold, std::chrono::milliseconds(config_.motor_temperature_timeout_ms));
       msg.motor_hot = heat_.hot();
 
-      Target target;
-      bool clear, storage_ok;
-      {
-        std::scoped_lock lock(mutex_);
-        if (generation_ != sample.generation) {
-          generation_ = sample.generation;
-          authority_.invalidate();
-        }
-        authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
-            emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
-            wheel_feedback, msg.blade_power_available && blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
-                contact_known_during_failure &&
-                (!config_.motor_temperature_required || temperature.has_value()),
-            sample.emergency_time}, now);
-        msg.session_id = authority_.session();
-        msg.emergency_latched = authority_.latched() || (emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0);
-        msg.drive_ready = authority_.drive_ready();
-        storage_ok = authority_.storage_ok();
-        target = authority_.target(now);
-        clear = authority_.clear_requested(now);
+      if (generation_ != sample.generation) {
+        generation_ = sample.generation;
+        authority_.invalidate();
       }
+      const auto authority_now = Clock::now();
+      authority_.update({msg.online, msg.emergency_known, msg.emergency_active,
+          emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0,
+          wheel_feedback, msg.blade_power_available && blade_feedback && !msg.motor_hot && !msg.charging && !msg.dock_contact &&
+              contact_known_during_failure &&
+              (!config_.motor_temperature_required || temperature.has_value()),
+          sample.emergency_time}, authority_now);
+      msg.session_id = authority_.session();
+      msg.emergency_latched = authority_.latched() || (emergency_sample && (sample.emergency & EmergencyReason::LATCH) != 0);
+      msg.drive_ready = authority_.drive_ready();
+      const bool storage_ok = authority_.storage_ok();
+      auto target = authority_.target(authority_now);
+      const bool clear = authority_.clear_requested(authority_now);
+      lock.unlock();
       if (!storage_ok) msg.fault_code = "HARDWARE_EMERGENCY_STORAGE";
       else if (!sample.peers_match) msg.fault_code = "XBOT_PEER_UNAVAILABLE";
       else if (!sample.compatible) msg.fault_code = "XBOT_FIRMWARE_PENDING";
@@ -316,9 +315,11 @@ class Supervisor final {
  private:
   void command(const ActuatorCommand& msg) {
     const rclcpp::Time stamp(msg.header.stamp, node_->get_clock()->get_clock_type());
-    const auto now = node_->now();
-    if (stamp.nanoseconds() <= 0 || stamp > now || (now - stamp).nanoseconds() >= 250'000'000LL ||
+    const auto arrival = Clock::now();
+    const auto arrival_ros = node_->now();
+    if (stamp.nanoseconds() <= 0 || stamp > arrival_ros ||
         (!msg.header.frame_id.empty() && msg.header.frame_id != config_.base_frame)) return;
+    const auto issued_at_arrival = arrival - std::chrono::nanoseconds((arrival_ros - stamp).nanoseconds());
     const std::scoped_lock lock(mutex_);
     if (msg.session_id != authority_.session()) return;
     if (msg.session_id != last_command_session_) {
@@ -330,9 +331,13 @@ class Supervisor final {
         msg.enable_drive ? msg.twist.angular.z : 0,
         msg.enable_blade && config_.enable_blade && (!msg.reverse_blade || config_.blade_reversible),
         msg.reverse_blade, msg.blade_request_id};
-    const auto received = Clock::now();
-    const auto issued = received - std::chrono::nanoseconds((now - stamp).nanoseconds());
-    if (authority_.command(msg.session_id, msg.sequence, requested, issued, received)) {
+    const auto processing = Clock::now();
+    const auto processing_ros = node_->now();
+    if (stamp > processing_ros) return;
+    const auto issued_at_processing = processing - std::chrono::nanoseconds((processing_ros - stamp).nanoseconds());
+    // Keep the earlier deadline if ROS time pauses or changes while the permit waits.
+    const auto issued = std::min(issued_at_arrival, issued_at_processing);
+    if (authority_.command(msg.session_id, msg.sequence, requested, issued, Clock::now())) {
       last_command_stamp_ = stamp.nanoseconds();
     }
   }
