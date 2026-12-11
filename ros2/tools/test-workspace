@@ -65,12 +65,11 @@ ROS_DOMAIN_ID=71 python3 "$repo_dir/ros2/test/maps/qualify.py" \
   --artifacts "$work_dir/artifacts/real-maps" || map_result=1
 ROS_DOMAIN_ID=72 python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
   --maps "$repo_dir/ros2/test/maps" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
-ctest --test-dir native-build --output-on-failure --timeout 120 --output-junit "$results/standalone-v1.xml"
 result=0
+ctest --test-dir native-build --output-on-failure --timeout 120 --output-junit "$results/standalone-v1.xml" || result=$?
 colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
 colcon test-result --verbose > "$results/colcon.txt" || result=$?
 cat "$results/colcon.txt"
-if [[ "$result" != 0 ]]; then exit "$result"; fi
 # Each graph gets an independent DDS domain, including discovery after teardown.
 scenario_domain=30
 providers=(slic3r example legacy)
@@ -123,4 +122,5 @@ python3 "$repo_dir/ros2/src/mower_comms/test/wire_telemetry.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/wire-telemetry"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_bringup/test/recording_roundtrip.py" --artifacts "$work_dir/artifacts/operator-recording"
+if [[ "$result" != 0 ]]; then exit "$result"; fi
 exit "$map_result"
