@@ -13,6 +13,7 @@ import rclpy
 from rclpy.action import ActionServer
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.time import Time
 
 from mission_parity_test import mission
 from mission_ros_test import Fixture, until
@@ -54,10 +55,33 @@ class ResultFixture(Fixture):
         self.cut_id = None
         self.emergency_active = self.emergency_latched = False
         self.navigation_active = True
+        self.observed_hardware = None
         self.undock_id = None
         self.first_undock_done = threading.Event()
         self.servers[1].destroy()
         self.servers[1] = self.result_server = ResultFaultServer(self, reply_to_retry)
+
+    def blade_evidence(self, hardware, output, active):
+        super().blade_evidence(hardware, output, active)
+        if self.publish_hardware:
+            self.observed_hardware = hardware
+
+    def stopped_after_discovery(self, stop):
+        hardware = self.observed_hardware
+        output, received = self._permit
+        if hardware is None or output.session_id != hardware.session_id or not hardware.session_id:
+            return False
+        now = self.get_clock().now().nanoseconds
+        stopped_at = Time.from_msg(stop.header.stamp).nanoseconds
+        for sample in hardware, output:
+            stamp = Time.from_msg(sample.header.stamp).nanoseconds
+            if stamp <= stopped_at or not 0 <= now - stamp < 200_000_000:
+                return False
+        return (time.monotonic() - received < 0.2 and hardware.online and hardware.emergency_known
+                and not hardware.emergency_active and not hardware.emergency_latched
+                and hardware.dock_contact and hardware.charging and hardware.blade_feedback_valid
+                and abs(hardware.blade_rpm) < 1 and not output.enable_drive and not output.enable_blade
+                and self.enabled_drive_count == self.enabled_blade_count == 0)
 
     def follow(self, goal):
         first_undock = self.undock_id is None and goal.request.controller_id == "DockPath"
@@ -78,9 +102,32 @@ def saved_checkpoint(checkpoint):
     return shlex.split(checkpoint.read_text().splitlines()[1])
 
 
-def start_undock(fixture, checkpoint):
-    fixture.await_state(lambda value: value.state == "Docked" and "StartMowing" in value.allowed_commands,
-                        "docked start readiness")
+def start_undock(fixture, checkpoint, *, force_discovery_stop=False):
+    if force_discovery_stop:
+        # Hold the feed through the real startup interlock before the cut-error case.
+        stop = fixture.await_state(lambda value: value.state == "Emergency", "cold hardware discovery stop")
+        assert stop.reason_code == "HARDWARE_STATUS_UNKNOWN" and fixture.observed_hardware is None, stop
+        assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+        fixture.publish_hardware = True
+
+    def docked(value):
+        return (value.state == "Docked" and "StartMowing" in value.allowed_commands
+                and fixture.command_client.service_is_ready())
+
+    initial = fixture.await_state(lambda value: value.state == "Emergency" or docked(value),
+                                  "docked start readiness or hardware discovery stop")
+    if initial.state == "Emergency":
+        assert initial.reason_code == "HARDWARE_STATUS_UNKNOWN" and not initial.job_id, initial
+        fixture.await_state(lambda value: value.state == "Emergency" and value.session_id == initial.session_id
+                            and value.reason_code == "HARDWARE_STATUS_UNKNOWN"
+                            and "AcknowledgeEmergency" in value.allowed_commands
+                            and fixture.command_client.service_is_ready() and fixture.stopped_after_discovery(initial),
+                            "fresh matched hardware and inhibited actuators after startup discovery")
+        assert fixture.send("AcknowledgeEmergency", "startup-discovery-ack").accepted
+        fixture.await_state(lambda value: value.session_id == initial.session_id and docked(value),
+                            "docked after explicit startup acknowledgement")
+        assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+
     assert fixture.send("StartMowing", "undock").accepted
     fixture.await_state(lambda value: value.state == "Undocking", "active undock")
     uuid = until(lambda: fixture.undock_id, "exact undock UUID")
@@ -125,7 +172,7 @@ def scenario(fixture, executor, executable, graph, checkpoint, reply_to_retry):
 
 def cut_error_scenario(fixture, executable, graph, checkpoint):
     with mission(executable, graph, checkpoint):
-        _, job = start_undock(fixture, checkpoint)
+        _, job = start_undock(fixture, checkpoint, force_discovery_stop=True)
         fixture.await_state(lambda value: value.state == "Cutting", "cut with live blade confirmation")
         failed = fixture.await_state(
             lambda value: value.state == "Paused" and value.reason_code == "NAVIGATION_FAILED"
@@ -169,6 +216,8 @@ def main():
     try:
         for case in ("retry", "missing", "cut_error", "terminal_emergency", "cancel_emergency"):
             fixture = ResultFixture(case in ("retry", "cut_error"), fault_cut=case == "cut_error")
+            fixture.hardware_link = (f"action-result-{case}", True)
+            fixture.publish_hardware = case != "cut_error"
             executor = MultiThreadedExecutor(num_threads=4)
             executor.add_node(fixture)
             worker = threading.Thread(target=executor.spin)
@@ -189,6 +238,9 @@ def main():
                 firmware.join(timeout=3)
                 executor.shutdown()
                 worker.join(timeout=5)
+                for server in fixture.servers:
+                    server.destroy()
+                fixture.follow_client.destroy()
                 fixture.destroy_node()
     finally:
         rclpy.shutdown()
