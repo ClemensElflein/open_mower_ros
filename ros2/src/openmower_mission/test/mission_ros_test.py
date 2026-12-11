@@ -52,8 +52,7 @@ class Fixture(Node):
         self.position_accuracy = 0.02
         self.position_variance = 0.0
         self.last = time.monotonic()
-        self.command_received = 0.0
-        self.output = ActuatorCommand()
+        self._permit = (ActuatorCommand(), 0.0)
         self.state = MissionState()
         self.events = []
         self.feedback_available = True
@@ -69,6 +68,8 @@ class Fixture(Node):
         self.allow_follow = threading.Event()
         self.follow_request_arrived = threading.Event()
         self.block_follow = False
+        self.allow_cancel_completion = threading.Event()
+        self.allow_cancel_completion.set()
         self.release_unrelated = threading.Event()
         self.cancelled_uuids = []
         self.cancel_requests = {}
@@ -150,9 +151,12 @@ class Fixture(Node):
                 return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
+    @property
+    def output(self):
+        return self._permit[0]
+
     def receive(self, message):
-        self.output = message
-        self.command_received = time.monotonic()
+        self._permit = (message, time.monotonic())
         self.enabled_blade_count += message.enable_blade
         self.enabled_drive_count += message.enable_drive
 
@@ -176,10 +180,11 @@ class Fixture(Node):
         return msg
 
     def plant(self):
+        output, received = self._permit
         current = time.monotonic()
-        active = current - self.command_received < 0.2 and not self.emergency_active and not self.emergency_latched
-        if active and self.output.enable_drive:
-            self.x += min(0.04, current - self.last) * self.output.twist.linear.x
+        active = current - received < 0.2 and not self.emergency_active and not self.emergency_latched
+        if active and output.enable_drive:
+            self.x += min(0.04, current - self.last) * output.twist.linear.x
         self.last = current
         pose = self.pose(self.x)
         location = PoseWithCovarianceStamped()
@@ -200,17 +205,16 @@ class Fixture(Node):
                                   emergency_active=self.emergency_active, emergency_latched=self.emergency_latched,
                                   drive_ready=True, blade_power_available=True, blade_feedback_valid=self.feedback_available,
                                   blade_reversible=self.blade_reversible,
-                                  blade_rpm=self.measured_blade_rpm(active), fault_code=self.measured_hardware_fault(),
+                                  blade_rpm=self.measured_blade_rpm(output, active),
                                   dock_contact=dock_contact, charging=dock_contact, battery_full=dock_contact and self.battery_full)
         hardware.header.stamp = pose.header.stamp
-        self.blade_evidence(hardware, active)
+        self.blade_evidence(hardware, output, active)
         if self.publish_hardware:
             self.hardware_pub.publish(hardware)
         if self.manual_request is not None:
             self.velocity(self.manual_request, manual=True)
 
-    def blade_evidence(self, hardware, active):
-        output = self.output
+    def blade_evidence(self, hardware, output, active):
         if not active or not hardware.blade_feedback_valid or output.session_id != hardware.session_id:
             return
         hardware.blade_request_id = output.blade_request_id
@@ -223,11 +227,8 @@ class Fixture(Node):
         elif abs(hardware.blade_rpm) < 1:
             hardware.blade_request_state = HardwareStatus.BLADE_REST_CONFIRMED
 
-    def measured_blade_rpm(self, active):
-        return (-950.0 if self.output.reverse_blade else 950.0) if active and self.output.enable_blade else 0.0
-
-    def measured_hardware_fault(self):
-        return ""
+    def measured_blade_rpm(self, output, active):
+        return (-950.0 if output.reverse_blade else 950.0) if active and output.enable_blade else 0.0
 
     def get_map(self, _request, reply):
         reply.success = True
@@ -299,6 +300,8 @@ class Fixture(Node):
                 for _ in range(10):
                     self.velocity(0.4)
                     time.sleep(0.025)
+                while not self.allow_cancel_completion.wait(timeout=0.025):
+                    self.velocity(0.4)
                 goal.canceled()
                 return action.Result()
             distance = target - self.x
@@ -467,10 +470,16 @@ def scenario(fixture, executable, chart, directory):
                             "first contiguous cut")
         assert not fixture.send("DeleteMaps", "clear-while-cutting").accepted
         assert fixture.saved_map is None
-        assert fixture.send("Pause", "pause").accepted
-        until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade, "inhibited permits")
-        between = fixture.send("Resume", "resume-while-cancelling")
-        assert not between.accepted and between.reason_code == "PREVIOUS_GOAL_NOT_IDLE", between
+        fixture.allow_cancel_completion.clear()
+        try:
+            assert fixture.send("Pause", "pause").accepted
+            fixture.await_state(lambda value: value.state == "Paused" and value.substate == "Cancelling",
+                                "paused while the controller still owns the previous goal")
+            until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade, "inhibited permits")
+            between = fixture.send("Resume", "resume-while-cancelling")
+            assert not between.accepted and between.reason_code == "PREVIOUS_GOAL_NOT_IDLE", between
+        finally:
+            fixture.allow_cancel_completion.set()
         original = fixture.await_state(lambda value: value.state == "Paused" and "Resume" in value.allowed_commands,
                                        "terminal cancellation")
         assert original.confirmed_index == 1

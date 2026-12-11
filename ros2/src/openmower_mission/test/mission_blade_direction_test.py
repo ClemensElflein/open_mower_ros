@@ -28,8 +28,8 @@ class DirectionFixture(Fixture):
         self.blade_report = "previous_request"
         self.reported_blade = HardwareStatus()
 
-    def blade_evidence(self, hardware, active):
-        super().blade_evidence(hardware, active)
+    def blade_evidence(self, hardware, output, active):
+        super().blade_evidence(hardware, output, active)
         if hardware.blade_request_state == HardwareStatus.BLADE_POWER_SENT:
             report = self.blade_report
             if report == "previous_request":
@@ -40,10 +40,10 @@ class DirectionFixture(Fixture):
                 hardware.blade_request_state = HardwareStatus.BLADE_DIRECTION_WAIT
                 hardware.blade_rpm_after_power = False
             elif report == "at_speed":
-                hardware.blade_rpm = super().measured_blade_rpm(active)
+                hardware.blade_rpm = super().measured_blade_rpm(output, active)
         self.reported_blade = hardware
 
-    def measured_blade_rpm(self, _active):
+    def measured_blade_rpm(self, _output, _active):
         return 0.0
 
 
@@ -58,7 +58,8 @@ def wait_for_direction_guard(fixture, state, phase, revision=None):
     drive = fixture.enabled_drive_count
     time.sleep(SPINUP_SECONDS + 0.25)
     assert fixture.state.revision == held.revision and fixture.state.substate == held.substate, (phase, fixture.state)
-    assert fixture.output.enable_blade and fixture.output.blade_request_id == permit.blade_request_id, (phase, fixture.output)
+    output = fixture.output
+    assert output.enable_blade and output.blade_request_id == permit.blade_request_id, (phase, output)
     assert fixture.enabled_drive_count == drive, (phase, fixture.output)
     return permit
 

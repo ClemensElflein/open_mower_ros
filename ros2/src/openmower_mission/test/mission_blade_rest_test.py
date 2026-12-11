@@ -32,16 +32,16 @@ class CoastFixture(Fixture):
         super().receive(message)
         self.blade_energized |= message.enable_blade
 
-    def blade_evidence(self, hardware, active):
-        super().blade_evidence(hardware, active)
+    def blade_evidence(self, hardware, output, active):
+        super().blade_evidence(hardware, output, active)
         if self.cached_zero and hardware.blade_request_state == HardwareStatus.BLADE_REST_CONFIRMED:
             # A cached pre-stop sample is being republished under a new aggregate header.
             hardware.blade_request_state = HardwareStatus.BLADE_REQUEST_NONE
 
-    def measured_blade_rpm(self, active):
-        if self.cached_zero or (self.suppress_power_rpm and self.output.enable_blade):
+    def measured_blade_rpm(self, output, active):
+        if self.cached_zero or (self.suppress_power_rpm and output.enable_blade):
             return 0.0
-        powered = super().measured_blade_rpm(active)
+        powered = super().measured_blade_rpm(output, active)
         return powered or (350.0 if self.coasting and self.blade_energized else 0.0)
 
     def navigate(self, goal):

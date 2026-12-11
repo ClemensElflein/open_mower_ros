@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -30,7 +31,17 @@ extern "C" int fsync(int fd) {
           if (!delayed[progress].exchange(true)) {
             const char* stage = progress ? "progress" : "ownership";
             std::ofstream(markers, std::ios::app) << stage << " begin\n";
-            std::this_thread::sleep_for(std::chrono::milliseconds(450));
+            const auto* release = std::getenv("OPENMOWER_TEST_RELEASE_OWNERSHIP");
+            if (!progress && release) {
+              // Give the test time to observe the stop permit before releasing fsync.
+              using namespace std::chrono_literals;
+              const auto deadline = std::chrono::steady_clock::now() + 3s;
+              while (!std::filesystem::exists(release) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(5ms);
+              }
+            } else {
+              std::this_thread::sleep_for(std::chrono::milliseconds(450));
+            }
             std::ofstream(markers, std::ios::app) << stage << " end\n";
           }
         }
