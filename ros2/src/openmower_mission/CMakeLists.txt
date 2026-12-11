@@ -91,6 +91,11 @@ if(BUILD_TESTING)
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml" $<TARGET_FILE:checkpoint_delay>)
   set_tests_properties(mission_checkpoint_delay_test PROPERTIES TIMEOUT 30 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=93")
+  add_test(NAME mission_start_checkpoint_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_start_checkpoint_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml" $<TARGET_FILE:checkpoint_delay>)
+  set_tests_properties(mission_start_checkpoint_test PROPERTIES TIMEOUT 40 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=94")
   add_test(NAME mission_blade_rest_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_blade_rest_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")

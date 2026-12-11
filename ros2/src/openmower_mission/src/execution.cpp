@@ -239,9 +239,9 @@ void MissionNode::tick_schedule() {
     return;
   }
   if (readiness_since_ == Clock::time_point{}) readiness_since_ = Clock::now();
-  if (Clock::now() - readiness_since_ >= seconds(battery_ready_seconds_) &&
-      rejection(state_, Command::Start, c).empty()) {
-    start(false, "");
+  const auto command = c.has_job ? Command::Resume : Command::Start;
+  if (Clock::now() - readiness_since_ >= seconds(battery_ready_seconds_) && rejection(state_, command, c).empty()) {
+    start(command, "");
   }
 }
 

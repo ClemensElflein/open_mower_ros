@@ -1298,21 +1298,24 @@ void MissionNode::handle(const Control::Request& request, Control::Response& res
     receipts_->reserve(request.request_id, fingerprint, revision_);
     try {
       const auto requested = parse_command(request.command);
-      const auto denied = request.check_revision && request.expected_revision != revision_
-                              ? std::string_view("STALE_STATE_REVISION")
-                              : rejection(state_, requested, conditions());
+      auto denied = request.check_revision && request.expected_revision != revision_
+                        ? std::string_view("STALE_STATE_REVISION")
+                        : rejection(state_, requested, conditions());
+      if (denied.empty()) {
+        const auto previous_revision = revision_;
+        request_id_ = request.request_id;
+        denied = command(requested, request.argument);
+        if (!storage_ok_) throw std::runtime_error("Mission checkpoint could not be written");
+        if (denied.empty()) {
+          if (previous_revision == revision_) transition_to(state_, "COMMAND_ACCEPTED", {});
+          response.accepted = true;
+          response.reason_code = "ACCEPTED";
+          response.message = "Command accepted.";
+        }
+      }
       if (!denied.empty()) {
         response.reason_code = denied;
         response.message = message_for(denied);
-      } else {
-        const auto previous_revision = revision_;
-        request_id_ = request.request_id;
-        command(requested, request.argument);
-        if (!storage_ok_) throw std::runtime_error("Mission checkpoint could not be written");
-        if (previous_revision == revision_) transition_to(state_, "COMMAND_ACCEPTED", {});
-        response.accepted = true;
-        response.reason_code = "ACCEPTED";
-        response.message = "Command accepted.";
       }
     } catch (const std::exception& error) {
       response.reason_code = storage_ok_ ? "COMMAND_REJECTED" : "CHECKPOINT_UNAVAILABLE";
@@ -1345,7 +1348,8 @@ void MissionNode::reset_plan(Checkpoint& checkpoint) {
   checkpoint.confirmed = 0;
 }
 
-void MissionNode::start(bool preview, const std::string& area) {
+std::string_view MissionNode::start(Command action, const std::string& area) {
+  const bool preview = action == Command::Test;
   auto candidate = checkpoint_;
   if (!preview && !candidate.job_id.empty() && !area.empty() && area != candidate.area_id) {
     throw std::invalid_argument("Restart the interrupted area explicitly before changing areas.");
@@ -1367,9 +1371,21 @@ void MissionNode::start(bool preview, const std::string& area) {
     choose_blade_direction(new_job, false);
     if (!persist()) {
       pause("CHECKPOINT_UNAVAILABLE", "Cannot start a job without a durable checkpoint.");
-      return;
+      return "CHECKPOINT_UNAVAILABLE";
     }
   }
+  // The checkpoint write can outlast the freshness window of the admission evidence.
+  const auto current = conditions();
+  if (const auto denied = rejection(state_, action, current); !denied.empty()) {
+    if (!preview) {
+      auto_armed_ = auto_return_ = resume_after_charge_ = false;
+      readiness_since_ = {};
+      test_ = false;
+      advance(Event::Fault, std::string(denied), message_for(denied));
+    }
+    return denied;
+  }
+
   segments_.clear();
   test_ = preview;
   test_area_id_ = preview ? selected : std::string{};
@@ -1378,24 +1394,24 @@ void MissionNode::start(bool preview, const std::string& area) {
   auto_armed_ = !preview && mode_ == "auto";
   resume_after_charge_ = !preview && mode_ != "manual";
   dock_retries_ = 0;
-  dispatch_outcome(outcome(state_, preview ? Command::Test : Command::Start, conditions()),
-                   preview ? "BLADE_OFF_TEST_STARTED" : "MOWING_AUTHORIZED", {});
+  dispatch_outcome(outcome(state_, action, current), preview ? "BLADE_OFF_TEST_STARTED" : "MOWING_AUTHORIZED");
+  return {};
 }
 
-void MissionNode::command(Command action, const std::string& argument) {
+std::string_view MissionNode::command(Command action, const std::string& argument) {
   switch (action) {
     case Command::Start:
     case Command::Resume:
-    case Command::Test: start(action == Command::Test, argument); return;
-    case Command::Acknowledge: acknowledge(); return;
+    case Command::Test: return start(action, argument);
+    case Command::Acknowledge: acknowledge(); return {};
     case Command::Pause:
       if (state_ == State::Recording) {
         stop_manual_mowing("OPERATOR_PAUSE");
-        return;
+        return {};
       }
       auto_return_ = auto_armed_ = resume_after_charge_ = false;
       pause("OPERATOR_PAUSE", "Paused by the operator.");
-      return;
+      return {};
     case Command::Dock: {
       const auto signal = outcome(state_, action, conditions());
       auto_armed_ = resume_after_charge_ = false;
@@ -1416,10 +1432,10 @@ void MissionNode::command(Command action, const std::string& argument) {
         auto_return_ = false;
         dispatch_outcome(signal, "RETURN_TO_DOCK");
       }
-      return;
+      return {};
     }
     case Command::SkipSegment:
-    case Command::SkipArea: skip(action == Command::SkipArea); return;
+    case Command::SkipArea: skip(action == Command::SkipArea); return {};
     case Command::RestartArea: {
       if (map_.areas().empty()) throw std::invalid_argument("Record a mowing area before restarting the job.");
       const auto area = argument.empty() ? checkpoint_.area_id : argument;
@@ -1434,7 +1450,7 @@ void MissionNode::command(Command action, const std::string& argument) {
       publish_plan({});
       persist();
       transition_to(state_, "JOB_AREA_RESTARTED", "Issue a separate command to resume mowing.");
-      return;
+      return {};
     }
     case Command::DiscardJob:
       checkpoint_.job_id.clear();
@@ -1448,7 +1464,7 @@ void MissionNode::command(Command action, const std::string& argument) {
       publish_plan({});
       persist();
       transition_to(state_, "JOB_DISCARDED", {});
-      return;
+      return {};
     case Command::Record: {
       if (map_.revision().empty()) throw std::invalid_argument("Wait for the map service before recording.");
       if (!argument.empty() && argument != "manual" && argument != "automatic" && argument != "legacy") {
@@ -1462,20 +1478,20 @@ void MissionNode::command(Command action, const std::string& argument) {
       recording.legacy = argument == "legacy";
       recording_ = std::move(recording);
       dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_STARTED");
-      return;
+      return {};
     }
     case Command::Sample:
       if (argument == "gamepad" && (!recording_ || !recording_->collecting || recording_->automatic)) {
         throw std::invalid_argument("Start polygon collection and select manual points before sampling.");
       }
       record_sample();
-      return;
+      return {};
     case Command::BeginPolygon:
       if (!recording_->samples.empty()) finish_recording_part();
       recording_->type = recording_->area_id.empty() ? "mow" : "obstacle";
       recording_->collecting = true;
       transition_to(state_, "RECORDING_COLLECTION_STARTED", {});
-      return;
+      return {};
     case Command::FinishPolygon:
       recording_->collecting = false;
       if (recording_->samples.size() < 3) {
@@ -1486,8 +1502,8 @@ void MissionNode::command(Command action, const std::string& argument) {
         finish_recording_part();
         transition_to(state_, "RECORDING_COLLECTION_STOPPED", {});
       }
-      return;
-    case Command::ToggleRecording: toggle_recording(); return;
+      return {};
+    case Command::ToggleRecording: toggle_recording(); return {};
     case Command::EnableAutomaticCollection:
     case Command::DisableAutomaticCollection:
     case Command::ToggleAutomaticCollection:
@@ -1497,34 +1513,34 @@ void MissionNode::command(Command action, const std::string& argument) {
       recording_->automatic = action == Command::EnableAutomaticCollection ||
                               (action == Command::ToggleAutomaticCollection && !recording_->automatic);
       transition_to(state_, recording_->automatic ? "RECORDING_AUTOMATIC_ENABLED" : "RECORDING_AUTOMATIC_DISABLED", {});
-      return;
+      return {};
     case Command::StartManualMowing:
       choose_blade_direction(false, true);
       manual_mowing_ = true;
       manual_blade_confirmed_ = false;
       blade_spinup_.emplace(BladeSpinUp{Clock::now()});
       transition_to(state_, "MANUAL_MOWING_AUTHORIZED", {});
-      return;
-    case Command::StopManualMowing: stop_manual_mowing("MANUAL_MOWING_STOPPED"); return;
+      return {};
+    case Command::StopManualMowing: stop_manual_mowing("MANUAL_MOWING_STOPPED"); return {};
     case Command::RecordHole:
     case Command::RecordNavigation:
     case Command::RecordDock:
       if (!recording_) throw std::logic_error("Recording is not initialized");
       if (action == Command::RecordDock && (argument == "sample" || argument == "legacy")) {
         sample_dock();
-        return;
+        return {};
       }
       finish_recording_part();
       recording_->type =
           action == Command::RecordHole ? "obstacle" : (action == Command::RecordNavigation ? "nav" : "dock");
-      return;
+      return {};
     case Command::SaveRecording:
       if (argument == "mow_keep" || argument == "navigation_keep") {
         save_recording(argument == "mow_keep" ? "mow" : "nav", true);
       } else {
         save_recording(argument);
       }
-      return;
+      return {};
     case Command::DeleteMaps: {
       if (map_.revision().empty()) throw std::runtime_error("Wait for a saved map revision before clearing the map.");
       auto empty = map_.edit();
@@ -1532,20 +1548,21 @@ void MissionNode::command(Command action, const std::string& argument) {
       empty["docking_stations"] = Json::array();
       empty.erase("selected_dock_id");
       commit_map(map_.revision(), empty.dump(), true);
-      return;
+      return {};
     }
     case Command::DiscardRecordingDraft:
       stop_manual_mowing("MANUAL_MOWING_STOPPED");
       reset_recording_draft(true);
       transition_to(state_, "RECORDING_DRAFT_DISCARDED", {});
-      return;
+      return {};
     case Command::DiscardRecording:
       recording_.reset();
       recording_pub_->publish(nav_msgs::msg::Path{});
       dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_DISCARDED");
-      return;
-    case Command::Unknown: throw std::invalid_argument("Unknown mission command");
+      return {};
+    case Command::Unknown: break;
   }
+  throw std::invalid_argument("Unknown mission command");
 }
 
 void MissionNode::record_sample() {

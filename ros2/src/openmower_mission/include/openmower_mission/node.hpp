@@ -189,8 +189,8 @@ class MissionNode final : public rclcpp::Node {
   bool navigation_ready() const;
   void acknowledge();
   void handle(const Control::Request& request, Control::Response& response);
-  void command(Command command, const std::string& argument);
-  void start(bool preview, const std::string& area);
+  std::string_view command(Command command, const std::string& argument);
+  std::string_view start(Command command, const std::string& area);
   void tick_schedule();
   void tick_run();
   void record_sample();
