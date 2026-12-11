@@ -1,0 +1,10 @@
+{
+  "source": "Actual mower map distributed as the ROS 1 Docker simulator starter map, docker-simulation/data/ros/map.json at 99a9fdf92d5036c58f89dfc97dd507ec4d545e44.",
+  "sha256": "87c001a71a807870fc1b66216bbf52a6a0294174a5158014884e63269701c78b",
+  "minimum_planned_cut_percent_of_mowable_union": 45,
+  "raster_warnings": [
+    "J6rDH3axUXd8jye18k6oJmwdorpjeA9T: Self-intersection; area omitted from free space",
+    "DQOoKUHCUniOa9CcFZtjVkX63lJkFVHj: Self-intersection; area omitted from free space"
+  ],
+  "plan_rejections": {}
+}

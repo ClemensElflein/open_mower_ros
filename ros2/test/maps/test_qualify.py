@@ -1,0 +1,103 @@
+"""Checks for saved-map discovery and independent qualification guards."""
+
+import json
+import math
+
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid, Path
+from openmower_interfaces.action import PlanCoverage
+from openmower_interfaces.msg import CoverageSegment
+import pytest
+from shapely.geometry import Polygon, box
+
+from qualify import (discover_maps, expected_outcomes, make_goal, measure_plan, record_planned_coverage,
+                     rejection_kind, stock_settings, validate_grid)
+
+
+def area(points, **properties):
+    return {'id': 'lawn', 'outline': [{'x': x, 'y': y} for x, y in points],
+            'properties': {'type': 'mow', **properties}}
+
+
+def test_discovery_uses_named_map_folders_and_ignores_non_maps(tmp_path):
+    for name in ('second', 'first', 'unrelated'):
+        (tmp_path / name).mkdir()
+    for relative in ('first/map.json', 'second/map.json', 'unrelated/custom.json', 'map.json'):
+        (tmp_path / relative).write_text('{}')
+    assert discover_maps(tmp_path) == [tmp_path / 'first/map.json', tmp_path / 'second/map.json']
+
+
+def test_expected_diagnostics_cannot_apply_to_different_source_bytes(tmp_path):
+    path = tmp_path / 'map.json'
+    assert not expected_outcomes(path, 'actual')
+    path.with_name('expectations.json').write_text(json.dumps({'sha256': 'other'}))
+    with pytest.raises(ValueError, match='pinned to different map bytes'):
+        expected_outcomes(path, 'actual')
+
+
+@pytest.mark.parametrize('floor', ['-1', '101', '1e309', 'null', 'true', '"45"'])
+def test_optional_coverage_floor_must_be_a_finite_percentage(tmp_path, floor):
+    path = tmp_path / 'map.json'
+    path.with_name('expectations.json').write_text(
+        '{"sha256":"actual","minimum_planned_cut_percent_of_mowable_union":' + floor + '}',
+    )
+    with pytest.raises(ValueError, match='must be a finite number between 0 and 100'):
+        expected_outcomes(path, 'actual')
+
+
+def test_coverage_floor_rejects_a_shortened_plan_that_passes_clearance():
+    lawn = box(0.0, 0.0, 2.0, 2.0)
+    poses = [PoseStamped(), PoseStamped()]
+    for pose, x in zip(poses, (0.8, 1.2), strict=True):
+        pose.pose.position.x, pose.pose.position.y = x, 1.0
+    result = PlanCoverage.Result(
+        provider='slic3r', provider_version='test', plan_id='plan:shortened',
+        segments=[CoverageSegment(kind=CoverageSegment.CUT, path=Path(poses=poses))],
+    )
+    goal = PlanCoverage.Goal(clearance_radius=0.38, tracking_margin=0.13, cut_width=0.22)
+    _, swath, _ = measure_plan(result, lawn, lawn, goal)
+    report = {'minimum_planned_cut_percent_of_mowable_union': 45, 'errors': []}
+    record_planned_coverage(report, lawn, [swath] * 20 + [box(3.0, 3.0, 4.0, 4.0)])
+    assert report['planned_cut_swath_union_m2'] == pytest.approx(swath.area)
+    assert report['planned_cut_percent_of_mowable_union'] == pytest.approx(100.0 * swath.area / lawn.area)
+    assert report['errors'] == ['Planned cut coverage of the saved mowable union is '
+                                f'{100.0 * swath.area / lawn.area:.2f}% with a minimum requirement of 45%']
+
+
+def test_goal_inherits_legacy_sentinels_and_uses_the_wire_outline_heading(tmp_path):
+    lawn = area([(0, 0), (2.00000002, 0), (3, 1), (0, 1)],
+                outline_count=-1, outline_overlap_count=-1, outline_offset=None)
+    stock = stock_settings(tmp_path)
+    goal, effective = make_goal(lawn, {'areas': [lawn]}, 'revision', stock)
+    assert (goal.outline_count, goal.outline_overlap_count, goal.outer_offset) == (
+        stock['outline_count'], stock['outline_overlap_count'], stock['outer_offset'],
+    )
+    assert goal.outline.points[1].x == 2.0
+    assert goal.angle == pytest.approx(stock['angle'] + math.atan2(1, 3))
+    assert effective['clearance_radius'] == pytest.approx(math.hypot(0.30, 0.22))
+
+
+def test_independent_raster_check_rejects_free_cells_across_the_boundary():
+    grid = OccupancyGrid()
+    grid.header.frame_id = 'map'
+    grid.info.width, grid.info.height, grid.info.resolution = 3, 2, 0.05
+    grid.info.origin.orientation.w = 1.0
+    grid.data = [0, 0, 100, 0, 0, 100]
+    drivable = box(0.0, 0.0, 0.1, 0.1)
+    _, _, stats = validate_grid(grid, drivable)
+    assert stats['free_cells'] == 4
+    grid.data[2] = 0
+    with pytest.raises(ValueError, match='outside the saved drivable geometry'):
+        validate_grid(grid, drivable)
+
+
+def test_denials_identify_invalid_sources_and_verify_the_claimed_clearance():
+    goal = PlanCoverage.Goal(clearance_radius=0.38, tracking_margin=0.13, cut_width=0.22)
+    bow_tie = [(0, 0), (1, 1), (0, 1), (1, 0)]
+    reason = 'coverage outline: Self-intersection[0.5 0.5]'
+    assert rejection_kind(reason, area(bow_tie), Polygon(), goal) == 'invalid_outline'
+    narrow = [(0, 0), (0.8, 0), (0.8, 4), (0, 4)]
+    reason = 'area is too narrow for the mower clearance'
+    assert rejection_kind(reason, area(narrow), Polygon(narrow), goal) == 'too_narrow'
+    viable = [(0, 0), (2, 0), (2, 4), (0, 4)]
+    assert rejection_kind(reason, area(viable), Polygon(viable), goal) == 'planner_error'
