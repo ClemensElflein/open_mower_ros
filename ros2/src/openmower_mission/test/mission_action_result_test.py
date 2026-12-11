@@ -21,6 +21,7 @@ from mission_ros_test import Fixture, until
 class ResultFaultServer(ActionServer):
     def __init__(self, fixture, reply_to_retry):
         self.reply_to_retry = reply_to_retry
+        self.fault_cut = fixture.fault_cut
         self.requests = []
         self.original_request = None
         self.original_id = None
@@ -31,9 +32,14 @@ class ResultFaultServer(ActionServer):
         identity = bytes(request.goal_id.uuid).hex()
         self.requests.append(identity)
         if self.original_request is None:
-            self.original_request = request_header_and_message
-            self.original_id = identity
-        elif identity != self.original_id or self.reply_to_retry:
+            goal = self._goal_handles.get(bytes(request.goal_id.uuid))
+            if not self.fault_cut or (goal and goal.request.goal_checker_id == "cut_goal_checker"):
+                # Suppress the original request but leave the real terminal status
+                # and the result cache available for a second exact-UUID read.
+                self.original_request = request_header_and_message
+                self.original_id = identity
+                return
+        if identity != self.original_id or self.reply_to_retry:
             await super()._execute_get_result_request(request_header_and_message)
 
     async def send_delayed_original(self):
@@ -41,8 +47,10 @@ class ResultFaultServer(ActionServer):
 
 
 class ResultFixture(Fixture):
-    def __init__(self, reply_to_retry):
+    def __init__(self, reply_to_retry, fault_cut=False):
         super().__init__()
+        self.fault_cut = fault_cut
+        self.cut_id = None
         self.emergency_active = self.emergency_latched = False
         self.navigation_active = True
         self.undock_id = None
@@ -57,6 +65,11 @@ class ResultFixture(Fixture):
         outcome = super().follow(goal)
         if first_undock and goal.status == GoalStatus.STATUS_SUCCEEDED:
             self.first_undock_done.set()
+        if self.fault_cut and goal.request.goal_checker_id == "cut_goal_checker":
+            assert goal.status == GoalStatus.STATUS_SUCCEEDED
+            self.cut_id = bytes(goal.goal_id.uuid).hex()
+            outcome.error_code = FollowPath.Result.INVALID_PATH
+            outcome.error_msg = "Injected controller result error"
         return outcome
 
 
@@ -109,6 +122,22 @@ def scenario(fixture, executor, executable, graph, checkpoint, reply_to_retry):
             assert resumed.job_id == paused.job_id
 
 
+def cut_error_scenario(fixture, executable, graph, checkpoint):
+    with mission(executable, graph, checkpoint):
+        _, job = start_undock(fixture, checkpoint)
+        fixture.await_state(lambda value: value.state == "Cutting", "cut with live blade confirmation")
+        failed = fixture.await_state(
+            lambda value: value.state == "Paused" and value.reason_code == "NAVIGATION_FAILED"
+            and "Resume" in value.allowed_commands, "recovered payload's nonzero controller error", timeout=12,
+        )
+        assert failed.job_id == job and failed.segment_index == 0
+        assert failed.detail == "Injected controller result error"
+        assert fixture.result_server.original_id == fixture.cut_id
+        assert fixture.result_server.requests.count(fixture.cut_id) == 2
+        assert not any(event.reason_code in ("SEGMENT_CUT", "JOB_VERIFIED_COMPLETE") for event in fixture.events)
+        assert not fixture.output.enable_drive and not fixture.output.enable_blade
+
+
 def emergency_scenario(fixture, executable, graph, checkpoint, terminal_before_trip):
     with mission(executable, graph, checkpoint):
         if not terminal_before_trip:
@@ -137,8 +166,8 @@ def main():
     executable, graph = map(Path, sys.argv[1:])
     rclpy.init()
     try:
-        for case in ("retry", "missing", "terminal_emergency", "cancel_emergency"):
-            fixture = ResultFixture(case == "retry")
+        for case in ("retry", "missing", "cut_error", "terminal_emergency", "cancel_emergency"):
+            fixture = ResultFixture(case in ("retry", "cut_error"), fault_cut=case == "cut_error")
             executor = MultiThreadedExecutor(num_threads=4)
             executor.add_node(fixture)
             worker = threading.Thread(target=executor.spin)
@@ -150,6 +179,8 @@ def main():
                     checkpoint = Path(temporary) / "checkpoint"
                     if case in ("retry", "missing"):
                         scenario(fixture, executor, executable, graph, checkpoint, case == "retry")
+                    elif case == "cut_error":
+                        cut_error_scenario(fixture, executable, graph, checkpoint)
                     else:
                         emergency_scenario(fixture, executable, graph, checkpoint, case == "terminal_emergency")
             finally:

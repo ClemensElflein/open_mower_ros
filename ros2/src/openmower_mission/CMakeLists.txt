@@ -117,7 +117,7 @@ if(BUILD_TESTING)
   add_test(NAME mission_action_result_test
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_action_result_test.py"
       $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
-  set_tests_properties(mission_action_result_test PROPERTIES TIMEOUT 65 ENVIRONMENT
+  set_tests_properties(mission_action_result_test PROPERTIES TIMEOUT 80 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=85")
   add_executable(mission_map_dock_test test/map_dock_test.cpp src/map.cpp)
   target_include_directories(mission_map_dock_test PRIVATE include)

@@ -187,6 +187,10 @@ _register("COVERAGE_PLAN_FAILED NAVIGATION_FAILED SEGMENT_START_UNVERIFIED SEGME
           "operator", "The mower could not plan or verify the requested route.", "autonomous travel",
           "Check route connectivity, obstacles and navigation service readiness before retrying.",
           "A verified route and current position are available.")
+_register("ACTION_RESULT_UNAVAILABLE", "operator",
+          "The mower paused after navigation ended without reporting a usable result.", "autonomous travel",
+          "Check the navigation logs for the last goal's terminal result. Review the saved cut sample if a job is open.",
+          "Once navigation is ready, choose Resume to continue a saved job from the last confirmed sample.")
 _register("ACTION_CANCEL_TIMEOUT ACTION_TERMINAL_UNKNOWN PREVIOUS_GOAL_NOT_IDLE STOP_MISSION_FIRST",
           "operator", "The previous command has not reached a verified stopped state.", "new mission commands",
           "Keep clear and check the active mission before trying another command.",
