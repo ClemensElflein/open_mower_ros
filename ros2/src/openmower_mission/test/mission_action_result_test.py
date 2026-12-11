@@ -25,7 +25,8 @@ class ResultFaultServer(ActionServer):
         self.requests = []
         self.original_request = None
         self.original_id = None
-        super().__init__(fixture, FollowPath, "follow_path", fixture.follow, callback_group=ReentrantCallbackGroup())
+        super().__init__(fixture, FollowPath, "follow_path", fixture.follow, callback_group=ReentrantCallbackGroup(),
+                         cancel_callback=fixture.cancel_goal)
 
     async def _execute_get_result_request(self, request_header_and_message):
         _, request = request_header_and_message
