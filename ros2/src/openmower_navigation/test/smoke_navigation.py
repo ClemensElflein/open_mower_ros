@@ -1,7 +1,7 @@
 """Exercise the vector map, DDS coverage provider and local Nav2 plant."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -238,14 +238,42 @@ def verify_namespaced_costmaps(node):
         params['inflation_layer']['inflation_radius'] = radius
     params_file = FilePath('namespace-costmaps.yaml').resolve()
     params_file.write_text(yaml.safe_dump(config))
-    with navigation_launch(FilePath('namespace-nav.log'), f'namespace:={namespace}', 'autostart:=false',
-                           f'params_file:={params_file}', f'footprint:={json.dumps(footprint)}'):
-        manager = f'{namespace}/lifecycle_manager_navigation/manage_nodes'
-        assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
-            command=ManageLifecycleNodes.Request.CONFIGURE)).success
+    with ExitStack() as stack:
+        manager = stack.enter_context(rclpy_client(
+            node, ManageLifecycleNodes, f'{namespace}/lifecycle_manager_navigation/manage_nodes'))
+        states = [stack.enter_context(rclpy_client(node, GetState, f'{namespace}/{name}/get_state'))
+                  for name in NAVIGATION_NODES]
+        stack.enter_context(navigation_launch(
+            FilePath('namespace-nav.log'), f'namespace:={namespace}', 'autostart:=false',
+            f'params_file:={params_file}', f'footprint:={json.dumps(footprint)}'))
+
+        for client in (manager, *states):
+            assert client.wait_for_service(timeout_sec=15.0), client.srv_name
+
+        def assert_states(expected):
+            for client in states:
+                state = node.wait(client.call_async(GetState.Request())).current_state
+                assert state.id == expected, (client.srv_name, expected, state)
+
+        def transition(command, expected):
+            pending = manager.call_async(ManageLifecycleNodes.Request(command=command))
+            try:
+                response = node.wait(pending)
+            except TimeoutError:
+                manager.remove_pending_request(pending)
+                # DDS can lose a reply after the manager completes the transition.
+                # Verify the exact outcome without replaying the mutating request.
+                assert_states(expected)
+                print(f'{namespace} lifecycle command {command} reply timed out. '
+                      'All five servers reached the requested state.', flush=True)
+            else:
+                assert response.success, (manager.srv_name, command, response)
+                assert_states(expected)
+
+        assert_states(State.PRIMARY_STATE_UNCONFIGURED)
+        transition(ManageLifecycleNodes.Request.CONFIGURE, State.PRIMARY_STATE_INACTIVE)
         assert_costmaps(node, namespace, footprint, padding, inflation)
-        assert node.call(ManageLifecycleNodes, manager, ManageLifecycleNodes.Request(
-            command=ManageLifecycleNodes.Request.CLEANUP)).success
+        transition(ManageLifecycleNodes.Request.CLEANUP, State.PRIMARY_STATE_UNCONFIGURED)
 
 
 def spin_until(node, predicate, description, seconds=4):
