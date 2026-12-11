@@ -24,12 +24,13 @@ from nav2_msgs.action import (
 )
 from nav2_msgs.msg import Costmap
 from nav2_msgs.srv import ManageLifecycleNodes
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import HardwareStatus
 from openmower_interfaces.srv import GetMap, SaveMap
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rcl_interfaces.srv import GetParameters
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 from transit_progress import verify_transit_progress
@@ -254,27 +255,77 @@ def spin_until(node, predicate, description, seconds=4):
         rclpy.spin_once(node, timeout_sec=0.05)
 
 
+def read_yard_grid(node):
+    maps = []
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    subscription = node.create_subscription(OccupancyGrid, 'map', maps.append, latched)
+    try:
+        spin_until(node, lambda: maps, 'No latched /map grid after saving the yard')
+        grid = maps[-1]
+    finally:
+        node.destroy_subscription(subscription)
+    info = grid.info
+    assert grid.header.frame_id == 'map' and (info.width, info.height) == (280, 240), info
+    assert math.isclose(info.resolution, 0.05, rel_tol=1e-6), info
+    assert (info.origin.position.x, info.origin.position.y) == (-1.0, -1.0), info
+    assert len(grid.data) == info.width * info.height, 'Incomplete yard occupancy grid on /map'
+    return grid
+
+
 def verify_outline_and_recovery(node):
+    grid = read_yard_grid(node)
     cells = []
     applied = []
     subscription = node.create_subscription(Costmap, 'global_costmap/costmap_raw', cells.append, 1)
     acknowledged = node.create_subscription(PoseStamped, 'mission/outline_approach_applied', applied.append, 1)
     publisher = node.create_publisher(PoseStamped, 'mission/outline_approach', 1)
 
+    def geometry(costmap):
+        metadata = costmap.metadata
+        return (costmap.header.frame_id, metadata.size_x, metadata.size_y, metadata.resolution,
+                metadata.origin.position.x, metadata.origin.position.y)
+
+    info = grid.info
+    wanted = ('map', info.width, info.height, info.resolution, info.origin.position.x, info.origin.position.y)
+    # Lifecycle activation can publish the default grid before StaticLayer receives /map.
+    deadline = time.monotonic() + 10.0
+    while True:
+        observed = geometry(cells[-1]) if cells else None
+        if observed == wanted:
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Nav2 did not load the saved yard grid. Expected {wanted}, observed {observed}')
+        rclpy.spin_once(node, timeout_sec=0.05)
+
+    def cell_index(x, y):
+        column = math.floor((x - info.origin.position.x) / info.resolution)
+        row = math.floor((y - info.origin.position.y) / info.resolution)
+        assert 0 <= column < info.width and 0 <= row < info.height, (x, y, wanted)
+        return row * info.width + column
+
     def cost_at(x, y):
         costmap = cells[-1]
-        metadata = costmap.metadata
-        column = int((x - metadata.origin.position.x) / metadata.resolution)
-        row = int((y - metadata.origin.position.y) / metadata.resolution)
-        return costmap.data[row * metadata.size_x + column]
+        assert geometry(costmap) == wanted, ('Global costmap geometry changed', geometry(costmap))
+        assert len(costmap.data) == len(grid.data), 'Incomplete global costmap data'
+        return costmap.data[cell_index(x, y)]
 
-    spin_until(node, lambda: cells and publisher.get_subscription_count(), 'costmap and outline layer available')
-    assert cost_at(4.65, 7.0) == 0
+    assert grid.data[cell_index(8.0, 5.0)] == 100, 'The saved raster must contain the physical obstacle'
+    assert grid.data[cell_index(4.65, 7.0)] == 0, 'The outline probe must start clear in the saved raster'
+    assert len(cells[-1].data) == len(grid.data), 'Incomplete global costmap data'
+    for index, (occupancy, cost) in enumerate(zip(grid.data, cells[-1].data)):
+        assert (occupancy == 100 and cost == 254) or (occupancy == 0 and cost < 254), (
+            f'Global costmap differs from /map at cell {divmod(index, info.width)}. Occupancy {occupancy}, cost {cost}'
+        )
+    print(f'Nav2 loaded the saved {info.width} x {info.height} yard grid with its physical obstacle', flush=True)
+
+    spin_until(node, publisher.get_subscription_count, 'outline layer available')
+    assert cost_at(4.65, 7.0) == 0, 'Outline probe did not start clear in the Nav2 costmap'
     heartbeat = node.create_timer(0.10, lambda: publisher.publish(node.pose(4.0, 7.0)))
     spin_until(node, lambda: applied and cost_at(4.65, 7.0) == 254, 'temporary outline cost and acknowledgment')
     assert cost_at(4.0, 7.0) < 253 and cost_at(3.35, 7.0) == 0, 'target and entry remain clear'
     node.destroy_timer(heartbeat)
     spin_until(node, lambda: cost_at(4.65, 7.0) == 0, 'old outline cost expired after lost publisher')
+    assert cost_at(8.0, 5.0) == 254, 'Physical obstacle persists after the outline cost expires'
     node.destroy_subscription(subscription)
     node.destroy_subscription(acknowledged)
     node.destroy_publisher(publisher)
