@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string_view>
+#include <syncstream>
 #include <thread>
 
 namespace {
@@ -76,7 +77,7 @@ class Drive final : public DiffDriveServiceBase {
     linear_.store(values[0]);
     angular_.store(values[5]);
     if ((values[0] != 0.0 || values[5] != 0.0) && !commanded_.exchange(true)) {
-      std::cout << "Nonzero drive command" << std::endl;
+      std::osyncstream(std::cout) << "Nonzero drive command" << std::endl;
     }
   }
   void tick() {
@@ -113,12 +114,13 @@ class Drive final : public DiffDriveServiceBase {
 
 class Mower final : public MowerServiceBase {
  public:
-  explicit Mower(const std::filesystem::path& malformed) : MowerServiceBase(ids::MOWER), malformed_(malformed) {}
+  Mower(const std::filesystem::path& malformed, const std::filesystem::path& rpm_missing)
+      : MowerServiceBase(ids::MOWER), malformed_(malformed), rpm_missing_(rpm_missing) {}
 
  private:
   void OnMowerSpeedChanged(const float& value) override {
     const auto previous = duty_.exchange(value);
-    if (value != previous) std::cout << "Mower duty " << value << std::endl;
+    if (value != previous) std::osyncstream(std::cout) << "Mower duty " << value << std::endl;
   }
   void tick() {
     const bool malformed = std::filesystem::exists(malformed_);
@@ -126,13 +128,14 @@ class Mower final : public MowerServiceBase {
     StartTransaction();
     SendMowerStatus(malformed ? esc_malformed : duty == 0 ? esc_ok : esc_running);
     SendMowerRunning(duty != 0);
-    SendMowerMotorRPM(std::abs(duty * 6000.0F));
+    if (!std::filesystem::exists(rpm_missing_)) SendMowerMotorRPM(std::abs(duty * 6000.0F));
     SendMowerMotorCurrent(1.5F);
     SendMowerMotorTemperature(0.F);  // Released YFR4 sends a default zero without a motor-temperature sensor.
     SendMowerESCTemperature(39.F);
     CommitTransaction();
   }
   const std::filesystem::path& malformed_;
+  const std::filesystem::path& rpm_missing_;
   std::atomic<float> duty_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
                             XBOT_FUNCTION_FOR_METHOD(Mower, &Mower::tick, this)};
@@ -210,24 +213,25 @@ class Bms final : public BmsServiceBase {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 7) return 2;
+  if (argc != 8) return 2;
   const std::string_view firmware = argv[1];
   const std::filesystem::path malformed = argv[2];
   const std::filesystem::path voltage_missing = argv[3];
   const std::filesystem::path pushed = argv[4];
-  const std::string_view robot = argv[5];
+  const std::filesystem::path rpm_missing = argv[5];
+  const std::string_view robot = argv[6];
   xbot::service::system::initSystem(13802);
   if (!Io::start("127.0.0.1")) return 1;
 
-  Meta meta(firmware, std::string_view(argv[6]) == "major-1");
+  Meta meta(firmware, std::string_view(argv[7]) == "major-1");
   meta.start();
   // Match a board that needs the commissioned robot variant before its other services start.
   while (!meta.has_configured_variant(robot)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  std::cout << "Configured robot " << robot << std::endl;
+  std::osyncstream(std::cout) << "Configured robot " << robot << std::endl;
 
   Emergency emergency;
   Drive drive(malformed, pushed);
-  Mower mower(malformed);
+  Mower mower(malformed, rpm_missing);
   Power power(voltage_missing);
   Imu imu;
   HighLevelServiceBase panel(ids::HIGH_LEVEL);

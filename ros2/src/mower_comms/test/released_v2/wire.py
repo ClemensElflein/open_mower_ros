@@ -29,6 +29,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
     malformed = work / "malformed"
     voltage_missing = work / "voltage-missing"
     pushed = work / "pushed"
+    rpm_missing = work / "rpm-missing"
     input_config = work / "input.json"
     input_config.write_text("{}\n")
     fixture_log = work / "firmware.log"
@@ -41,7 +42,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
         node.create_subscription(TwistStamped, "hardware/twist", twists.append, qos_profile_sensor_data)
         node.create_subscription(DiagnosticArray, "diagnostics", diagnostics.append, 10)
         command = node.create_publisher(ActuatorCommand, "hardware/command", qos_profile_sensor_data)
-        firmware = child(stack, [fixture, release, malformed, voltage_missing, pushed, ROBOT,
+        firmware = child(stack, [fixture, release, malformed, voltage_missing, pushed, rpm_missing, ROBOT,
                                  "major-1" if major else "no-major"], fixture_log)
         supervisor = child(stack, [comms, *ros_args({
             "firmware_variant": ROBOT, "commissioned": "true", "enable_input": "false", "enable_gps": "false",
@@ -115,18 +116,24 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
         session = status[-1].session_id
         tick = 0
         angular = 0.0
+        enable_blade = release == "v1.5.0"
+        blade_request_id = 1 if enable_blade else 0
 
-        def send_and_observe():
+        def send_command():
             nonlocal tick
             tick += 1
             request = ActuatorCommand(session_id=session, sequence=tick, enable_drive=True,
-                                      enable_blade=release == "v1.5.0")
+                                      enable_blade=enable_blade, blade_request_id=blade_request_id)
             request.header.stamp = node.get_clock().now().to_msg()
             request.twist.linear.x = 0.125
             request.twist.angular.z = angular
             command.publish(request)
 
-        timer = node.create_timer(0.06, send_and_observe)
+        def observed_duty():
+            return [record for record in fixture_log.read_text().splitlines() if record.startswith("Mower duty ")]
+
+        assert observed_duty() == []
+        timer = node.create_timer(0.06, send_command)
         try:
             await_wire(lambda: twists and twists[-1].twist.linear.x == 0.125 and twists[-1].twist.angular.z == 0.0)
             for angular in (0.25, -0.25):
@@ -134,8 +141,41 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
                 await_wire(lambda: twists[-1].twist.linear.x == 0.2 and
                            math.isclose(twists[-1].twist.angular.z, expected_yaw, rel_tol=1e-12))
             if release == "v1.5.0":
-                await_wire(lambda: "Mower duty 0.4" in fixture_log.read_text() and
-                           status[-1].blade_feedback_valid and status[-1].blade_rpm == 2400.0)
+                await_wire(lambda: "Mower duty 0.4" in observed_duty() and
+                           status[-1].session_id == session and status[-1].blade_request_id == blade_request_id and
+                           status[-1].blade_request_state == HardwareStatus.BLADE_POWER_SENT and
+                           status[-1].blade_rpm_after_power and status[-1].blade_feedback_valid and
+                           status[-1].blade_rpm == 2400.0)
+                assert "Nonzero drive command" in fixture_log.read_text().splitlines()
+
+                # Omit only the RPM field, keeping ESC status and drive feedback live.
+                rpm_missing.touch()
+                await_wire(lambda: observed_duty()[-1] == "Mower duty 0" and
+                           status[-1].session_id == session and status[-1].drive_ready and
+                           not status[-1].blade_feedback_valid and math.isnan(status[-1].blade_rpm) and
+                           telemetry[-1].mower_esc.status_valid and math.isnan(telemetry[-1].mower_esc.rpm))
+                without_rpm = len(status) - 1
+                blade_request_id = 2
+                angular = 0.0
+                # A changed wheel response proves the missing-RPM arm permits reached the writer.
+                await_wire(lambda: twists[-1].twist.linear.x == 0.125 and twists[-1].twist.angular.z == 0.0)
+
+                enable_blade = False
+                blade_request_id = 3
+                angular = 0.25
+                await_wire(lambda: twists[-1].twist.linear.x == 0.2 and twists[-1].twist.angular.z > 0.0)
+                assert all(not row.blade_feedback_valid and math.isnan(row.blade_rpm) and
+                           row.blade_request_id == 0 and row.blade_request_state == HardwareStatus.BLADE_REQUEST_NONE and
+                           not row.blade_rpm_after_power
+                           for row in status[without_rpm:])
+                rpm_missing.unlink()
+                await_wire(lambda: status[-1].session_id == session and
+                           status[-1].blade_request_id == blade_request_id and
+                           status[-1].blade_request_state == HardwareStatus.BLADE_REST_CONFIRMED and
+                           status[-1].blade_feedback_valid and status[-1].blade_rpm == 0.0, seconds=20)
+                assert observed_duty() == ["Mower duty 0.4", "Mower duty 0"], fixture_log
+                print(f"{release}: verified attributed blade power and rest, and inhibited power without RPM",
+                      flush=True)
         finally:
             node.destroy_timer(timer)
         malformed.touch()
