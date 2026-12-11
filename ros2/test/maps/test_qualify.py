@@ -98,6 +98,12 @@ def test_goal_inherits_legacy_sentinels_and_uses_the_wire_outline_heading(tmp_pa
     assert effective['clearance_radius'] == pytest.approx(math.hypot(0.30, 0.22))
 
 
+def test_heading_uses_the_missions_float32_displacements(tmp_path):
+    lawn = area([(-1.2, 0), (0.8, 0), (-1.2, 3)])
+    goal, _ = make_goal(lawn, {'areas': [lawn]}, 'revision', stock_settings(tmp_path))
+    assert goal.angle == pytest.approx(math.pi / 2)
+
+
 def test_independent_raster_check_rejects_free_cells_across_the_boundary():
     grid = OccupancyGrid()
     grid.header.frame_id = 'map'

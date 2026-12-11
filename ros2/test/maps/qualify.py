@@ -220,10 +220,10 @@ def outline_shape(area):
 
 def make_goal(area, field, revision, settings):
     # Map::coverage calculates its heading from the float32 ROS outline.
-    points = [tuple(map(float, point)) for point in np.asarray(ring_points(area['outline']), dtype=np.float32)]
+    points = np.asarray(ring_points(area['outline']), dtype=np.float32)
     properties = area['properties']
-    heading = next((math.atan2(y - points[0][1], x - points[0][0]) for x, y in points[1:]
-                    if math.dist((x, y), points[0]) > 2.0), 0.0)
+    offsets = points[1:] - points[:1]
+    heading = next((math.atan2(dy, dx) for dx, dy in offsets if math.hypot(dx, dy) > 2.0), 0.0)
     request_settings = dict(settings)
     if not request_settings.pop('absolute_angle'):
         request_settings['angle'] += properties.get('angle') if properties.get('angle') is not None else heading

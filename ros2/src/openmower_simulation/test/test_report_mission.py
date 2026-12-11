@@ -1,11 +1,14 @@
 """Verify that mission reports use only recorded evidence for the selected outing."""
 
+import hashlib
 import json
 import math
 
 from nav_msgs.msg import Odometry
 from openmower_interfaces.msg import HardwareStatus, MissionState
+from openmower_map.storage import revision_of
 import pytest
+from std_msgs.msg import String
 
 import report_mission
 from report_mission import (
@@ -136,3 +139,72 @@ def test_replay_assesses_outcome_from_retained_transitions(tmp_path, monkeypatch
     result = json.loads((output / "mowing-coverage.json").read_text())
     assert result["outcome"] == expected
     assert result["captured_from_start"] is capture_start
+
+
+@pytest.mark.parametrize("missing", [None, "cut", "pause", "pose", "hardware", "credited_path", "map", "natural"])
+def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monkeypatch, missing):
+    (tmp_path / "mower.yaml").write_text("parameters: {mower_logic: {tool_width: 0.22, mower_spinup_rpm: 1200}}")
+    field = {"areas": [{"id": "lawn", "properties": {"type": "mow"},
+                       "outline": [{"x": x, "y": y} for x, y in ((-1, -1), (2, -1), (2, 1), (-1, 1))]}],
+             "docking_stations": []}
+    field_data = json.dumps(field)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "map.json").write_text(field_data + (" " if missing == "map" else ""))
+    (tmp_path / "bounded-outing.json").write_text(json.dumps({
+        "job_id": "ci-job", "area_id": "lawn", "plan_id": "plan",
+        "map_sha256": hashlib.sha256(field_data.encode()).hexdigest(),
+        "natural_completion": missing == "natural",
+        "returned_to_recorded_dock": missing == "natural",
+        "minimum_verified_cut_segments": 1,
+        "standstill_pose_stamp_ns": 1_500_000_000, "standstill_hardware_stamp_ns": 1_500_000_000,
+    }))
+    (tmp_path / "coverage-view.json").write_text("[-1, -1, 2, 1]")
+    (tmp_path / "mowing-coverage.json").write_text(json.dumps({"outcome": report_mission.BOUNDED_OUTCOME}))
+    cut = event(1350, 2, "SEGMENT_CUT")
+    cut.plan_id, cut.area_id, cut.confirmed_index = "plan", "lawn", 7
+    pause = event(1400, 3, "OPERATOR_PAUSE", request="ci-bounded-pause")
+    pause.state = "Paused"
+    blade = event(999, 4, "BLADE_CONFIRMED")
+    blade.plan_id, blade.area_id = "plan", "lawn"
+    transitions = [event(975, 1, "MOWING_AUTHORIZED", request="ci-start"), blade]
+    if missing != "cut":
+        transitions.append(cut)
+    if missing == "natural":
+        transitions.extend([
+            event(1400, 3, "JOB_VERIFIED_COMPLETE"),
+            event(1450, 5, "DOCK_CHARGING_CONFIRMED", job="", outing=0),
+        ])
+    elif missing != "pause":
+        transitions.append(pause)
+    poses = [pose(1000 + 50 * i, min(i, 7) * 0.05) for i in range(10)]
+    rpm = [hardware(1000 + 50 * i, 1700.0 if i <= 7 else 0.0) for i in range(10)]
+    if missing != "pose":
+        poses.append(pose(1500, 0.35))
+    poses.append(pose(1550, 1.0))
+    if missing != "hardware":
+        stopped = hardware(1500, 0.0)
+        stopped.dock_contact = stopped.charging = missing == "natural"
+        rpm.append(stopped)
+    y = 0.25 if missing == "credited_path" else 0
+    plan = String(data=json.dumps({"job_id": "ci-job", "area_id": "lawn", "plan_id": "plan",
+                                   "map_revision": revision_of(field),
+                                   "segments": [{"kind": "cut", "points": [[i * 0.05, y] for i in range(8)]}]}))
+    messages = {STATE: [], TRANSITIONS: transitions, ODOM: poses, HARDWARE: rpm, PLAN: [plan]}
+    monkeypatch.setattr(report_mission, "read_trace", lambda *_: messages)
+    output = tmp_path / "replay"
+    monkeypatch.setattr("sys.argv", ["report_mission.py", str(tmp_path), "--output-dir", str(output)])
+    report_mission.main()
+    result = json.loads((output / "mowing-coverage.json").read_text())
+    verified = missing in (None, "natural")
+    assert result["bounded_cut_verified"] is verified
+    if missing == "natural":
+        assert result["outcome"] == "Mission completed"
+        assert result["evidence_status"] == "complete"
+        assert result["job_verified_complete_stamp_ns"] == 1_400_000_000
+        assert result["dock_charging_confirmed_stamp_ns"] == 1_450_000_000
+    else:
+        assert result["outcome"] == (report_mission.BOUNDED_OUTCOME if verified else "Incomplete run")
+        assert result["job_verified_complete_stamp_ns"] is None
+        assert result["dock_charging_confirmed_stamp_ns"] is None
+    if missing is None:
+        assert result["last_pose_stamp_ns"] == result["bounded_standstill_stamp_ns"] == 1_500_000_000

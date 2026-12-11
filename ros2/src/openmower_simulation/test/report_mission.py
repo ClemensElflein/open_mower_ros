@@ -3,7 +3,8 @@
 
 import argparse
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
 from itertools import pairwise
 import json
 import math
@@ -16,8 +17,12 @@ from shapely.geometry import box
 from std_msgs.msg import String
 import yaml
 
-from mission_path_report import MAX_POSE_GAP_NS, MAX_POSE_STEP_M, PoseSample, write_path_report
+from mission_path_report import (
+    MAX_POSE_GAP_NS, MAX_POSE_STEP_M, PoseSample, buffered_swath, coverage_ratio, field_geometry, measured_paths,
+    write_path_report,
+)
 from openmower_interfaces.msg import HardwareStatus, MissionState
+from openmower_map.storage import revision_of
 
 
 ODOM = "/simulation/observed_odom"
@@ -27,6 +32,9 @@ TRANSITIONS = "/mission/transitions"
 PLAN = "/mission/active_plan"
 TOPICS = {ODOM: Odometry, HARDWARE: HardwareStatus, STATE: MissionState, TRANSITIONS: MissionState, PLAN: String}
 MAX_STATUS_AGE_NS = 500_000_000
+BOUNDED_OUTCOME = "Bounded cutting verified"
+MINIMUM_PASS_OVERLAP_PERCENT = 75.0
+MINIMUM_CREDITED_OVERLAP_PERCENT = 90.0
 
 
 def stamp_ns(message):
@@ -95,6 +103,25 @@ def configured_dimensions(config):
             positive(overrides.get("blade_confirmed_rpm", logic.get("mower_spinup_rpm"))))
 
 
+def valid_bounds(bounds):
+    return (isinstance(bounds, list) and len(bounds) == 4
+            and all(type(value) in (float, int) and math.isfinite(value) for value in bounds)
+            and bounds[0] < bounds[2] and bounds[1] < bounds[3])
+
+
+def saved_view(work, notes):
+    path = work / "coverage-view.json"
+    if path.is_file():
+        try:
+            bounds = json.loads(path.read_text())
+            if valid_bounds(bounds):
+                return bounds
+        except (OSError, ValueError):
+            pass
+        notes.append("Invalid coverage-view.json bounds.")
+    return None
+
+
 def saved_target(work, notes):
     path = work / "coverage-target.json"
     if path.is_file():
@@ -105,9 +132,7 @@ def saved_target(work, notes):
             if minimum is not None and not (type(minimum) in (float, int) and 0 <= minimum <= 100):
                 notes.append("Invalid minimum coverage in coverage-target.json.")
                 minimum = None
-            if (isinstance(bounds, list) and len(bounds) == 4
-                    and all(type(value) in (float, int) and math.isfinite(value) for value in bounds)
-                    and bounds[0] < bounds[2] and bounds[1] < bounds[3]):
+            if valid_bounds(bounds):
                 return box(*bounds), minimum
         except (OSError, ValueError):
             pass
@@ -197,7 +222,108 @@ def accepted_plan(records, job_id, notes):
             notes.append("An active plan message could not be decoded.")
     if not plans:
         notes.append("No accepted coverage plan for the recorded job.")
-    return {"segments": [segment for plan in plans.values() for segment in plan["segments"]]}
+    return {
+        "segments": [segment for plan in plans.values() for segment in plan["segments"]],
+        "accepted": list(plans.values()),
+    }
+
+
+def bounded_end(scope, window, plan, messages, field):
+    """Find the deliberately stopped endpoint only when the bag corroborates it."""
+    plan_id = scope.get("plan_id")
+    area_id = scope.get("area_id")
+    accepted = next((entry for entry in plan["accepted"]
+                     if entry.get("plan_id") == plan_id and entry.get("area_id") == area_id), None)
+    if not window.authorized_start or scope.get("job_id") != window.job_id or accepted is None:
+        return None
+    if accepted.get("map_revision") != revision_of(field):
+        return None
+    expected = scope.get("minimum_verified_cut_segments")
+    pose_stamp = scope.get("standstill_pose_stamp_ns")
+    blade_stamp = scope.get("standstill_hardware_stamp_ns")
+    if (type(expected) is not int or expected <= 0 or type(pose_stamp) is not int or type(blade_stamp) is not int
+            or abs(pose_stamp - blade_stamp) > MAX_POSE_GAP_NS):
+        return None
+    if window.end is not None and window.docked is None and max(pose_stamp, blade_stamp) > window.end:
+        return None
+    events = messages[TRANSITIONS]
+    authorized = next((event for event in events if stamp_ns(event) == window.authorized_start
+                       and event.job_id == window.job_id and event.request_id == "ci-start"), None)
+    if authorized is None:
+        return None
+    events = [event for event in events if event.session_id == authorized.session_id]
+    latest = min(pose_stamp, blade_stamp)
+    if scope.get("natural_completion"):
+        if not (scope.get("returned_to_recorded_dock") and window.completed and window.docked):
+            return None
+        stop_cutting = window.completed
+    else:
+        pauses = [
+            stamp_ns(event) for event in events
+            if job_of(event) == window.job_id and event.state == "Paused"
+            and event.reason_code == "OPERATOR_PAUSE" and event.request_id == "ci-bounded-pause"
+            and window.authorized_start < stamp_ns(event) <= latest
+        ]
+        if not pauses:
+            return None
+        stop_cutting = min(pauses)
+    planned = {index: segment["points"] for index, segment in enumerate(accepted["segments"])
+               if segment["kind"] == "cut" and len(segment["points"]) >= 2}
+    prefix = list(planned)[:expected]
+    starts, verified = {}, {}
+    for event in sorted(events, key=stamp_ns):
+        stamp = stamp_ns(event)
+        index = event.segment_index
+        if not (event.job_id == window.job_id and event.plan_id == plan_id and event.area_id == area_id
+                and index in prefix and window.authorized_start < stamp < stop_cutting):
+            continue
+        if event.reason_code == "BLADE_CONFIRMED":
+            starts[index] = stamp
+        if (event.reason_code == "SEGMENT_CUT" and index in starts
+                and event.confirmed_index == len(planned[index]) - 1):
+            verified[index] = (index, starts.pop(index), stamp, planned[index])
+    if len(verified) < expected:
+        return None
+    pose = next((message for message in messages[ODOM] if stamp_ns(message) == pose_stamp), None)
+    hardware = next((message for message in messages[HARDWARE] if stamp_ns(message) == blade_stamp), None)
+    if not (pose and hardware and hardware.online and hardware.blade_feedback_valid and abs(hardware.blade_rpm) < 1
+            and math.hypot(pose.twist.twist.linear.x, pose.twist.twist.linear.y) < 0.01
+            and abs(pose.twist.twist.angular.z) < 0.03):
+        return None
+    if scope.get("returned_to_recorded_dock"):
+        if not (hardware.dock_contact and hardware.charging
+                and any(event.reason_code == "DOCK_CHARGING_CONFIRMED" and stop_cutting < stamp_ns(event) <= latest
+                        for event in events)):
+            return None
+        if not scope.get("natural_completion") and not any(
+                job_of(event) == window.job_id and event.request_id == "ci-bounded-dock"
+                and stop_cutting < stamp_ns(event) <= latest for event in events):
+            return None
+    elif latest - stop_cutting > 15_000_000_000:
+        return None
+    return max(pose_stamp, blade_stamp), [verified[index] for index in prefix]
+
+
+def bounded_coverage(credits, samples, field, tool_width):
+    lawn = field_geometry(field).lawn
+    per_pass, all_planned, all_measured = [], [], []
+    for index, start, end, planned in credits:
+        paths, _ = measured_paths(sample for sample in samples if start <= sample.stamp_ns <= end)
+        planned_swath = buffered_swath([planned], lawn, tool_width)
+        measured_swath = buffered_swath(paths[True], lawn, tool_width)
+        area, overlap = coverage_ratio(measured_swath, planned_swath)
+        per_pass.append({"segment_index": index, "observed_credited_area_m2": area, "credited_overlap_percent": overlap})
+        all_planned.append(planned)
+        all_measured.extend(paths[True])
+    planned = buffered_swath(all_planned, lawn, tool_width)
+    measured = buffered_swath(all_measured, lawn, tool_width)
+    area, overlap = coverage_ratio(measured, planned)
+    return {
+        "bounded_credited_passes": per_pass,
+        "bounded_planned_swath_m2": planned.area if planned is not None else None,
+        "bounded_observed_credited_swath_m2": area,
+        "bounded_credited_overlap_percent": overlap,
+    }
 
 
 def blade_status(message, threshold):
@@ -266,7 +392,8 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
     work = Path(work)
     output = Path(output_dir) if output_dir is not None else work
     notes = []
-    field = load_mapping(work / "data" / "map.json", json.loads, notes)
+    map_path = work / "data" / "map.json"
+    field = load_mapping(map_path, json.loads, notes)
     if field and not field.get("areas"):
         notes.append("The saved map contains no field areas.")
     config = load_mapping(work / "mower.yaml", yaml.safe_load, notes)
@@ -274,6 +401,7 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
     if tool_width is None or threshold is None:
         notes.append("Configured tool width or blade RPM threshold is unavailable.")
     persisted_target, required_percent = saved_target(work, notes)
+    view_bounds = saved_view(work, notes)
     if target is None:
         target = persisted_target
     elif persisted_target is None or not target.equals(persisted_target):
@@ -281,6 +409,20 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
     messages = read_trace(work / "mission-trace", notes)
     window = mission_window(messages[STATE], messages[TRANSITIONS], notes)
     plan = accepted_plan(messages[PLAN], window.job_id, notes)
+    scope_path = work / "bounded-outing.json"
+    scope = load_mapping(scope_path, json.loads, notes) if scope_path.is_file() else {}
+    map_sha = None
+    if scope and map_path.is_file():
+        map_sha = hashlib.sha256(map_path.read_bytes()).hexdigest()
+    bound_sha = scope.get("map_sha256")
+    if scope and (not bound_sha or bound_sha != map_sha):
+        notes.append("The saved map does not match the bounded outing's source fingerprint.")
+        bounded = None
+    else:
+        bounded = bounded_end(scope, window, plan, messages, field) if scope else None
+    bounded_stop, credits = bounded if bounded else (None, [])
+    if bounded_stop is not None:
+        window = replace(window, end=bounded_stop)
     samples, missing_feedback = measured_poses(messages, window, threshold)
     valid = [sample for sample in samples if all(map(math.isfinite, sample.point))]
     captured_from_start = bool(
@@ -300,31 +442,65 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
         notes.append("The recorded ground-truth trace contains discontinuities.")
     if missing_feedback:
         notes.append("Some ground-truth poses lack corroborating fresh blade feedback.")
+    bounded_verified = False
+    bounded_metrics = {}
+    if bounded_stop is not None and captured_from_start and not discontinuities and not missing_feedback:
+        observed, _ = measured_paths(samples)
+        measured_distance = sum(math.dist(a, b) for line in observed[True] for a, b in pairwise(line))
+        bounded_metrics = bounded_coverage(credits, samples, field, tool_width)
+        minimum_area = scope.get("minimum_observed_cut_area_m2", 0.0)
+        bounded_verified = (
+            type(minimum_area) in (int, float) and math.isfinite(minimum_area) and minimum_area >= 0
+            and measured_distance > 0.25
+            and (bounded_metrics["bounded_observed_credited_swath_m2"] or 0) >= minimum_area
+            and (bounded_metrics["bounded_credited_overlap_percent"] or 0) >= MINIMUM_CREDITED_OVERLAP_PERCENT
+            and all((cut["credited_overlap_percent"] or 0) >= MINIMUM_PASS_OVERLAP_PERCENT
+                    for cut in bounded_metrics["bounded_credited_passes"])
+        )
+    if scope_path.is_file() and not bounded_verified:
+        notes.append("Recorded cutting and physical standstill do not substantiate the bounded outing.")
     if window.completed is None:
         notes.append("No verified mowing completion transition for the recorded job.")
-    if (window.docked is None or not valid
-            or not 0 <= window.docked - valid[-1].stamp_ns <= MAX_POSE_GAP_NS):
+    observed_docking = window.docked is not None and valid and (
+        0 <= window.docked - valid[-1].stamp_ns <= MAX_POSE_GAP_NS
+        or (bounded_verified and any(abs(window.docked - sample.stamp_ns) <= MAX_POSE_GAP_NS for sample in valid))
+    )
+    if not observed_docking:
         notes.append("Ground truth through the verified return to charging is unavailable.")
     status = "missing" if not valid else "partial" if notes else "complete"
-    if outcome is None:
+    if outcome == BOUNDED_OUTCOME or (outcome is None and scope_path.is_file()):
+        if bounded_verified and scope.get("natural_completion"):
+            outcome = "Mission completed"
+        else:
+            outcome = BOUNDED_OUTCOME if bounded_verified else "Incomplete run"
+    elif outcome is None:
         verified = captured_from_start and window.completed is not None and window.docked is not None
         outcome = "Mission completed" if verified else "Outcome unknown"
     output.mkdir(parents=True, exist_ok=True)
     metrics = write_path_report(
         output / "mowing-path.png", field=field, plan=plan, samples=samples, tool_width_m=tool_width,
-        scenario=scenario, outcome=outcome, target=target, target_required_percent=required_percent,
-        evidence_status={"missing": "Ground-truth evidence unavailable", "partial": "Partial recorded evidence",
-                         "complete": "Captured from authorization through dock charging"}[status],
+        scenario=scenario, outcome=outcome, target=target, target_required_percent=required_percent, view_bounds=view_bounds,
+        credited=bounded_metrics if outcome == BOUNDED_OUTCOME else None,
+        evidence_status="Recorded through bounded standstill" if bounded_verified and not scope.get("natural_completion")
+        else {
+            "missing": "Ground-truth evidence unavailable", "partial": "Partial recorded evidence",
+            "complete": "Captured from authorization through dock charging",
+        }[status],
     )
     metrics.update(
         scenario=scenario, outcome=outcome, evidence_status=status, evidence_notes=notes,
         mission_job_id=window.job_id, captured_from_start=captured_from_start,
+        bounded_cut_verified=bounded_verified,
+        bounded_standstill_stamp_ns=bounded_stop if bounded_verified else None,
         authorized_start_stamp_ns=window.authorized_start, job_verified_complete_stamp_ns=window.completed,
         dock_charging_confirmed_stamp_ns=window.docked, first_pose_stamp_ns=valid[0].stamp_ns if valid else None,
         last_pose_stamp_ns=valid[-1].stamp_ns if valid else None, pose_count=len(valid),
         ground_truth_discontinuities=discontinuities, poses_without_fresh_blade_feedback=missing_feedback,
         tool_width_m=tool_width, blade_confirmation_rpm=threshold,
     )
+    metrics.update(bounded_metrics)
+    if map_sha is not None:
+        metrics["map_sha256"] = map_sha
     (output / "mowing-coverage.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
     return metrics
 

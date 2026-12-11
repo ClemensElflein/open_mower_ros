@@ -50,7 +50,8 @@ def area(name, kind, xmin, ymin, xmax, ymax):
     }
 
 
-def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="UBX"):
+def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="UBX",
+            source_map=None, simulation=None):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
@@ -59,6 +60,8 @@ def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="U
     config["parameters"]["ll"]["services"]["gps"]["protocol"] = gps_protocol
     config["nodes"]["mission"].update(outline_count=int(outlines), skip_area_outline=not outlines,
                                       skip_obstacle_outlines=not outlines, skip_fill=outlines)
+    if simulation is not None:
+        config["nodes"]["simulation"] = simulation
     if gps_protocol == "NMEA" and not outlines:
         # Record the reference estimator's measured heading on the comparison topic.
         config["nodes"].setdefault("localization", {})["comparison_inputs"] = True
@@ -71,6 +74,9 @@ def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="U
     config["nodes"].setdefault("navigation", {})["params_file"] = str(nav_overlay)
     source = work / "mower.yaml"
     source.write_text(yaml.safe_dump(config))
+    if source_map is not None:
+        (data / "map.json").write_bytes(source_map.read_bytes())
+        return source, data
     field = json.loads((stock / "simulation-map.json").read_text())
     field["areas"] = [
         area("cut", "mow", -2.6, -0.70, -0.35, 0.70),
@@ -225,6 +231,7 @@ class Scenario:
         self.motion = None
         self.motion_permits = 0
         self.physical_trace = []
+        self.truth_stamp_ns = 0
         self.broker_connected = False
         snapshots = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for kind, topic, attr, qos in [
@@ -283,6 +290,7 @@ class Scenario:
             self.motion_permits += 1
 
     def physical_pose(self, message):
+        self.truth_stamp_ns = stamp_ns(message)
         twist = message.twist.twist
         self.motion = (time.monotonic(), abs(twist.linear.x), abs(twist.angular.z))
         p = message.pose.pose
@@ -353,13 +361,13 @@ class Scenario:
         detail = (self.state.state, self.state.reason_code, self.state.detail) if self.state else "no state"
         raise RuntimeError(f"Timed out waiting for {what}. Last observation {detail}. Logs in {self.work}")
 
-    def send(self, command, seq):
+    def send(self, command, seq, argument=""):
         self.wait(
             lambda: self.state and command in self.state.allowed_commands and self.command.service_is_ready(),
             command,
         )
         req = MissionCommand.Request()
-        req.command, req.request_id = command, f"ci-{seq}"
+        req.command, req.request_id, req.argument = command, f"ci-{seq}", argument
         future = self.command.call_async(req)
         self.wait(future.done, command + " reply")
         assert future.result().accepted, future.result().message
@@ -400,9 +408,7 @@ class Scenario:
         self.wait(lambda: self.hardware.dock_contact and self.hardware.charging
                   and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
 
-    def run(self):
-        source, data = prepare(self.work, self.firmware, outlines=self.outlines, multi_pass=self.multi_pass,
-                               gps_protocol=self.gps_protocol)
+    def launch_graph(self, source, data):
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder = self.launch(
@@ -460,6 +466,14 @@ class Scenario:
                 f"v1_bridge_binary:={self.bridge}",
             ],
         )
+        return recorder, bringup
+
+    def run(self):
+        source, data = prepare(self.work, self.firmware, outlines=self.outlines, multi_pass=self.multi_pass,
+                               gps_protocol=self.gps_protocol)
+        verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
+        bag = self.work / "mission-trace"
+        recorder, bringup = self.launch_graph(source, data)
         self.wait(
             lambda: self.hardware and self.hardware.online and self.hardware.charging and self.pose,
             "contact and pose",

@@ -81,6 +81,14 @@ CI checks the swept chassis and blade against the map, verifies completion of th
 
 ![Five-pass CI run showing the accepted plan beside the driven path, confirmed blade swath and marked interior](docs/mowing-path.png)
 
+### Test a real mower map
+
+Put each export at `ros2/test/maps/<yard-name>/map.json`. Both CI tests discover new directories automatically. The first loads each map through the ROS map server, checks its occupancy grid, and calls the stock Slic3r planner for every active mowing area. The second runs the mission, navigation, localization and V2 mower communications against the fast simulator on the saved coordinates. [Map fixtures and expectations](test/maps/README.md)
+
+The `real-maps/<yard-name>` artifact contains a plan overview for the entire property and a separate plot of up to three driven fill passes. It records how the stock mower fits the original dock approach. When the saved approach cannot accommodate the mower, CI places the stationary simulator inside a mowing area before authorizing a cut. The measured path starts at authorization. The Gazebo round trips use the 3D yard shown above. [Full starter garden plan](docs/ros1-starter-plan.png) · [Measured passes on the starter garden](docs/ros1-starter-drive.png)
+
+### Regenerate a recorded path plot
+
 To regenerate a plot from a retained test mission, extract its full qualification artifact and run this in the sourced build container. Supply the individual run directory containing `mission-trace`, `mower.yaml` and `data/map.json`.
 
 ```sh

@@ -7,6 +7,7 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import AndSubstitution, EqualsSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -16,6 +17,7 @@ def generate_launch_description():
     physics = IfCondition(gazebo)
     gui = IfCondition(AndSubstitution(gazebo, LaunchConfiguration("gazebo_gui")))
     gz_env = {"GZ_IP": os.environ.get("GZ_IP", "127.0.0.1")}
+    dock = ("dock_x", "dock_y", "dock_yaw")
     return LaunchDescription(
         [
             DeclareLaunchArgument("plant_backend", default_value="fast", choices=["fast", "gazebo"]),
@@ -25,6 +27,7 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("bind_ip", default_value="127.0.0.1"),
             DeclareLaunchArgument("serial_firmware", default_value="false", choices=["true", "false"]),
+            *[DeclareLaunchArgument(key, default_value="0.0") for key in dock],
             ExecuteProcess(
                 cmd=["gz", "sim", "-s", "-r", "-v", "1", str(root / "worlds/mower_yard.sdf")],
                 condition=physics,
@@ -53,7 +56,10 @@ def generate_launch_description():
                 executable="wire_emulator",
                 condition=UnlessCondition(LaunchConfiguration("serial_firmware")),
                 output="screen",
-                parameters=[{"plant_backend": backend, "bind_ip": LaunchConfiguration("bind_ip")}],
+                parameters=[
+                    {"plant_backend": backend, "bind_ip": LaunchConfiguration("bind_ip")},
+                    {key: ParameterValue(LaunchConfiguration(key), value_type=float) for key in dock},
+                ],
             ),
         ]
     )

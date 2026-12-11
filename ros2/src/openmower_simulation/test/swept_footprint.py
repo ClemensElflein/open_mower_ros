@@ -19,9 +19,16 @@ def verify_travel(samples, field, footprint, blade_radius):
     obstacles = region("obstacle")
     lawn = region("mow").difference(obstacles)
     drivable = lawn.union(region("nav")).difference(obstacles)
+    return verify_physical_travel(samples, drivable, lawn, obstacles, footprint, blade_radius)
+
+
+def verify_physical_travel(samples, drivable, lawn, obstacles, footprint, blade_radius):
     assert len(samples) >= 2, "No physical pose history"
     radius = max(math.hypot(x, y) for x, y in footprint)
     min_clearance = math.inf
+    min_body_edge = math.inf
+    min_deck_edge = math.inf
+    drivable_edge, lawn_edge = drivable.boundary, lawn.boundary
     active_distance = 0.0
     for (x0, y0, a0, blade0), (x1, y1, a1, blade1) in zip(samples, samples[1:]):
         delta = math.remainder(a1 - a0, math.tau)
@@ -36,16 +43,20 @@ def verify_travel(samples, field, footprint, blade_radius):
         body = MultiPoint(corners).convex_hull.buffer(sagitta + 0.0001)
         assert drivable.covers(body), f"Chassis left the drivable map near ({x1:.3f}, {y1:.3f})"
         min_clearance = min(min_clearance, body.distance(obstacles))
+        min_body_edge = min(min_body_edge, body.distance(drivable_edge))
         if blade0 or blade1:
             deck = LineString([(x0, y0), (x1, y1)]).buffer(blade_radius + 0.0001)
             assert lawn.covers(deck), f"Moving blade left the mowing area near ({x1:.3f}, {y1:.3f})"
+            min_deck_edge = min(min_deck_edge, deck.distance(lawn_edge))
             active_distance += distance
     assert min_clearance > 0.0 and active_distance > 0.25, (
         "Expected measured blade travel and obstacle clearance"
     )
     return {
         "pose_samples": len(samples),
-        "minimum_obstacle_clearance_m": min_clearance,
+        "minimum_obstacle_clearance_m": min_clearance if math.isfinite(min_clearance) else None,
+        "minimum_swept_chassis_to_drivable_edge_m": min_body_edge,
+        "minimum_spinning_deck_to_lawn_edge_m": min_deck_edge,
         "measured_blade_travel_m": active_distance,
     }
 

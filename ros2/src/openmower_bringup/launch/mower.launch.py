@@ -117,11 +117,15 @@ def start(context):
                 )
             actions.extend(v1_simulation_actions(params, data, bridge_binary, plant_backend))
         else:
+            dock = {}
+            if plant_backend == "fast":
+                dock = {key: str(params["simulation"][key])
+                        for key in ("dock_x", "dock_y", "dock_yaw") if key in params["simulation"]}
             actions.append(
                 include(
                     "openmower_simulation",
                     "plant.launch.py",
-                    {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "bind_ip": "127.0.0.1"},
+                    {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "bind_ip": "127.0.0.1", **dock},
                 )
             )
     elif profile == "v1" and option("start_v1_bridge") == "true":

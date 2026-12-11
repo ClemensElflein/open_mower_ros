@@ -115,3 +115,12 @@ python3 "$repo_dir/ros2/src/mower_comms/test/wire_telemetry.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/wire-telemetry"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_bringup/test/recording_roundtrip.py" --artifacts "$work_dir/artifacts/operator-recording"
+export ROS_DOMAIN_ID=$((++scenario_domain))
+map_result=0
+python3 -m pytest -q -p no:cacheprovider --junitxml="$results/saved-map-qualification.xml" \
+  "$repo_dir/ros2/test/maps/test_qualify.py" || map_result=1
+python3 "$repo_dir/ros2/test/maps/qualify.py" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
+export ROS_DOMAIN_ID=$((++scenario_domain))
+python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
+  --maps "$repo_dir/ros2/test/maps" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
+exit "$map_result"

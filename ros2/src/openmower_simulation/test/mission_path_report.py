@@ -62,11 +62,13 @@ class FieldGeometry:
     dock: tuple[float, float] | None
 
 
-def field_geometry(field):
+def field_geometry(field, diagnostics=None):
     field = {**EMPTY_MAP, **field}
     mowable, access, exclusions = [], [], []
+    if diagnostics is None:
+        diagnostics = []
     for area in field["areas"]:
-        driving, excluded = active_shapes({"areas": [area]})
+        driving, excluded = active_shapes({"areas": [area]}, diagnostics)
         exclusions.extend(excluded)
         properties = area.get("properties", {})
         kind = properties.get("type")
@@ -189,9 +191,10 @@ def coverage_ratio(swath, region):
 
 
 def write_path_report(path, *, field, plan, samples, tool_width_m, scenario, outcome, target=None,
-                      evidence_status=None, target_required_percent=None):
+                      evidence_status=None, target_required_percent=None, view_bounds=None, credited=None):
     """Write a headless PNG and return the measurements displayed in it."""
-    field = field_geometry(field or {})
+    diagnostics = []
+    field = field_geometry(field or {}, diagnostics)
     planned = plan_paths(plan or {})
     observed, isolated = measured_paths(samples)
     swath = None
@@ -207,6 +210,7 @@ def write_path_report(path, *, field, plan, samples, tool_width_m, scenario, out
     planned_area, planned_percent = coverage_ratio(swath, planned_swath)
     target_area, target_percent = coverage_ratio(swath, target)
     totals = {
+        "map_geometry_diagnostics": diagnostics,
         "saved_lawn_area_m2": lawn_area,
         "observed_cut_area_m2": cut_area,
         "observed_lawn_coverage_fraction": coverage_fraction,
@@ -230,15 +234,25 @@ def write_path_report(path, *, field, plan, samples, tool_width_m, scenario, out
     figure.text(0.055, 0.878, f"{scenario}  ·  {outcome}", fontsize=11, color=INK)
     if evidence_status:
         figure.text(0.055, 0.835, evidence_status, fontsize=10, color=INK)
-    if coverage is not None:
+    summary = "Estimated cut swath / saved mowable area"
+    if credited:
+        coverage_value = (f"{credited['bounded_credited_overlap_percent']:.1f}%  ·  "
+                          f"{credited['bounded_observed_credited_swath_m2']:.2f} / "
+                          f"{credited['bounded_planned_swath_m2']:.2f} m²")
+        passes = len(credited["bounded_credited_passes"])
+        summary = f"Measured overlap on {passes} verified {'pass' if passes == 1 else 'passes'}"
+    elif coverage is not None:
         coverage_value = f"{coverage:.1f}%  ·  {cut_area:.2f} / {lawn_area:.2f} m²"
     else:
         coverage_value = "Coverage unavailable"
     figure.text(0.945, 0.925, coverage_value, ha="right", fontsize=16, color=CUT_COLOR, weight="bold")
-    figure.text(0.945, 0.878, "Estimated cut swath / saved mowable area", ha="right", fontsize=10, color=INK)
+    figure.text(0.945, 0.878, summary, ha="right", fontsize=10, color=INK)
     attained = []
+    if credited and coverage is not None:
+        attained.append(f"{coverage:.1f}% of saved lawn")
     if planned_percent is not None:
-        attained.append(f"{planned_percent:.1f}% of planned swath")
+        label = "full area plan" if credited else "planned swath"
+        attained.append(f"{planned_percent:.1f}% of {label}")
     if target_percent is not None:
         target_caption = f"{target_percent:.1f}% of interior target"
         if target_required_percent is not None:
@@ -272,6 +286,9 @@ def write_path_report(path, *, field, plan, samples, tool_width_m, scenario, out
     for axes in (plan_axes, observed_axes):
         axes.autoscale_view()
         axes.margins(0.07)
+    if view_bounds is not None:
+        xmin, ymin, xmax, ymax = view_bounds
+        plan_axes.set(xlim=(xmin, xmax), ylim=(ymin, ymax))
 
     legend = [
         Patch(facecolor=LAWN_COLOR, edgecolor=LAWN_EDGE, label="Saved mowable area"),

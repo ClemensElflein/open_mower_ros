@@ -54,6 +54,22 @@ Regression tests cover charging ending while the stationary mower still touches 
 
 The qualification workstation keeps the JSON measurements, MCAP files and logs in `.ros2-work/production/qualification-7d481f708a/artifacts`. The client and browser records are in `.ros2-work/production/clients/7d481f708a`. CI produces corresponding scenario evidence under the selected build directory. [Test entry point](tools/test-workspace) · [CI workflow](../.github/workflows/ros2-simulation.yaml)
 
+### Driven-path qualification
+
+Source `af5a050` passed the serial CI test entry point on x86_64. All six mowing missions generated complete path reports and returned to measured charging. The five-pass fill swept 1.453 m² of a 5.33 m² test lawn, reached 96.1% of its planned swath and covered the full 0.825 m² marked interior. The outline mission verified six cutting segments, reached 99.3% of its planned swath and measured a minimum chassis-to-obstacle clearance of 0.174 m. Colcon reported 239 tests with zero errors, zero failures and one Home Assistant skip. That test passed in its separate Home Assistant installation. [How to read the plots](README.md#inspect-the-driven-paths-and-mowing-coverage)
+
+An earlier trace showed a 1.74-second checkpoint write blocking mission callbacks after the hardware confirmed blade rest. The mission now processes feedback during that write and waits for durable completion and fresh rest confirmation before releasing motion. Regression tests inject both delayed storage and a failed write.
+
+In an additional four-group concurrent run, one V2 mower stayed docked after its undock action was never acknowledged. All 2,600 recorded drive and blade permits were inhibited. The server reported the goal ID as unknown, and the mission retained the job pending confirmation. The trace did not establish why the request was lost. Include this case when measuring action discovery and delivery under load on the target computer.
+
+### Saved garden map
+
+The ROS 1 starter garden contains six mowing areas, four access areas, eight obstacles and one dock. ROS 2 loads the original map and uses the stock chassis footprint and tracking allowance. The map server excludes two self-intersecting access areas, *Zur Liegewiese* and *Zum Plateau*. The recorded docking position overhangs mapped drivable ground by 0.093 m². Its approach cannot reach any of the six lawns at the stock clearance of 0.502 m.
+
+The stock Slic3r planner produced 215 cutting segments across the six areas. Their combined planned swath covers 70.19 m² of the 149.58 m² mapped mowing surface, counting overlaps once. With the stock clearance and 0.22 m deck, approximately 70.38 m² lies within geometric blade reach. The drive test uses the V2 fast simulator in a selected lawn. Its report records the stationary in-field placement separately from authorized travel. The physical suitability of this berth and garden for a particular mower remains a field measurement. [Map, qualification commands and artifacts](test/maps/README.md)
+
+On *Liegefläche*, the mower drove 5.34 m at cutting RPM and stopped with confirmed progress after three of five fill passes. The measured swath overlapped 1.164 m² of the 1.209 m² planned for those passes (96.3%). That run swept 17.6% of the selected lawn and 0.8% of the entire garden. The recording contains a stationary chassis, zero blade RPM and a paused job at the end. [Driven path](docs/ros1-starter-drive.png)
+
 ## Field gates
 
 | Gate | Evidence to record |
