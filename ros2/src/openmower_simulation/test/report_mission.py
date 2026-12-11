@@ -228,6 +228,31 @@ def accepted_plan(records, job_id, notes):
     }
 
 
+def bounded_dock_stamp(events, authorized, paused, latest):
+    """Correlate the explicit Dock command with this outing's charger transition."""
+    outing = authorized.outing_sequence
+    states = ("DockTransit", "DockApproach", "DockSettle", "DockReacquire")
+    returning = False
+    for event in events:
+        stamp = stamp_ns(event)
+        if stamp <= paused:
+            continue
+        if stamp >= latest:
+            break
+        same_outing = job_of(event) == authorized.job_id and event.outing_sequence == outing and outing != 0
+        if returning:
+            # Docked clears the outing but keeps the job in a mid-job return.
+            if (event.state == "Docked" and event.reason_code == "DOCK_CHARGING_CONFIRMED"
+                    and event.job_id == authorized.job_id):
+                return stamp
+            if not (same_outing and event.state in states):
+                return None
+        elif (same_outing and event.request_id == "ci-bounded-dock" and event.reason_code == "RETURN_TO_DOCK"
+              and event.state in ("DockTransit", "DockSettle")):
+            returning = True
+    return None
+
+
 def bounded_end(scope, window, plan, messages, field):
     """Find the deliberately stopped endpoint only when the bag corroborates it."""
     plan_id = scope.get("plan_id")
@@ -251,7 +276,7 @@ def bounded_end(scope, window, plan, messages, field):
                        and event.job_id == window.job_id and event.request_id == "ci-start"), None)
     if authorized is None:
         return None
-    events = [event for event in events if event.session_id == authorized.session_id]
+    events = sorted((event for event in events if event.session_id == authorized.session_id), key=stamp_ns)
     latest = min(pose_stamp, blade_stamp)
     if scope.get("natural_completion"):
         if not (scope.get("returned_to_recorded_dock") and window.completed and window.docked):
@@ -271,7 +296,7 @@ def bounded_end(scope, window, plan, messages, field):
                if segment["kind"] == "cut" and len(segment["points"]) >= 2}
     prefix = list(planned)[:expected]
     starts, verified = {}, {}
-    for event in sorted(events, key=stamp_ns):
+    for event in events:
         stamp = stamp_ns(event)
         index = event.segment_index
         if not (event.job_id == window.job_id and event.plan_id == plan_id and event.area_id == area_id
@@ -290,18 +315,15 @@ def bounded_end(scope, window, plan, messages, field):
             and math.hypot(pose.twist.twist.linear.x, pose.twist.twist.linear.y) < 0.01
             and abs(pose.twist.twist.angular.z) < 0.03):
         return None
+    docked = None
     if scope.get("returned_to_recorded_dock"):
-        if not (hardware.dock_contact and hardware.charging
-                and any(event.reason_code == "DOCK_CHARGING_CONFIRMED" and stop_cutting < stamp_ns(event) <= latest
-                        for event in events)):
-            return None
-        if not scope.get("natural_completion") and not any(
-                job_of(event) == window.job_id and event.request_id == "ci-bounded-dock"
-                and stop_cutting < stamp_ns(event) <= latest for event in events):
+        docked = (window.docked if scope.get("natural_completion")
+                  else bounded_dock_stamp(events, authorized, stop_cutting, latest))
+        if not (docked and 0 < latest - docked <= MAX_POSE_GAP_NS and hardware.dock_contact and hardware.charging):
             return None
     elif latest - stop_cutting > 15_000_000_000:
         return None
-    return max(pose_stamp, blade_stamp), [verified[index] for index in prefix]
+    return max(pose_stamp, blade_stamp), docked, [verified[index] for index in prefix]
 
 
 def bounded_coverage(credits, samples, field, tool_width):
@@ -420,9 +442,9 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
         bounded = None
     else:
         bounded = bounded_end(scope, window, plan, messages, field) if scope else None
-    bounded_stop, credits = bounded if bounded else (None, [])
+    bounded_stop, bounded_docked, credits = bounded if bounded else (None, None, [])
     if bounded_stop is not None:
-        window = replace(window, end=bounded_stop)
+        window = replace(window, end=bounded_stop, docked=bounded_docked or window.docked)
     samples, missing_feedback = measured_poses(messages, window, threshold)
     valid = [sample for sample in samples if all(map(math.isfinite, sample.point))]
     captured_from_start = bool(
@@ -463,7 +485,7 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
         notes.append("No verified mowing completion transition for the recorded job.")
     observed_docking = window.docked is not None and valid and (
         0 <= window.docked - valid[-1].stamp_ns <= MAX_POSE_GAP_NS
-        or (bounded_verified and any(abs(window.docked - sample.stamp_ns) <= MAX_POSE_GAP_NS for sample in valid))
+        or (bounded_docked and any(abs(window.docked - sample.stamp_ns) <= MAX_POSE_GAP_NS for sample in valid))
     )
     if not observed_docking:
         notes.append("Ground truth through the verified return to charging is unavailable.")

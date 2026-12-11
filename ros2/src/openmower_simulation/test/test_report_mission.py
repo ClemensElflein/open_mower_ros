@@ -141,20 +141,24 @@ def test_replay_assesses_outcome_from_retained_transitions(tmp_path, monkeypatch
     assert result["captured_from_start"] is capture_start
 
 
-@pytest.mark.parametrize("missing", [None, "cut", "pause", "pose", "hardware", "credited_path", "map", "natural"])
+@pytest.mark.parametrize("missing", [
+    None, "cut", "pause", "pose", "hardware", "credited_path", "map", "natural",
+    "bounded_dock", "charge_before_dock", "other_outing", "no_post_charge_stop",
+])
 def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monkeypatch, missing):
     (tmp_path / "mower.yaml").write_text("parameters: {mower_logic: {tool_width: 0.22, mower_spinup_rpm: 1200}}")
     field = {"areas": [{"id": "lawn", "properties": {"type": "mow"},
                        "outline": [{"x": x, "y": y} for x, y in ((-1, -1), (2, -1), (2, 1), (-1, 1))]}],
              "docking_stations": []}
     field_data = json.dumps(field)
+    dock_requested = missing in ("bounded_dock", "charge_before_dock", "other_outing", "no_post_charge_stop")
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "map.json").write_text(field_data + (" " if missing == "map" else ""))
     (tmp_path / "bounded-outing.json").write_text(json.dumps({
         "job_id": "ci-job", "area_id": "lawn", "plan_id": "plan",
         "map_sha256": hashlib.sha256(field_data.encode()).hexdigest(),
         "natural_completion": missing == "natural",
-        "returned_to_recorded_dock": missing == "natural",
+        "returned_to_recorded_dock": missing == "natural" or dock_requested,
         "minimum_verified_cut_segments": 1,
         "standstill_pose_stamp_ns": 1_500_000_000, "standstill_hardware_stamp_ns": 1_500_000_000,
     }))
@@ -176,6 +180,15 @@ def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monke
         ])
     elif missing != "pause":
         transitions.append(pause)
+    if dock_requested:
+        dock = event(1420, 5, "RETURN_TO_DOCK", request="ci-bounded-dock")
+        dock.state = "DockTransit"
+        approach = event(1430, 6, "DOCK_ALIGNED", outing=2 if missing == "other_outing" else 1)
+        approach.state = "DockApproach"
+        charge_time = {"charge_before_dock": 1410, "no_post_charge_stop": 1500}.get(missing, 1480)
+        charge = event(charge_time, 7, "DOCK_CHARGING_CONFIRMED", outing=0)
+        charge.state = "Docked"
+        transitions.extend([dock, approach, charge])
     poses = [pose(1000 + 50 * i, min(i, 7) * 0.05) for i in range(10)]
     rpm = [hardware(1000 + 50 * i, 1700.0 if i <= 7 else 0.0) for i in range(10)]
     if missing != "pose":
@@ -183,7 +196,7 @@ def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monke
     poses.append(pose(1550, 1.0))
     if missing != "hardware":
         stopped = hardware(1500, 0.0)
-        stopped.dock_contact = stopped.charging = missing == "natural"
+        stopped.dock_contact = stopped.charging = missing == "natural" or dock_requested
         rpm.append(stopped)
     y = 0.25 if missing == "credited_path" else 0
     plan = String(data=json.dumps({"job_id": "ci-job", "area_id": "lawn", "plan_id": "plan",
@@ -195,7 +208,7 @@ def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monke
     monkeypatch.setattr("sys.argv", ["report_mission.py", str(tmp_path), "--output-dir", str(output)])
     report_mission.main()
     result = json.loads((output / "mowing-coverage.json").read_text())
-    verified = missing in (None, "natural")
+    verified = missing in (None, "natural", "bounded_dock")
     assert result["bounded_cut_verified"] is verified
     if missing == "natural":
         assert result["outcome"] == "Mission completed"
@@ -205,6 +218,9 @@ def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monke
     else:
         assert result["outcome"] == (report_mission.BOUNDED_OUTCOME if verified else "Incomplete run")
         assert result["job_verified_complete_stamp_ns"] is None
-        assert result["dock_charging_confirmed_stamp_ns"] is None
-    if missing is None:
+        assert result["dock_charging_confirmed_stamp_ns"] == (1_480_000_000 if missing == "bounded_dock" else None)
+    if missing in (None, "bounded_dock"):
         assert result["last_pose_stamp_ns"] == result["bounded_standstill_stamp_ns"] == 1_500_000_000
+    if missing == "bounded_dock":
+        assert result["evidence_status"] == "partial"
+        assert result["evidence_notes"] == ["No verified mowing completion transition for the recorded job."]
