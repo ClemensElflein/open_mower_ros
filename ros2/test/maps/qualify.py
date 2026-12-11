@@ -41,7 +41,7 @@ from openmower_coverage.node import CoverageServer, polygon_message
 from openmower_map.geometry import active_shapes
 from openmower_map.import_bag import import_map
 from openmower_map.node import MapServer
-from openmower_map.storage import parse_json, ring_points, selected_dock, validate_document, xy
+from openmower_map.storage import parse_json, revision_of, ring_points, selected_dock, validate_document, xy
 
 
 CORPUS = Path(__file__).resolve().parent
@@ -73,6 +73,8 @@ def expected_outcomes(path, sha256):
     if not metadata.is_file():
         return {}
     expectations = parse_json(metadata.read_bytes())
+    if not isinstance(expectations, dict):
+        raise ValueError(f'{metadata} must contain a JSON object')
     if expectations.get('sha256') != sha256:
         raise ValueError(f'{metadata} is pinned to different map bytes')
     floor_key = 'minimum_planned_cut_percent_of_mowable_union'
@@ -80,6 +82,7 @@ def expected_outcomes(path, sha256):
         floor = expectations[floor_key]
         if type(floor) not in (int, float) or not 0 <= floor <= 100 or not math.isfinite(floor):
             raise ValueError(f'{metadata}: {floor_key} must be a finite number between 0 and 100')
+    revision_of(expectations)  # Reject unencodable strings or numbers before copying them into the report.
     return expectations
 
 
@@ -164,27 +167,31 @@ def validate_grid(message, drivable):
             or not math.isclose(info.resolution, RESOLUTION, abs_tol=1e-8)):
         raise ValueError('Published map has invalid raster metadata')
     origin = info.origin.position
-    if not all(map(math.isfinite, (origin.x, origin.y))) or info.origin.orientation.w != 1.0:
+    q = info.origin.orientation
+    if not all(map(math.isfinite, (origin.x, origin.y))) or (origin.z, q.x, q.y, q.z, q.w) != (0, 0, 0, 0, 1):
         raise ValueError('Published map has an invalid raster origin')
     cells = np.asarray(message.data)
     if cells.size != info.width * info.height or not np.isin(cells, [0, 100]).all():
         raise ValueError('Published raster does not have the declared grid of free and occupied cells')
-    free = np.flatnonzero(cells == 0)
-    for start in range(0, free.size, 16_384):
-        rows, columns = np.divmod(free[start:start + 16_384], info.width)
+    extent = (origin.x, origin.x + info.width * RESOLUTION, origin.y, origin.y + info.height * RESOLUTION)
+    if not drivable.is_empty and not shapely.box(extent[0], extent[2], extent[1], extent[3]).covers(drivable):
+        raise ValueError('Published raster extent omits saved drivable geometry')
+    shapely.prepare(drivable)
+    for start in range(0, cells.size, 16_384):
+        batch = cells[start:start + 16_384]
+        rows, columns = np.divmod(np.arange(start, start + batch.size), info.width)
         x = origin.x + columns * RESOLUTION
         y = origin.y + rows * RESOLUTION
         rectangles = shapely.box(x, y, x + RESOLUTION, y + RESOLUTION)
-        if not shapely.covers(drivable, rectangles).all():
+        expected_free = shapely.covers(drivable, rectangles)
+        if np.any((batch == 0) & ~expected_free):
             raise ValueError('Published raster grants free cells outside the saved drivable geometry')
-    free_area = free.size * RESOLUTION ** 2
-    interior = drivable.buffer(-math.sqrt(2.0) * RESOLUTION)
-    if free_area + 1e-6 < interior.area:
-        raise ValueError('Published raster omits free space away from mapped boundaries')
-    extent = (origin.x, origin.x + info.width * RESOLUTION, origin.y, origin.y + info.height * RESOLUTION)
+        if np.any((batch == 100) & expected_free):
+            raise ValueError('Published raster marks fully drivable cells as occupied')
+    free = int(np.count_nonzero(cells == 0))
     return cells.reshape(info.height, info.width), extent, {
         'width': info.width, 'height': info.height, 'resolution_m': RESOLUTION,
-        'free_cells': int(free.size), 'free_area_m2': free_area,
+        'free_cells': free, 'free_area_m2': free * RESOLUTION ** 2,
     }
 
 
@@ -310,6 +317,7 @@ def qualify_map(path, field, report, paths, raster_plot):
     )
     report['planned_cut_percent_of_mowable_union'] = None
     loaded = parse_json(raw)
+    revision = revision_of(loaded)
     validate_document(loaded)
     field.update(loaded)
     report['saved_areas'] = len(field['areas'])
@@ -340,10 +348,19 @@ def qualify_map(path, field, report, paths, raster_plot):
     with tempfile.TemporaryDirectory(prefix='openmower-map-') as temporary:
         copy = Path(temporary) / 'map.json'
         copy.write_bytes(raw)
-        revision = import_map(copy.parent)
+        if import_map(copy.parent) != revision:
+            raise ValueError('Imported map revision differs from the saved geometry')
         settings = stock_settings(copy.parent)
         report['map_revision'] = revision
         report['stock_coverage_settings'] = settings
+        blade_radius = settings['cut_width'] / 2.0
+        setback = max(settings['clearance_radius'], blade_radius) + settings['tracking_margin']
+        # A legal mower centre can sweep one blade radius in every direction.
+        # Calculate per area before unioning so overlapping lawns retain their own boundaries.
+        report['area_within_blade_reach_m2'] = unary_union([
+            zone.buffer(-setback, quad_segs=32).buffer(blade_radius, quad_segs=32).intersection(zone)
+            for zone in cut_zones.values()
+        ]).area
         with planning_session(copy, settings) as (observer, executor):
             snapshots = {}
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -446,18 +463,20 @@ def plot_map(path, field, report, paths, raster):
     figure.text(0.08, 0.902, f'Published raster and accepted Slic3r plans  ·  {status}', color='#243448')
     counts = [f"{sum(area['outcome'] == 'planned' for area in report['areas'])} of {len(report['areas'])} areas planned",
               f"{len(report.get('raster_warnings', []))} raster geometry warnings"]
-    if 'planned_cut_percent_of_mowable_union' in report and report['planned_cut_percent_of_mowable_union'] is not None:
-        counts.append(f"{report['planned_cut_percent_of_mowable_union']:.1f}% of saved lawn in planned swaths")
-    minimum = report.get('minimum_planned_cut_percent_of_mowable_union')
-    if minimum is not None:
-        counts.append(f'{minimum:g}% minimum planned coverage')
+    percent = report.get('planned_cut_percent_of_mowable_union')
+    if percent is not None:
+        minimum = report['minimum_planned_cut_percent_of_mowable_union']
+        floor = f' ({minimum:g}% required)' if minimum is not None else ''
+        counts.extend([f"{percent:.1f}% of mapped lawn{floor}",
+                       f"{report['planned_cut_swath_union_m2']:.1f} m² planned swath",
+                       f"{report['area_within_blade_reach_m2']:.1f} m² within blade reach"])
     figure.text(0.75, 0.85, '\n'.join(counts), fontsize=10, color='#243448', va='top')
     lines = [fill(report['errors'][0], width=34)] if report['errors'] else []
     for row in report['areas'][:11]:
         label = row['name'] or row['id'][:8]
         detail = f"{row['segments']} segments" if row['outcome'] == 'planned' else row.get('kind', row['outcome']).replace('_', ' ')
         lines.append(f'{label}\n{detail}')
-    figure.text(0.75, 0.755, '\n\n'.join(lines), fontsize=9, color='#243448', va='top')
+    figure.text(0.75, 0.71, '\n\n'.join(lines), fontsize=9, color='#243448', va='top')
     legend = [Patch(color='#dcebdc', label='Raster free space'),
               Line2D([], [], color=colors['mow'], label='Mowing boundary'),
               Line2D([], [], color=colors['nav'], linestyle=':', label='Navigation boundary'),

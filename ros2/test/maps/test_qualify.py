@@ -1,7 +1,9 @@
 """Checks for saved-map discovery and independent qualification guards."""
 
+import hashlib
 import json
 import math
+import sys
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Path
@@ -10,7 +12,7 @@ from openmower_interfaces.msg import CoverageSegment
 import pytest
 from shapely.geometry import Polygon, box
 
-from qualify import (discover_maps, expected_outcomes, make_goal, measure_plan, record_planned_coverage,
+from qualify import (discover_maps, expected_outcomes, main, make_goal, measure_plan, record_planned_coverage,
                      rejection_kind, stock_settings, validate_grid)
 
 
@@ -25,6 +27,25 @@ def test_discovery_uses_named_map_folders_and_ignores_non_maps(tmp_path):
     for relative in ('first/map.json', 'second/map.json', 'unrelated/custom.json', 'map.json'):
         (tmp_path / relative).write_text('{}')
     assert discover_maps(tmp_path) == [tmp_path / 'first/map.json', tmp_path / 'second/map.json']
+
+
+def test_unencodable_input_keeps_reports_for_every_map(tmp_path, monkeypatch):
+    maps = tmp_path / 'maps'
+    results = tmp_path / 'results'
+    for name, value in [('overflow', '1e309'), ('surrogate', r'"\ud800"'), ('metadata', '"valid"')]:
+        directory = maps / name
+        directory.mkdir(parents=True)
+        document = {'areas': [area([(0, 0), (3, 0), (0, 3)], name='placeholder')], 'docking_stations': []}
+        raw = json.dumps(document).replace('"placeholder"', value).encode()
+        (directory / 'map.json').write_bytes(raw)
+        if name == 'metadata':
+            digest = hashlib.sha256(raw).hexdigest()
+            (directory / 'expectations.json').write_text(f'{{"sha256":"{digest}","source":1e309}}')
+    monkeypatch.setattr(sys, 'argv', ['qualify', '--maps', str(maps), '--artifacts', str(results)])
+    assert main() == 1
+    for name in ('overflow', 'surrogate', 'metadata'):
+        report = json.loads((results / name / 'coverage-plan.json').read_bytes())
+        assert report['errors'] and (results / name / 'coverage-plan.png').is_file()
 
 
 def test_expected_diagnostics_cannot_apply_to_different_source_bytes(tmp_path):
@@ -89,6 +110,20 @@ def test_independent_raster_check_rejects_free_cells_across_the_boundary():
     grid.data[2] = 0
     with pytest.raises(ValueError, match='outside the saved drivable geometry'):
         validate_grid(grid, drivable)
+
+
+def test_raster_cannot_hide_a_separate_lawn_inside_or_outside_its_bounds():
+    grid = OccupancyGrid()
+    grid.header.frame_id = 'map'
+    grid.info.width, grid.info.height, grid.info.resolution = 10, 4, 0.05
+    grid.info.origin.orientation.w = 1.0
+    grid.data = ([0] * 8 + [100, 100]) * 4
+    large = box(0.0, 0.0, 0.4, 0.2)
+    small = box(0.45, 0.0, 0.5, 0.05)
+    with pytest.raises(ValueError, match='marks fully drivable cells as occupied'):
+        validate_grid(grid, large.union(small))
+    with pytest.raises(ValueError, match='extent omits saved drivable geometry'):
+        validate_grid(grid, large.union(box(1.0, 0.0, 1.1, 0.1)))
 
 
 def test_denials_identify_invalid_sources_and_verify_the_claimed_clearance():
