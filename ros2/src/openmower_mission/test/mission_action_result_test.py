@@ -8,11 +8,14 @@ import threading
 import time
 
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from nav2_msgs.action import FollowPath
 import rclpy
 from rclpy.action import ActionServer
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.qos import QoSProfile
+from rclpy.service_introspection import ServiceIntrospectionState
 from rclpy.time import Time
 
 from mission_parity_test import mission
@@ -28,6 +31,8 @@ class ResultFaultServer(ActionServer):
         self.original_id = None
         super().__init__(fixture, FollowPath, "follow_path", fixture.follow, callback_group=ReentrantCallbackGroup(),
                          cancel_callback=fixture.cancel_goal)
+        self.configure_introspection(fixture.get_clock(), QoSProfile(depth=30),
+                                     ServiceIntrospectionState.CONTENTS)
 
     async def _execute_get_result_request(self, request_header_and_message):
         _, request = request_header_and_message
@@ -57,6 +62,7 @@ class ResultFixture(Fixture):
         self.navigation_active = True
         self.observed_hardware = None
         self.undock_id = None
+        self.hold_cancel_undock = False
         self.first_undock_done = threading.Event()
         self.servers[1].destroy()
         self.servers[1] = self.result_server = ResultFaultServer(self, reply_to_retry)
@@ -87,6 +93,16 @@ class ResultFixture(Fixture):
         first_undock = self.undock_id is None and goal.request.controller_id == "DockPath"
         if first_undock:
             self.undock_id = bytes(goal.goal_id.uuid).hex()
+            if self.hold_cancel_undock:
+                # Keep the real action handle active until the test releases it.
+                # The previous controller keeps issuing velocity during cancellation.
+                while not self.finish_plant.wait(0.025):
+                    if goal.is_cancel_requested and self.allow_cancel_completion.is_set():
+                        goal.canceled()
+                        return FollowPath.Result()
+                    self.velocity(-0.4)
+                goal.abort()
+                return FollowPath.Result()
         outcome = super().follow(goal)
         if first_undock and goal.status == GoalStatus.STATUS_SUCCEEDED:
             self.first_undock_done.set()
@@ -187,6 +203,7 @@ def cut_error_scenario(fixture, executable, graph, checkpoint):
 
 
 def emergency_scenario(fixture, executable, graph, checkpoint, terminal_before_trip):
+    fixture.hold_cancel_undock = not terminal_before_trip
     with mission(executable, graph, checkpoint):
         if not terminal_before_trip:
             fixture.allow_cancel_completion.clear()
@@ -194,17 +211,39 @@ def emergency_scenario(fixture, executable, graph, checkpoint, terminal_before_t
             uuid, _ = start_undock(fixture, checkpoint)
             if terminal_before_trip:
                 until(fixture.first_undock_done.is_set, "terminal action without its result")
+                until(lambda: fixture.goal_states.get(uuid) == GoalStatus.STATUS_SUCCEEDED,
+                      "published success for the undock UUID")
+            else:
+                until(lambda: fixture.goal_states.get(uuid) == GoalStatus.STATUS_EXECUTING
+                      and fixture.output.enable_drive, "executing undock and permitted drive before emergency")
+            until(lambda: fixture.result_server.original_id == uuid, "withheld result for the undock UUID")
             fixture.emergency_active = fixture.emergency_latched = True
             fixture.await_state(lambda value: value.state == "Emergency" and value.reason_code == "HARDWARE_EMERGENCY",
                                 "physical emergency latched")
+            until(lambda: not fixture.output.enable_drive and not fixture.output.enable_blade,
+                  "inhibited output before cancellation finishes")
+            permits = fixture.enabled_drive_count, fixture.enabled_blade_count
             if not terminal_before_trip:
-                fixture.await_state(lambda value: value.substate == "PreviousActionPending",
-                                    "handoff to exact-UUID recovery after cancel timeout", timeout=6)
-                assert saved_checkpoint(checkpoint)[9] == f"follow_path:{uuid}"
+                until(lambda: (uuid, CancelGoal.Response.ERROR_GOAL_TERMINATED) in fixture.cancel_responses,
+                      "ambiguous repeated cancel for the held UUID", timeout=6)
+                assert (uuid, CancelGoal.Response.ERROR_NONE) in fixture.cancel_responses
+                observed_at = fixture.get_clock().now().nanoseconds
+                fresh = fixture.await_state(
+                    lambda value: Time.from_msg(value.header.stamp).nanoseconds > observed_at + 150_000_000,
+                    "fresh mission state after the repeated cancel reply")
+                assert fixture.goal_states.get(uuid) == GoalStatus.STATUS_CANCELING
+                assert saved_checkpoint(checkpoint)[9] == f"follow_path:{uuid}", (
+                    "the ambiguous reply released ownership of the still-canceling goal")
+                assert fresh.state == "Emergency" and fresh.substate == "PreviousActionPending", fresh
+                assert (fixture.enabled_drive_count, fixture.enabled_blade_count) == permits
+                assert not fixture.send("Resume", "resume-while-canceling").accepted
                 fixture.allow_cancel_completion.set()
+                until(lambda: fixture.goal_states.get(uuid) == GoalStatus.STATUS_CANCELED,
+                      "terminal status for the released UUID")
             until(lambda: not saved_checkpoint(checkpoint)[9], "exact terminal status clears goal journal", timeout=6)
             assert fixture.state.state == "Emergency" and fixture.state.reason_code == "HARDWARE_EMERGENCY"
             assert not fixture.output.enable_drive and not fixture.output.enable_blade
+            assert (fixture.enabled_drive_count, fixture.enabled_blade_count) == permits
             assert not any(event.reason_code == "UNDOCKED" for event in fixture.events)
         finally:
             fixture.allow_cancel_completion.set()

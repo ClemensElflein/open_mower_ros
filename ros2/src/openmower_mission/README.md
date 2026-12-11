@@ -77,9 +77,10 @@ at the last conservatively confirmed original sample. If a replacement plan
 cannot be identified exactly, the mission pauses for `RestartArea`. If a
 process dies with a journaled action, the next instance retains the
 inhibit and requests cancellation of its saved UUID. Recovery requires a
-terminal status for that UUID or a targeted cancel response confirming that
-it is already terminal. An unknown UUID can still be awaiting acceptance.
-An incomplete journal requires the stopped-server recovery procedure.
+terminal action status for the saved UUID. A cancel response can report
+`ERROR_GOAL_TERMINATED` while the goal is still canceling. An unknown UUID can
+still be awaiting acceptance. Use the stopped-server recovery procedure if the
+journal is incomplete or terminal status is unavailable.
 
 ## Stopped-server recovery
 

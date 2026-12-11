@@ -647,9 +647,11 @@ void MissionNode::recover_goal() {
     return;
 
   if (!recovery_sub_) {
-    recovery_sub_ =
-        create_subscription<GoalStatus>(action + "/_action/status", rclcpp::QoS(1).reliable().transient_local(),
-                                        [this](GoalStatus::ConstSharedPtr status) { check_recovery_status(*status); });
+    recovery_sub_ = create_subscription<GoalStatus>(
+        action + "/_action/status", rclcpp::QoS(1).reliable().transient_local(),
+        [this, pending = recovery_action_](GoalStatus::ConstSharedPtr status) {
+          if (recovery_action_ == pending) check_recovery_status(*status);
+        });
     recovery_client_ = create_client<Cancel>(action + "/_action/cancel_goal");
   }
   const auto current = Clock::now();
@@ -670,12 +672,11 @@ void MissionNode::recover_goal() {
   recovery_last_cancel_ = current;
   ++recovery_attempts_;
   auto sent = recovery_client_->async_send_request(
-      request, [this, pending = recovery_action_](rclcpp::Client<Cancel>::SharedFuture future) {
+      request, [this, pending = recovery_action_](rclcpp::Client<Cancel>::SharedFuture) {
         if (recovery_action_ != pending) return;
         recovery_cancel_request_.reset();
-        // An unknown UUID could still be waiting for acceptance. Accepted
-        // cancellation only proves CANCELING, so neither result releases the lock.
-        if (future.get()->return_code == Cancel::Response::ERROR_GOAL_TERMINATED) finish_recovery();
+        // ROS also returns ERROR_GOAL_TERMINATED for a goal still in CANCELING.
+        // Keep ownership until the status stream proves this UUID is terminal.
       });
   recovery_cancel_request_ = sent.request_id;
 }
