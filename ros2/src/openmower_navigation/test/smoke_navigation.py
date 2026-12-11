@@ -226,6 +226,27 @@ def navigation_launch(log_path, *arguments):
             assert '[navigation_host-1]: process has finished cleanly' in log_path.read_text(), log_path
 
 
+def assert_lifecycle_state(node, client, expected):
+    deadline = time.monotonic() + 10.0
+    # Reserve the rest of the original request budget for one read-only retry.
+    for attempt_budget in (2.0, 10.0):
+        if time.monotonic() >= deadline:
+            break
+        pending = client.call_async(GetState.Request())
+        timeout = max(0.0, min(attempt_budget, deadline - time.monotonic()))
+        try:
+            response = node.wait(pending, timeout=timeout)
+        except TimeoutError:
+            if pending.done():
+                raise
+            client.remove_pending_request(pending)
+            continue
+        state = response.current_state
+        assert state.id == expected, (client.srv_name, expected, state)
+        return
+    raise TimeoutError(f'{client.srv_name} did not return its lifecycle state')
+
+
 def verify_namespaced_costmaps(node):
     namespace = '/alternate_nav'
     footprint = [[0.34, 0.21], [0.34, -0.21], [-0.27, -0.21], [-0.27, 0.21]]
@@ -252,8 +273,7 @@ def verify_namespaced_costmaps(node):
 
         def assert_states(expected):
             for client in states:
-                state = node.wait(client.call_async(GetState.Request())).current_state
-                assert state.id == expected, (client.srv_name, expected, state)
+                assert_lifecycle_state(node, client, expected)
 
         def transition(command, expected):
             pending = manager.call_async(ManageLifecycleNodes.Request(command=command))
