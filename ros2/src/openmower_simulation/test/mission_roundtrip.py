@@ -59,6 +59,13 @@ def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
     if gps_protocol == "NMEA" and not outlines:
         # Record the reference estimator's measured heading on the comparison topic.
         config["nodes"].setdefault("localization", {})["comparison_inputs"] = True
+    # Include the FollowPath service exchanges and status in synthetic traces.
+    navigation = Path(get_package_share_directory("openmower_navigation")) / "config" / "nav2.yaml"
+    nav_params = yaml.safe_load(navigation.read_text())
+    nav_params["controller_server"]["ros__parameters"]["introspection_mode"] = "contents"
+    nav_overlay = work / "nav2.yaml"
+    nav_overlay.write_text(yaml.safe_dump(nav_params))
+    config["nodes"].setdefault("navigation", {})["params_file"] = str(nav_overlay)
     source = work / "mower.yaml"
     source.write_text(yaml.safe_dump(config))
     field = json.loads((stock / "simulation-map.json").read_text())
@@ -408,6 +415,10 @@ class Scenario:
                 "/mission/transitions",
                 "/mission/active_plan",
                 "/follow_path/_action/feedback",
+                "/follow_path/_action/status",
+                "/follow_path/_action/send_goal/_service_event",
+                "/follow_path/_action/get_result/_service_event",
+                "/follow_path/_action/cancel_goal/_service_event",
                 "/hardware/status",
                 "/hardware/command",
                 "/localization/pose",

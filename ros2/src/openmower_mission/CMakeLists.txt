@@ -114,6 +114,11 @@ if(BUILD_TESTING)
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=69")
   set_tests_properties(mission_ros_test PROPERTIES TIMEOUT 90 ENVIRONMENT
     "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=67")
+  add_test(NAME mission_action_result_test
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/mission_action_result_test.py"
+      $<TARGET_FILE:mission_node> "${CMAKE_CURRENT_SOURCE_DIR}/graph/mission_v1.xml")
+  set_tests_properties(mission_action_result_test PROPERTIES TIMEOUT 65 ENVIRONMENT
+    "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_DOMAIN_ID=85")
   add_executable(mission_map_dock_test test/map_dock_test.cpp src/map.cpp)
   target_include_directories(mission_map_dock_test PRIVATE include)
   target_link_libraries(mission_map_dock_test PRIVATE geometry_msgs::geometry_msgs

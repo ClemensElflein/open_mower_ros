@@ -18,6 +18,8 @@ namespace openmower_mission {
 namespace {
 
 using namespace std::chrono_literals;
+constexpr auto kResultRetryDelay = 250ms;
+constexpr auto kResultTimeout = 2s;
 constexpr auto kRecoveryCancelInterval = 500ms;
 constexpr auto kRecoverySlowInterval = 4s;
 constexpr auto kRecoveryReplyTimeout = 1s;
@@ -42,6 +44,11 @@ std::string uuid_text(const rclcpp_action::GoalUUID& id) {
   result << std::hex << std::setfill('0');
   for (const auto byte : id) result << std::setw(2) << static_cast<unsigned int>(byte);
   return result.str();
+}
+
+bool terminal_status(std::int8_t status) {
+  using Status = action_msgs::msg::GoalStatus;
+  return status >= Status::STATUS_SUCCEEDED && status <= Status::STATUS_ABORTED;
 }
 
 std::chrono::duration<double> seconds(double duration) {
@@ -93,12 +100,16 @@ void MissionNode::tick() {
     }
   }
 
-  if (goal_) {
+  if (goal_ && !await_terminal_result(current)) {
     if (goal_->cancelling && current >= goal_->cancel_deadline) {
-      if (goal_->cancel) goal_->cancel();
-      goal_->cancel_deadline = current + 3s;
-      if (reason_ != "ACTION_CANCEL_TIMEOUT") {
-        transition_to(state_, "ACTION_CANCEL_TIMEOUT", "Waiting for the previous action to reach a terminal state.");
+      auto stop_callbacks = goal_->stop_callbacks;
+      if (begin_recovery()) {
+        if (stop_callbacks) stop_callbacks();
+        if (state_ != State::Emergency) {
+          auto_armed_ = auto_return_ = resume_after_charge_ = false;
+          readiness_since_ = {};
+          pause("ACTION_CANCEL_TIMEOUT", "Checking the recorded goal for terminal evidence.");
+        }
       }
     } else if (!goal_->cancelling && current >= goal_->deadline) {
       if (state_ == State::Transit && goal_->accepted) {
@@ -148,6 +159,7 @@ void MissionNode::tick() {
   }
 
   const bool running = is_job_state(state_) || is_dock_state(state_);
+  const bool waiting_for_result = goal_ && goal_->terminal_since != Clock::time_point{};
   if (running && Clock::now() - map_observed_ > 5s) {
     pause("MAP_UNAVAILABLE", "The map service has not confirmed the current revision.");
   } else if (goal_ && is_navigation_state(state_) && !c.navigation_ready) {
@@ -167,11 +179,12 @@ void MissionNode::tick() {
     auto_return_ = !test_;
     pause(rain_hold_ ? "RAIN_RETURN" : "CHARGE_OR_COOLING_RETURN",
           "The mowing job is paused and will wait for safe conditions.");
-  } else if (const auto blade = state_ == State::Cutting && !cut_result_observation_ ?
+  } else if (const auto blade = state_ == State::Cutting && !waiting_for_result && !cut_result_observation_ ?
                        blade_running_issue() : std::string_view{};
              !blade.empty()) {
     pause("BLADE_CONFIRMATION_LOST", std::string(blade));
-  } else if (state_ == State::Cutting && goal_ && goal_->accepted && current - last_tracking_feedback_ > 750ms) {
+  } else if (state_ == State::Cutting && goal_ && goal_->accepted && !waiting_for_result &&
+             current - last_tracking_feedback_ > 750ms) {
     pause("TRACKING_EVIDENCE_STALE", "Cutting stopped because path feedback was no longer fresh.");
   }
 
@@ -386,70 +399,13 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
   goal_->alignment = std::is_same_v<Action, Spin>;
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   typename rclcpp_action::Client<Action>::SendGoalOptions callbacks;
-  callbacks.goal_response_callback = [this, token, client, action](typename Handle::SharedPtr handle) {
+  const auto on_result = [this, token](const typename Handle::WrappedResult& result) {
     if (!goal_ || goal_->token != token) return;
-    if (!handle) {
-      const auto owner = goal_->owner;
-      const auto cancelling = goal_->cancelling;
-      goal_.reset();
-      checkpoint_.pending_action.clear();
-      if (!persist()) {
-        pause("CHECKPOINT_UNAVAILABLE", "Could not record action rejection.");
-      } else if (!cancelling && owner == state_) {
-        goal_finished(owner, false, false, "The action server rejected the goal.");
-      }
-      return;
-    }
-    goal_->accepted = true;
-    goal_->cancel = [this, client, handle] {
-      try {
-        client->async_cancel_goal(handle);
-      } catch (const std::exception& error) {
-        RCLCPP_WARN(get_logger(), "Cancel request failed while awaiting action result: %s", error.what());
-      }
-    };
-    if (checkpoint_.pending_action != action + ":" + uuid_text(handle->get_goal_id())) {
-      pause("ACTION_OWNER_MISMATCH", "The action response does not belong to the recorded goal.");
-      return;
-    }
-    if (goal_->cancelling || goal_->owner != state_) {
-      goal_->cancel();
-    } else {
-      nav_armed_after_ = now();
-      nav_velocity_.reset();
-      last_tracking_feedback_ = Clock::now();
-      last_controller_index_ = 0;
-      if (state_ == State::Cutting && progress_ && pose_) {
-        // Refresh the initial observation after action acceptance. No pose
-        // sampled while waiting for acceptance is credited to the path.
-        try {
-          const auto& segment = segments_.at(checkpoint_.segment);
-          std::vector<Point> samples;
-          for (const auto& pose : segment.path.poses) samples.push_back(point(pose.pose));
-          progress_.emplace(std::move(samples), checkpoint_.confirmed, pose_observation(0), corridor_,
-                            endpoint_tolerance_, max_cut_speed_);
-        } catch (const std::exception& error) {
-          pause("TRACKING_START_UNVERIFIED", error.what());
-        }
-      }
-    }
-  };
-  if constexpr (std::is_same_v<Action, Follow>) {
-    callbacks.feedback_callback = [this, token](typename Handle::SharedPtr,
-                                                std::shared_ptr<const Follow::Feedback> feedback) {
-      if (goal_ && goal_->token == token && goal_->accepted && !goal_->cancelling && goal_->owner == state_ &&
-          state_ == State::Cutting) {
-        verify_progress(*feedback);
-      }
-    };
-  }
-  callbacks.result_callback = [this, token](const typename Handle::WrappedResult& result) {
-    if (!goal_ || goal_->token != token) return;
-    // UNKNOWN lacks a confirmed terminal state. Keep the owner and the
-    // persistent lock even when the action transport ceased responding.
-    if (result.code == rclcpp_action::ResultCode::UNKNOWN) {
+    // A nonterminal result cannot release the recorded owner.
+    if (!terminal_status(static_cast<std::int8_t>(result.code))) {
       begin_recovery();
-      pause("ACTION_TERMINAL_UNKNOWN", "The server could not confirm the action's terminal state.");
+      if (state_ != State::Emergency)
+        pause("ACTION_TERMINAL_UNKNOWN", "The server could not confirm the action's terminal state.");
       return;
     }
     const auto owner = goal_->owner;
@@ -492,6 +448,93 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
       pause("ACTION_RESULT_INVALID", error.what());
     }
   };
+  callbacks.result_callback = on_result;
+  callbacks.goal_response_callback = [this, token, client, action, on_result](typename Handle::SharedPtr handle) {
+    if (!goal_ || goal_->token != token) return;
+    if (!handle) {
+      const auto owner = goal_->owner;
+      const auto cancelling = goal_->cancelling;
+      goal_.reset();
+      checkpoint_.pending_action.clear();
+      if (!persist()) {
+        pause("CHECKPOINT_UNAVAILABLE", "Could not record action rejection.");
+      } else if (!cancelling && owner == state_) {
+        goal_finished(owner, false, false, "The action server rejected the goal.");
+      }
+      return;
+    }
+    goal_->accepted = true;
+    goal_->cancel = [this, client, handle] {
+      try {
+        client->async_cancel_goal(handle);
+      } catch (const std::exception& error) {
+        RCLCPP_WARN(get_logger(), "Cancel request failed while awaiting action result: %s", error.what());
+      }
+    };
+    if (checkpoint_.pending_action != action + ":" + uuid_text(handle->get_goal_id())) {
+      pause("ACTION_OWNER_MISMATCH", "The action response does not belong to the recorded goal.");
+      return;
+    }
+    goal_->terminal = [handle] { return terminal_status(handle->get_status()); };
+    goal_->stop_callbacks = [client, handle] { client->stop_callbacks(handle); };
+    goal_->retry_result = [this, token, action, id = handle->get_goal_id(), on_result] {
+      // The action client deduplicates async_get_result(). Use an independent
+      // read-only request whose lifetime is scoped to the current goal.
+      using ResultService = typename Action::Impl::GetResultService;
+      try {
+        if (!goal_->result_reader) goal_->result_reader = create_client<ResultService>(action + "/_action/get_result");
+        const auto reader = std::static_pointer_cast<rclcpp::Client<ResultService>>(goal_->result_reader);
+        if (!reader->service_is_ready()) return false;
+        auto request = std::make_shared<typename ResultService::Request>();
+        request->goal_id.uuid = id;
+        reader->async_send_request(
+            request, [this, token, id, on_result](typename rclcpp::Client<ResultService>::SharedFuture future) {
+              if (!goal_ || goal_->token != token) return;
+              const auto response = future.get();
+              if (!terminal_status(response->status)) return;
+              typename Handle::WrappedResult result;
+              result.goal_id = id;
+              result.code = static_cast<rclcpp_action::ResultCode>(response->status);
+              result.result = std::make_shared<typename Action::Result>(response->result);
+              goal_->stop_callbacks();
+              on_result(result);
+            });
+      } catch (const std::exception& error) {
+        RCLCPP_WARN(get_logger(), "Could not read the recorded action result: %s", error.what());
+      }
+      return true;
+    };
+    if (goal_->cancelling || goal_->owner != state_) {
+      goal_->cancel();
+    } else {
+      nav_armed_after_ = now();
+      nav_velocity_.reset();
+      last_tracking_feedback_ = Clock::now();
+      last_controller_index_ = 0;
+      if (state_ == State::Cutting && progress_ && pose_) {
+        // Refresh the initial observation after action acceptance. No pose
+        // sampled while waiting for acceptance is credited to the path.
+        try {
+          const auto& segment = segments_.at(checkpoint_.segment);
+          std::vector<Point> samples;
+          for (const auto& pose : segment.path.poses) samples.push_back(point(pose.pose));
+          progress_.emplace(std::move(samples), checkpoint_.confirmed, pose_observation(0), corridor_,
+                            endpoint_tolerance_, max_cut_speed_);
+        } catch (const std::exception& error) {
+          pause("TRACKING_START_UNVERIFIED", error.what());
+        }
+      }
+    }
+  };
+  if constexpr (std::is_same_v<Action, Follow>) {
+    callbacks.feedback_callback = [this, token](typename Handle::SharedPtr,
+                                                std::shared_ptr<const Follow::Feedback> feedback) {
+      if (goal_ && goal_->token == token && goal_->accepted && !goal_->cancelling && goal_->owner == state_ &&
+          state_ == State::Cutting) {
+        verify_progress(*feedback);
+      }
+    };
+  }
   auto submit = [this, client, request, callbacks = std::move(callbacks), timeout] {
     goal_->deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(seconds(timeout));
     try {
@@ -523,6 +566,34 @@ bool MissionNode::send(const typename rclcpp_action::Client<Action>::SharedPtr& 
     }
   }
   return submit();
+}
+
+bool MissionNode::await_terminal_result(Clock::time_point current) {
+  if (goal_->terminal_since == Clock::time_point{}) {
+    if (!goal_->terminal || !goal_->terminal()) return false;
+    goal_->terminal_since = current;
+  }
+  const auto elapsed = current - goal_->terminal_since;
+  if (elapsed >= kResultTimeout) {
+    goal_->stop_callbacks();
+    goal_.reset();
+    auto completed = std::exchange(checkpoint_.pending_action, {});
+    if (state_ == State::Emergency) {
+      persist();
+    } else {
+      auto_armed_ = auto_return_ = resume_after_charge_ = false;
+      readiness_since_ = {};
+      pause("ACTION_RESULT_UNAVAILABLE",
+            "The recorded goal ended without a result. Issue a separate command to resume.");
+    }
+    if (!storage_ok_) checkpoint_.pending_action = std::move(completed);
+  } else if (elapsed >= kResultRetryDelay) {
+    // Drive stops on terminal status. Give the usual result callback a short
+    // window to use the current blade evidence before revoking blade power too.
+    goal_->result_overdue = true;
+    if (goal_->retry_result && goal_->retry_result()) goal_->retry_result = {};
+  }
+  return true;
 }
 
 void MissionNode::cancel_goal(bool reached_contact) {
@@ -613,7 +684,7 @@ void MissionNode::check_recovery_status(const GoalStatus& status) {
   for (const auto& entry : status.status_list) {
     if (uuid_text(entry.goal_info.goal_id.uuid) != expected) continue;
     using Status = action_msgs::msg::GoalStatus;
-    if (entry.status >= Status::STATUS_SUCCEEDED && entry.status <= Status::STATUS_ABORTED) {
+    if (terminal_status(entry.status)) {
       finish_recovery();
       return;
     }

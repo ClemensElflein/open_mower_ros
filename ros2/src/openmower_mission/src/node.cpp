@@ -678,7 +678,8 @@ void MissionNode::publish_outputs(bool inhibit) {
   output.sequence = ++sequence_;
   const auto c = conditions();
   const bool safe = !inhibit && storage_ok_ && state_ != State::Emergency && c.hardware_fresh && c.emergency_clear &&
-                    recovery_action_.empty() && !cut_result_observation_ && (!goal_ || !goal_->cancelling);
+                    recovery_action_.empty() && !cut_result_observation_ &&
+                    (!goal_ || (!goal_->cancelling && !goal_->result_overdue));
   if (safe && c.drive_ready) {
     if (wait_for_blade_stop_ && blade_stopped() && blade_off_motion_ready()) wait_for_blade_stop_ = false;
     const bool blade_direction_ok = !wait_for_blade_stop_ && (!blade_reverse_ || hardware_->blade_reversible);
@@ -695,7 +696,7 @@ void MissionNode::publish_outputs(bool inhibit) {
     const bool blade_allows_navigation = state_ == State::Cutting ? blade_running() : blade_off_motion_ready();
     const bool navigation = c.navigation_ready && location_ok && !job_held && contact_fresh && recovery_safe &&
                             is_navigation_state(state_) && goal_ && goal_->accepted && goal_->owner == state_ &&
-                            fix_lost_since_ == Clock::time_point{} && blade_allows_navigation;
+                            goal_->terminal_since == Clock::time_point{} && fix_lost_since_ == Clock::time_point{} && blade_allows_navigation;
     const bool manual_blade = blade_direction_ok && manual && manual_mowing_ && c.manual_input && !c.dock_contact &&
                               c.position_ready && c.heading_ready && c.mower_enabled && c.blade_feedback &&
                               !c.rain_hold && !c.power_hold && (!manual_blade_confirmed_ || blade_running());
@@ -810,6 +811,8 @@ MissionNode::Snapshot MissionNode::snapshot() const {
     result.substate = "PreviousActionPending";
   else if (goal_ && goal_->cancelling)
     result.substate = "Cancelling";
+  else if (goal_ && goal_->terminal_since != Clock::time_point{})
+    result.substate = "WaitingForActionResult";
   else if (fix_lost_since_ != Clock::time_point{})
     result.substate = "WaitingForQualifiedFix";
   else if (ack_pending_ || ack_confirm_after_)

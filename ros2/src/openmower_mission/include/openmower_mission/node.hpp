@@ -109,9 +109,15 @@ class MissionNode final : public rclcpp::Node {
     State owner{State::Ready};
     Clock::time_point deadline{};
     Clock::time_point cancel_deadline{};
+    Clock::time_point terminal_since{};
+    std::function<bool()> terminal;
+    std::function<bool()> retry_result;
+    rclcpp::ClientBase::SharedPtr result_reader;
+    std::function<void()> stop_callbacks;
     std::function<void()> cancel;
     std::function<bool()> submit;
     bool accepted{false};
+    bool result_overdue{false};
     VelocitySource source{VelocitySource::Navigation};
     bool cancelling{false};
     bool reached_contact{false};
@@ -231,6 +237,7 @@ class MissionNode final : public rclcpp::Node {
   bool begin_recovery();
   void recover_goal();
   void finish_recovery();
+  bool await_terminal_result(Clock::time_point current);
   void check_recovery_status(const GoalStatus& status);
   void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail,
                      bool blade_confirmed = false);
