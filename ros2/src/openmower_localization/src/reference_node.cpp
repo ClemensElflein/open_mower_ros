@@ -117,6 +117,8 @@ class ReferenceNode : public rclcpp::Node {
     if (declare_parameter("comparison_inputs", false)) {
       trial_fix_ = create_publisher<PoseWithCovarianceStamped>("localization/comparison/gnss_position", sensors);
       trial_heading_ = create_publisher<PoseWithCovarianceStamped>("localization/comparison/gnss_heading", sensors);
+      accepted_heading_ =
+          create_publisher<PoseWithCovarianceStamped>("localization/comparison/accepted_gnss_heading", sensors);
     }
     permit_sub_ = create_subscription<std_msgs::msg::Bool>(
         "localization/use_gnss", latched, [this](const std_msgs::msg::Bool& msg) { set_gnss(msg.data); });
@@ -304,10 +306,10 @@ class ReferenceNode : public rclcpp::Node {
   }
   void heading(double yaw, double variance, const Sample& sample, bool absolute = false) {
     if (!std::isfinite(yaw) || !std::isfinite(variance) || variance <= 0 || variance > 0.09) return;
+    PoseWithCovarianceStamped measured;
     if (trial_heading_) {
       last_measured_yaw_ = yaw;
       last_measured_yaw_stamp_ = sample.stamp;
-      PoseWithCovarianceStamped measured;
       measured.header.frame_id = "map";
       measured.header.stamp = rclcpp::Time(static_cast<int64_t>(sample.stamp * 1e9));
       measured.pose.pose.orientation = quaternion(yaw);
@@ -323,8 +325,11 @@ class ReferenceNode : public rclcpp::Node {
       filter_.updateOrientation(unwrapped, variance);
     }
     heading_seeded_ = true;
-    if (absolute) absolute_heading_ = sample;
-    else anchor_heading(yaw, variance, sample);
+    if (absolute) {
+      absolute_heading_ = sample;
+    } else if (anchor_heading(yaw, variance, sample) && accepted_heading_ && !tracked_heading_fault()) {
+      accepted_heading_->publish(measured);
+    }
   }
   void record_motion(MotionHistory& history, const Sample& sample, double value) {
     history.push_back({sample, value});
@@ -364,13 +369,14 @@ class ReferenceNode : public rclcpp::Node {
     last_heading_fault_ = fault;
   }
 
-  void anchor_heading(double yaw, double variance, const Sample& sample) {
+  bool anchor_heading(double yaw, double variance, const Sample& sample) {
     if (!fresh(sample, heading_window()) || !wheel_yaw_available(sample.stamp) || !std::isfinite(variance) ||
-        variance <= 0 || variance >= max_heading_uncertainty * max_heading_uncertainty) return;
+        variance <= 0 || variance >= max_heading_uncertainty * max_heading_uncertainty) return false;
     heading_seeded_ = true;
     tracked_heading_ = TrackedHeading{sample, yaw, std::sqrt(variance)};
     last_heading_fault_ = "HEADING_UNCONFIRMED";
     update_tracked_heading();
+    return tracked_heading_.has_value();
   }
 
   static double gyro_error_rate(double gyro) {
@@ -677,7 +683,7 @@ class ReferenceNode : public rclcpp::Node {
   std::optional<Anchor> baseline_;
   double travel_since_fix_{};
   std::optional<Recovery> recovery_;
-  rclcpp::Publisher<PoseWithCovarianceStamped>::SharedPtr trial_fix_, trial_heading_;
+  rclcpp::Publisher<PoseWithCovarianceStamped>::SharedPtr trial_fix_, trial_heading_, accepted_heading_;
   double last_measured_yaw_{}, last_measured_yaw_stamp_{-1};
   rclcpp::Subscription<TwistStamped>::SharedPtr wheel_sub_;
   rclcpp::Subscription<Imu>::SharedPtr imu_sub_;

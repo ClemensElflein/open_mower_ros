@@ -35,14 +35,16 @@ def main():
     wheels = node.create_publisher(TwistStamped, "hardware/twist", qos_profile_sensor_data)
     gyros = node.create_publisher(Imu, "hardware/imu", qos_profile_sensor_data)
     hardware = node.create_publisher(HardwareStatus, "hardware/status", qos_profile_sensor_data)
-    status, poses, odometry = [], [], []
+    status, poses, odometry, anchors = [], [], [], []
     node.create_subscription(LocalizationStatus, "localization/status", status.append, 10)
     node.create_subscription(PoseWithCovarianceStamped, "localization/pose", poses.append, 10)
     node.create_subscription(Odometry, "odom", odometry.append, 10)
+    node.create_subscription(PoseWithCovarianceStamped, "localization/comparison/accepted_gnss_heading",
+                             anchors.append, qos_profile_sensor_data)
     estimator = subprocess.Popen(
         [
             sys.argv[1], "--ros-args", "-r", "__ns:=" + namespace,
-            "-p", "local_cartesian:=true",
+            "-p", "local_cartesian:=true", "-p", "comparison_inputs:=true",
             "-p", "sensor_timeout:=0.45", "-p", "heading_timeout:=0.25",
             "-p", f"heading_baseline:={HEADING_BASELINE}",
         ],
@@ -127,12 +129,14 @@ def main():
     def recover_heading(speed, error):
         start = x, y
         first = len(status)
+        first_anchor = len(anchors)
 
         def confirmed():
             if len(status) == first or not status[-1].heading_valid:
                 return False
             assert math.dist(start, fix_position) >= HEADING_BASELINE, "Heading recovered before sufficient GNSS travel"
-            return bool(poses) and Time.from_msg(poses[-1].header.stamp) >= Time.from_msg(status[-1].header.stamp)
+            return (len(anchors) > first_anchor and bool(poses)
+                    and Time.from_msg(poses[-1].header.stamp) >= Time.from_msg(status[-1].header.stamp))
 
         emit(recovery_duration(speed), speed=speed, complete=confirmed)
         assert confirmed(), f"{error} after {math.dist(start, fix_position):.3f} m of GNSS travel"
@@ -153,6 +157,7 @@ def main():
         permit.publish(Bool(data=True))
         available = emit(0.85)[-1]
         assert available.position_valid and available.heading_valid, "Tracked dock yaw expired before field RTK"
+        assert not anchors, "Dock alignment was reported as a GNSS heading anchor"
         check_yaw()
 
         old = node.get_clock().now().to_msg()
@@ -190,8 +195,10 @@ def main():
             "Unknown yaw qualified a motion baseline"
         )
         assert math.isclose(odometry[-1].twist.twist.linear.x, -0.34), "Wheel speed was lost with wheel yaw"
+        previous_anchors = len(anchors)
         direct = emit(0.55, wheel=math.nan, absolute=True, gyro=0.4, turn=0.4)[-1]
         assert direct.odometry_valid and direct.position_valid and direct.heading_valid
+        assert len(anchors) == previous_anchors, "Receiver-direct heading was reported as a tracked GNSS anchor"
         assert math.isclose(odometry[-1].twist.twist.angular.z, 0.4), "Measured gyro was lost with wheel yaw"
         check_yaw()
         resumed = emit(0.55)[-1]
