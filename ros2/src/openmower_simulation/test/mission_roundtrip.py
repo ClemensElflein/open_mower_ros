@@ -13,21 +13,29 @@ import tempfile
 import time
 
 from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TwistWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import Odometry
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.serialization import deserialize_message
+from rosbag2_py import ConverterOptions, SequentialReader, StorageFilter, StorageOptions
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
 import yaml
 
 from openmower_bringup.runtime import SIM_FOOTPRINT
-from openmower_interfaces.msg import ActuatorCommand, GnssCourse, HardwareStatus, HardwareTelemetry, MissionState
+from openmower_interfaces.msg import (
+    ActuatorCommand, GnssCourse, GnssHeading, HardwareStatus, HardwareTelemetry, LocalizationStatus, MissionState,
+)
 from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
 from swept_footprint import verify_outlines, verify_travel
+
+
+MEASURED_GNSS_HEADING = "/localization/comparison/gnss_heading"
+ACCEPTED_GNSS_HEADING = "/localization/comparison/accepted_gnss_heading"
 
 
 def area(name, kind, xmin, ymin, xmax, ymax):
@@ -48,6 +56,9 @@ def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
     config["parameters"]["ll"]["services"]["gps"]["protocol"] = gps_protocol
     config["nodes"]["mission"].update(outline_count=int(outlines), skip_area_outline=not outlines,
                                       skip_obstacle_outlines=not outlines, skip_fill=outlines)
+    if gps_protocol == "NMEA" and not outlines:
+        # Record the reference estimator's measured heading on the comparison topic.
+        config["nodes"].setdefault("localization", {})["comparison_inputs"] = True
     source = work / "mower.yaml"
     source.write_text(yaml.safe_dump(config))
     field = json.loads((stock / "simulation-map.json").read_text())
@@ -56,6 +67,11 @@ def prepare(work, firmware, *, outlines=False, gps_protocol="UBX"):
         area("access", "nav", -3.2, -1.3, 0.7, 1.3),
         area("raised-bed", "obstacle", -2.8, 0.9, -2.2, 1.5),
     ]
+    if gps_protocol == "NMEA" and not outlines:
+        # Give the resumed cut and the return to dock room to measure a straight
+        # GNSS baseline with the production single-antenna heading thresholds.
+        field["areas"][0] = area("cut", "mow", -4.25, -0.70, -0.35, 0.70)
+        field["areas"][1] = area("access", "nav", -4.8, -1.3, 0.7, 1.3)
     if outlines:
         # The physical flower bed is inside this lawn. Leave room to complete both
         # its interior outline and the exterior boundary at the measured footprint.
@@ -91,6 +107,86 @@ def saved_progress(data):
     return fields[0], fields[5], int(fields[10]), int(fields[11])
 
 
+def stamp_ns(message):
+    stamp = message.header.stamp
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def fixed_navsat(message):
+    return (message.status.status == NavSatStatus.STATUS_GBAS_FIX
+            and message.position_covariance_type == NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
+            and message.position_covariance[0] > 0)
+
+
+def nmea_heading_evidence(bag, firmware, resumed_session, job_id):
+    fix_topic, fix_type = (("/hardware/fix", NavSatFix) if firmware == "v1"
+                           else ("/hardware/gnss_local", PoseWithCovarianceStamped))
+    types = {
+        "/mission/transitions": MissionState,
+        "/hardware/status": HardwareStatus,
+        "/hardware/gnss_course": GnssCourse,
+        "/hardware/gnss_heading": GnssHeading,
+        "/hardware/gnss_velocity": TwistWithCovarianceStamped,
+        "/localization/status": LocalizationStatus,
+        MEASURED_GNSS_HEADING: PoseWithCovarianceStamped,
+        ACCEPTED_GNSS_HEADING: PoseWithCovarianceStamped,
+        fix_topic: fix_type,
+    }
+    reader = SequentialReader()
+    reader.open(StorageOptions(uri=str(bag), storage_id="mcap"), ConverterOptions("", ""))
+    reader.set_filter(StorageFilter(topics=list(types)))
+    samples = {topic: [] for topic in types}
+    while reader.has_next():
+        topic, serialized, _, _ = reader.read_next_ext()
+        if topic in samples:
+            samples[topic].append(deserialize_message(serialized, types[topic]))
+
+    resumes = [stamp_ns(m) for m in samples["/mission/transitions"]
+               if m.session_id == resumed_session and m.job_id == job_id
+               and m.reason_code == "MOWING_AUTHORIZED" and m.request_id == "ci-resume"]
+    assert len(resumes) == 1, ("Expected one recorded authorization in the restored session", resumes, bag)
+    resume = resumes[0]
+    contacts = [stamp_ns(m) for m in samples["/hardware/status"] if m.dock_contact and stamp_ns(m) > resume]
+    assert contacts, ("No recorded dock contact after Resume", bag)
+    contact = min(contacts)
+    fixes = [stamp_ns(m) for m in samples[fix_topic]
+             if (fixed_navsat(m) if firmware == "v1" else m.pose.covariance[0] > 0)
+             and resume < stamp_ns(m) < contact]
+    valid_status = [stamp_ns(m) for m in samples["/localization/status"]
+                    if m.position_valid and m.heading_valid and m.odometry_valid and not m.dock_pose_valid
+                    and resume < stamp_ns(m) < contact]
+    assert len(set(fixes)) >= 2, ("Expected current RTK fixes after Resume and before dock contact", bag)
+    assert not any(m.variance_rad2 > 0 for m in samples["/hardware/gnss_course"]), ("Receiver course", bag)
+    assert not any(m.variance_rad2 > 0 for m in samples["/hardware/gnss_heading"]), ("Receiver yaw", bag)
+    assert not any(max(m.twist.covariance[0], m.twist.covariance[7]) > 0
+                   for m in samples["/hardware/gnss_velocity"]), ("Receiver velocity with covariance", bag)
+    if firmware == "v2":
+        assert not any(m.pose.covariance[35] > 0 for m in samples[fix_topic]), ("Receiver yaw", bag)
+
+    measured = {stamp_ns(m): m.pose for m in samples[MEASURED_GNSS_HEADING] if resume < stamp_ns(m) < contact}
+    accepted = [m for m in samples[ACCEPTED_GNSS_HEADING] if resume < stamp_ns(m) < contact]
+    for heading in accepted:
+        stamp = stamp_ns(heading)
+        variance = heading.pose.covariance[35]
+        if not 0 < variance < 0.09 or measured.get(stamp) != heading.pose:
+            continue
+        fix = min(fixes, key=lambda t: abs(t - stamp))
+        # The comparison output converts the fix timestamp through floating-point seconds.
+        if abs(fix - stamp) > 1_000:
+            continue
+        # Require a usable pose within the reference estimator's motion freshness window.
+        status = min((t for t in valid_status if stamp <= t <= stamp + 150_000_000), default=None)
+        if status is not None:
+            return {"resume_stamp_ns": resume, "dock_contact_stamp_ns": contact,
+                    "accepted_gnss_heading_stamp_ns": stamp,
+                    "accepted_gnss_heading_variance_rad2": variance,
+                    "matched_rtk_fix_stamp_ns": fix, "undocked_localization_valid_stamp_ns": status}
+    raise AssertionError(f"No accepted GNSS-displacement heading with valid localization before dock contact. "
+                         f"After Resume, recorded {len(accepted)} accepted headings, {len(measured)} "
+                         f"measured headings, {len(fixes)} RTK fixes and "
+                         f"{len(valid_status)} usable localization statuses in that interval. Inspect {bag}.")
+
+
 class Scenario:
     def __init__(self, work, firmware, bridge, backend, outlines=False, gps_protocol="UBX"):
         self.work = work
@@ -102,6 +198,7 @@ class Scenario:
         self.children = []
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
+        self.localization = None
         self.telemetry = self.movement_allowed = self.active_plan = None
         self.observed_counts = {}
         self.fixed_positions = 0
@@ -117,6 +214,7 @@ class Scenario:
             (HardwareStatus, "hardware/status", "hardware", qos_profile_sensor_data),
             (HardwareTelemetry, "hardware/telemetry", "telemetry", qos_profile_sensor_data),
             (PoseWithCovarianceStamped, "localization/pose", "pose", qos_profile_sensor_data),
+            (LocalizationStatus, "localization/status", "localization", qos_profile_sensor_data),
         ]:
             self.node.create_subscription(kind, topic, lambda m, key=attr: self.observe(key, m), qos)
         self.node.create_subscription(ActuatorCommand, "hardware/command", self.actuator_command, 10)
@@ -145,9 +243,7 @@ class Scenario:
         self.observed_counts[key] = self.observed_counts.get(key, 0) + 1
 
     def on_fix(self, message):
-        if (message.status.status == NavSatStatus.STATUS_GBAS_FIX
-                and message.position_covariance_type == NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
-                and message.position_covariance[0] > 0):
+        if fixed_navsat(message):
             self.fixed_positions += 1
 
     def on_course(self, message):
@@ -288,6 +384,7 @@ class Scenario:
 
     def run(self):
         source, data = prepare(self.work, self.firmware, outlines=self.outlines, gps_protocol=self.gps_protocol)
+        verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder = self.launch(
             "recorder",
@@ -318,7 +415,10 @@ class Scenario:
                 "/localization/status",
                 "/hardware/twist",
                 "/hardware/imu",
-                *(["/hardware/fix", "/hardware/gnss_course"] if self.firmware == "v1" else ["/hardware/gnss_local"]),
+                *(["/hardware/fix"] if self.firmware == "v1" else ["/hardware/gnss_local"]),
+                *(["/hardware/gnss_course"] if self.firmware == "v1" or verify_nmea_heading else []),
+                *([MEASURED_GNSS_HEADING, ACCEPTED_GNSS_HEADING, "/hardware/gnss_heading", "/hardware/gnss_velocity"]
+                  if verify_nmea_heading else []),
                 *(["/clock"] if self.backend == "gazebo" else []),
             ],
         )
@@ -422,12 +522,15 @@ class Scenario:
             self.check_navigation_clock()
             assert self.actuators_stopped() and self.motion_permits == permits_before_restart
         restored_revision = self.state.revision
+        restored_session = self.state.session_id
         self.send("Resume", "resume")
         def completed():
             if self.state.session_id != saved.session_id and self.state.revision > restored_revision:
                 if self.state.state in ("Paused", "Emergency"):
+                    localization = self.localization.fault_code if self.localization else "no status"
                     raise RuntimeError(f"Job stopped at sample {self.state.confirmed_index}: "
-                                       f"{self.state.reason_code} {self.state.detail}")
+                                       f"{self.state.reason_code} {self.state.detail} "
+                                       f"Localization reported {localization or 'no fault'}. Logs in {self.work}")
             return any(t.reason_code == "JOB_VERIFIED_COMPLETE" and t.job_id == saved.job_id
                        for t in self.transitions)
 
@@ -471,6 +574,8 @@ class Scenario:
             for row in metadata["topics_with_message_count"]
         }
         assert counts.get("/mission/transitions", 0) > 0 and counts.get("/hardware/status", 0) > 0, counts
+        if verify_nmea_heading:
+            metrics["nmea_heading_after_resume"] = nmea_heading_evidence(bag, self.firmware, restored_session, saved.job_id)
         (self.work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2) + "\n")
         print(
             f"Job completed after mission restart at confirmed sample {progress[3]}. Dock charge verified."

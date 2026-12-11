@@ -10,5 +10,6 @@
   <depend>std_msgs</depend><depend>std_srvs</depend><exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>ros_gz_sim</exec_depend><depend>ros_gz_interfaces</depend><depend>rosgraph_msgs</depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>rosbag2_py</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>
