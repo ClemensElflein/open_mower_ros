@@ -57,6 +57,14 @@ export GZ_IP=127.0.0.1
 results="$work_dir/artifacts/results"
 mkdir -p "$results"
 cp "$work_dir/install/.openmower-revision" "$results/source-revision.txt"
+# Publish the saved garden reports even if a later package or simulation test fails.
+map_result=0
+python3 -m pytest -q -p no:cacheprovider --junitxml="$results/saved-map-qualification.xml" \
+  "$repo_dir/ros2/test/maps/test_qualify.py" || map_result=1
+ROS_DOMAIN_ID=71 python3 "$repo_dir/ros2/test/maps/qualify.py" \
+  --artifacts "$work_dir/artifacts/real-maps" || map_result=1
+ROS_DOMAIN_ID=72 python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
+  --maps "$repo_dir/ros2/test/maps" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
 ctest --test-dir native-build --output-on-failure --timeout 120 --output-junit "$results/standalone-v1.xml"
 result=0
 colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
@@ -115,12 +123,4 @@ python3 "$repo_dir/ros2/src/mower_comms/test/wire_telemetry.py" \
   --bridge "$work_dir/install/openmower_bringup/bin/openmower-v1-bridge" --artifacts "$work_dir/artifacts/wire-telemetry"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 python3 "$repo_dir/ros2/src/openmower_bringup/test/recording_roundtrip.py" --artifacts "$work_dir/artifacts/operator-recording"
-export ROS_DOMAIN_ID=$((++scenario_domain))
-map_result=0
-python3 -m pytest -q -p no:cacheprovider --junitxml="$results/saved-map-qualification.xml" \
-  "$repo_dir/ros2/test/maps/test_qualify.py" || map_result=1
-python3 "$repo_dir/ros2/test/maps/qualify.py" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
-export ROS_DOMAIN_ID=$((++scenario_domain))
-python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
-  --maps "$repo_dir/ros2/test/maps" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
 exit "$map_result"
