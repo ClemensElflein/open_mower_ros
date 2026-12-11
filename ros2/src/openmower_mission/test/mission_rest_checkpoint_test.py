@@ -1,7 +1,8 @@
 """Hold a confirmed blade stop's checkpoint write while the mission stays responsive."""
 
-import os
+from collections import deque
 from copy import deepcopy
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -27,6 +28,8 @@ class RestCheckpointFixture(CoastFixture):
         self.inspect = self.create_client(GetMissionState, "mission/get_state")
         self.clock_publisher = self.create_publisher(Clock, "/clock", 1)
         self.clock_hold = None
+        self.published_clock = self.get_clock().now()
+        self.tracking_poses = deque(maxlen=32)
         self.hardware_observation = None
 
     def receive(self, message):
@@ -36,13 +39,18 @@ class RestCheckpointFixture(CoastFixture):
     def plant(self):
         clock = self.clock_hold or self.get_clock().now()
         self.clock_publisher.publish(Clock(clock=clock.to_msg()))
+        self.published_clock = clock
         super().plant()
+        self.tracking_poses.appendleft(self.pose(self.x))
 
-    def pose(self, x, stamp=None):
-        clock = self.clock_hold
-        if stamp is None and clock is not None:
-            stamp = clock.to_msg()
-        return super().pose(x, stamp)
+    def message_stamp(self):
+        return self.published_clock.to_msg()
+
+    def tracking_pose(self):
+        # Action feedback can arrive before /clock. Use a real fixture pose
+        # from a clock tick the mission has already applied.
+        acknowledged = stamp_ns(self.state)
+        return next((pose for pose in tuple(self.tracking_poses) if stamp_ns(pose) <= acknowledged), None)
 
     def blade_evidence(self, hardware, output, active):
         super().blade_evidence(hardware, output, active)

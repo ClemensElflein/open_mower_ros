@@ -180,9 +180,12 @@ class Fixture(Node):
     def receive_state(self, message):
         self.state = message
 
+    def message_stamp(self):
+        return self.get_clock().now().to_msg()
+
     def pose(self, x, stamp=None):
         msg = PoseStamped()
-        msg.header.stamp = stamp if stamp is not None else self.get_clock().now().to_msg()
+        msg.header.stamp = stamp if stamp is not None else self.message_stamp()
         msg.header.frame_id = "map"
         msg.pose.position.x = x
         msg.pose.position.y = self.y
@@ -329,14 +332,15 @@ class Fixture(Node):
                 goal.canceled()
                 return action.Result()
             distance = target - self.x
-            if action is FollowPath:
+            if action is FollowPath and (pose := self.tracking_pose()) is not None:
                 feedback = FollowPath.Feedback()
                 tracking = feedback.tracking_feedback
-                tracking.robot_pose = self.tracking_pose()
+                tracking.robot_pose = pose
                 tracking.header = tracking.robot_pose.header
                 if samples[0] < target:
+                    x = pose.pose.position.x
                     tracking.current_path_index = max(
-                        (i for i in range(len(samples) - 1) if self.x >= samples[i]), default=0)
+                        (i for i in range(len(samples) - 1) if x >= samples[i]), default=0)
                 goal.publish_feedback(feedback)
             if abs(distance) < 0.016:
                 self.velocity(0.0)
@@ -351,7 +355,7 @@ class Fixture(Node):
     def velocity(self, speed, manual=False):
         cmd = TwistStamped()
         cmd.header.frame_id = "base_link"
-        cmd.header.stamp = self.get_clock().now().to_msg()
+        cmd.header.stamp = self.message_stamp()
         cmd.twist.linear.x = speed
         (self.manual_pub if manual else self.velocity_pub).publish(cmd)
 
