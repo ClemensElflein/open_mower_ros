@@ -61,8 +61,11 @@ class Fixture(Node):
         self.gnss_enabled = True
         self.dock_heading_available = True
         self.gated_dock_heading_available = True
-        self.undock_charge_leads_contact = False
-        self.charging_lost_before_contact = False
+        self.stop_dock_charging = False
+        self.charging_lost_before_motion = threading.Event()
+        self.hold_undock_velocity = False
+        self.undock_velocity_held = threading.Event()
+        self.release_undock_velocity = threading.Event()
         self.navigation_active = False
         self.emergency_active = True
         self.emergency_latched = True
@@ -82,6 +85,7 @@ class Fixture(Node):
         self.cancel_responses = []
         self.goal_states = {}
         self.publish_hardware = True
+        self.publish_pose = True
         self.hardware_link = ("test-hardware", True)
         self.battery_full = True
         self.dock_contact_override = None
@@ -197,18 +201,16 @@ class Fixture(Node):
         location.header = pose.header
         location.pose.pose = pose.pose
         location.pose.covariance[0] = location.pose.covariance[7] = self.position_variance
-        self.pose_pub.publish(location)
+        if self.publish_pose:
+            self.pose_pub.publish(location)
         dock_contact = abs(self.x - self.dock) < 0.024
         if self.dock_contact_override is not None:
             dock_contact = self.dock_contact_override
-        departing = active and output.enable_drive and output.twist.linear.x != 0.0
-        charging = dock_contact and not (self.undock_charge_leads_contact and departing)
-        if dock_contact and not charging:
-            self.charging_lost_before_contact = True
+        charging = dock_contact and not self.stop_dock_charging
         heading_valid = self.gnss_enabled
         if dock_contact:
             heading_valid = self.dock_heading_available and (
-                self.gnss_enabled or (charging and self.gated_dock_heading_available)
+                self.gnss_enabled or self.gated_dock_heading_available
             )
         status = LocalizationStatus(position_accuracy=self.position_accuracy, position_valid=self.gnss_enabled,
                                     heading_valid=heading_valid,
@@ -226,6 +228,8 @@ class Fixture(Node):
         self.blade_evidence(hardware, output, active)
         if self.publish_hardware:
             self.hardware_pub.publish(hardware)
+            if dock_contact and not charging and not output.enable_drive:
+                self.charging_lost_before_motion.set()
         if self.manual_request is not None:
             self.velocity(self.manual_request, manual=True)
 
@@ -298,6 +302,11 @@ class Fixture(Node):
                 goal.succeed()
             return FollowPath.Result()
         samples = [pose.pose.position.x for pose in goal.request.path.poses]
+        if self.hold_undock_velocity and goal.request.controller_id == "DockPath":
+            self.undock_velocity_held.set()
+            if not self.release_undock_velocity.wait(timeout=10):
+                goal.abort()
+                return FollowPath.Result(error_msg="Fixture did not release undock velocity")
         if goal.request.goal_checker_id == "cut_goal_checker":
             self.cut_starts.append(samples[0])
         return self.drive(goal, samples, FollowPath)
@@ -493,6 +502,15 @@ def scenario(fixture, executable, chart, directory):
         assert fixture.send("StartMowing", "dock-heading-stale") == stale
         assert fixture.state.state == "Docked" and fixture.enabled_drive_count == fixture.enabled_blade_count == 0
 
+        fixture.publish_pose = False
+        fixture.await_state(lambda value: "StartMowing=LOCALIZATION_NOT_READY" in value.command_rejections,
+                            "departure heading present but dock pose stale")
+        stale_pose = fixture.send("StartMowing", "dock-pose-stale")
+        assert not stale_pose.accepted and stale_pose.reason_code == "LOCALIZATION_NOT_READY", stale_pose
+        fixture.publish_pose = True
+        fixture.await_state(lambda value: "StartMowing" in value.allowed_commands, "fresh dock pose")
+        assert fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+
         fixture.gated_dock_heading_available = False
         request = fixture.send("StartMowing", "initial-start")
         assert request.accepted, request
@@ -524,12 +542,19 @@ def scenario(fixture, executable, chart, directory):
         assert fixture.x == fixture.dock and fixture.enabled_drive_count == fixture.enabled_blade_count == 0
         fixture.allow_follow.clear()
         fixture.follow_request_arrived.clear()
-        fixture.undock_charge_leads_contact = True
-        assert fixture.send("Resume", "resume-fresh-dock-heading").accepted
+        fixture.hold_undock_velocity = True
+        try:
+            assert fixture.send("Resume", "resume-fresh-dock-heading").accepted
+            until(fixture.undock_velocity_held.is_set, "accepted undock goal without motion")
+            fixture.stop_dock_charging = True
+            until(fixture.charging_lost_before_motion.is_set, "charging open while contact and standstill persist")
+            assert fixture.x == fixture.dock and fixture.enabled_drive_count == fixture.enabled_blade_count == 0
+        finally:
+            fixture.release_undock_velocity.set()
+            fixture.hold_undock_velocity = False
         fixture.await_state(lambda value: value.state == "Cutting" and value.confirmed_index >= 1,
                             "first contiguous cut")
-        assert fixture.charging_lost_before_contact, "Undock did not exercise independent charge/contact timing"
-        fixture.undock_charge_leads_contact = False
+        fixture.stop_dock_charging = False
         assert not fixture.send("DeleteMaps", "clear-while-cutting").accepted
         assert fixture.saved_map is None
         fixture.allow_cancel_completion.clear()

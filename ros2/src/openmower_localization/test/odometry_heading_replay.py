@@ -57,7 +57,7 @@ def main():
     def orientation(pose):
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
 
-    def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False,
+    def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False, charging=None,
              dock_variance=None, fix=True, absolute=False, repeated_fix=None,
              repeated_wheel=None, repeated_gyro=None, complete=None, wheel_delay=0.012, previous_wheel=None):
         nonlocal x, y, yaw, fix_position
@@ -85,7 +85,8 @@ def main():
             imu.header.stamp = repeated_gyro or stamp.to_msg()
             imu.angular_velocity.z = gyro
             gyros.publish(imu)
-            power = HardwareStatus(online=True, charging=contact, dock_contact=contact)
+            power = HardwareStatus(online=True, charging=contact if charging is None else charging,
+                                   dock_contact=contact)
             power.header.stamp = stamp.to_msg()
             hardware.publish(power)
 
@@ -159,9 +160,16 @@ def main():
             assert not emit(0.35, contact=True)[-1].heading_valid, "Stationary feedback revived the dock heading"
             renewed = emit(0.5, contact=True, dock_variance=0.0064)[-1]
             assert renewed.dock_pose_valid and renewed.heading_valid, "A fresh dock reference did not restore yaw"
+        unpowered = emit(0.3, contact=True, charging=False)[-1]
+        assert not unpowered.dock_pose_valid and not unpowered.position_valid and unpowered.odometry_valid
+        assert unpowered.heading_valid, "Opening charging during the GNSS gate lost a verified local heading"
+        lost = emit(0.34, contact=True, charging=False, repeated_gyro=node.get_clock().now().to_msg())[-1]
+        assert lost.odometry_valid and not lost.heading_valid, "Stale gyro qualified heading with GNSS gated"
+        assert emit(0.5, contact=True, dock_variance=0.0064)[-1].heading_valid
         turning = emit(0.55, turn=0.7, wheel=0.7, gyro=0.7)
-        assert not turning[-1].gnss_enabled and not turning[-1].position_valid
-        assert not emit(1.0, speed=-0.3)[-1].heading_valid, "Gated GNSS must keep field pose unavailable"
+        assert not turning[-1].gnss_enabled and not turning[-1].position_valid and turning[-1].heading_valid
+        reversed_local = emit(1.0, speed=-0.3)[-1]
+        assert not reversed_local.position_valid and reversed_local.heading_valid
         permit.publish(Bool(data=True))
         available = emit(0.85)[-1]
         assert available.position_valid and available.heading_valid, "Tracked dock yaw expired before field RTK"

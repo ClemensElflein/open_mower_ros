@@ -649,9 +649,12 @@ class ReferenceNode : public rclcpp::Node {
         gps_enabled_ && fix_good_ && fresh(fix_, max_age_) && fresh(wheel_, max_age_) && fresh(imu_, max_age_);
     const auto heading_fault = tracked_heading_fault();
     // Contact still identifies the saved berth when rotation feedback is
-    // interrupted. Departure needs a heading that can follow the motion.
-    status.heading_valid = (status.dock_pose_valid || status.position_valid) &&
-                           (!heading_fault || fresh(absolute_heading_, heading_age_));
+    // interrupted. Conversely, the corroborated heading can survive loss of
+    // charge while GNSS is intentionally gated for local dock motion.
+    const bool tracked = heading_fault == nullptr;
+    status.heading_valid = (!gps_enabled_ && status.odometry_valid && tracked) ||
+                           ((status.dock_pose_valid || status.position_valid) &&
+                            (tracked || fresh(absolute_heading_, heading_age_)));
     status.position_accuracy = gps_enabled_ && fix_good_ && fresh(fix_, max_age_) ? position_accuracy_ : -1.0;
     if (!status.heading_valid && (status.position_valid || status.dock_pose_valid))
       status.fault_code = heading_fault;
