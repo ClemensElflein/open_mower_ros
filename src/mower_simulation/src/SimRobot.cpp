@@ -4,6 +4,7 @@
 
 #include "SimRobot.h"
 
+#include <mower_msgs/battery.h>
 #include <nav_msgs/Odometry.h>
 #include <spdlog/spdlog.h>
 #include <tf2/LinearMath/Quaternion.h>
@@ -94,6 +95,10 @@ void SimRobot::SetBatteryVolts(double volts) {
   battery_volts_ = std::max(0.0, volts);
 }
 
+double SimRobot::BatteryPercentage(double battery_volts) {
+  return mower_msgs::BatteryFractionFromVoltage(battery_volts, BATTERY_VOLTS_MIN, BATTERY_VOLTS_MAX);
+}
+
 SimRobot::SimControlState SimRobot::GetSimControlState() {
   std::lock_guard<std::mutex> lk{state_mutex_};
   SimControlState state{};
@@ -103,8 +108,7 @@ SimRobot::SimControlState SimRobot::GetSimControlState() {
   state.movement_allowed = movement_allowed_;
   state.gps_good = gps_good_;
   state.battery_voltage = battery_volts_;
-  state.battery_percentage =
-      std::max(0.0, std::min(1.0, (battery_volts_ - BATTERY_VOLTS_MIN) / (BATTERY_VOLTS_MAX - BATTERY_VOLTS_MIN)));
+  state.battery_percentage = BatteryPercentage(state.battery_voltage);
   state.charging = is_charging_;
   state.joy_override = joy_override_;
   return state;
