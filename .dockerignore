@@ -9,4 +9,10 @@ cmake-build-debug/
 .venv/
 .ros2-work/
 **/__pycache__/
+ros2/devenv/
+ros2/build/
+ros2/install/
+ros2/log/
+ros2/artifacts/
+ros2/sim-data/
 ros2/native-sim/

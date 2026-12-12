@@ -3,3 +3,6 @@ install/
 log/
 .pytest_cache/
 __pycache__/
+/artifacts/
+/sim-data/
+/native-sim/

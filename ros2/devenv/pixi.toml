@@ -1,5 +1,5 @@
 [workspace]
-name = "openmower-native-simulation"
+name = "openmower-dev"
 version = "0.1.0"
 channels = ["https://prefix.dev/robostack-lyrical"]
 platforms = ["linux-64"]
@@ -8,7 +8,7 @@ platforms = ["linux-64"]
 ros-lyrical-ros-base = "*"
 ros2-rmw-cyclonedds-cpp = "*"
 ros-lyrical-example-interfaces = "*"
-# Supply the Nav2 build dependencies. build.sh installs the project's pinned Nav2 release in the overlay.
+# Supply the headers needed to build the pinned Nav2 release.
 ros-lyrical-nav2-bringup = "1.5.2.*"
 ros-lyrical-robot-localization = "*"
 ros-lyrical-ros-gz = "*"
@@ -48,16 +48,12 @@ pybind11 = "*"
 matplotlib-base = "*"
 git = "*"
 
+[activation]
+scripts = ["activate.sh"]
+
 [activation.env]
 RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST"
 ROS_DOMAIN_ID = "71"
 GZ_IP = "127.0.0.1"
-GZ_PARTITION = "openmower_native_simulation"
-
-[tasks]
-build = { cmd = ["bash", "build.sh"], description = "Build the native mower simulator and its ROS 2 workspace." }
-demo = { cmd = ["bash", "run.sh", "demo"], description = "Start at the recorded dock and check the route to the lawn." }
-lawn-test = { cmd = ["bash", "run.sh", "lawn-test"], description = "Watch the separate four-pass CI test starting on the lawn." }
-sim = { cmd = ["bash", "run.sh", "sim"], description = "Open the saved Gazebo yard with manual mission controls." }
-state = { cmd = ["bash", "run.sh", "state"], description = "Show current mission state and allowed commands." }
+GZ_PARTITION = "openmower_dev"

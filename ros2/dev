@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Enter the ROS workspace or launch a tool with the same environment.
+set -eo pipefail
+cd -- "$(dirname -- "$0")"
+
+## Print the main entry points without installing any dependencies.
+usage() {
+    cat <<'EOF'
+Run from ros2/ on Linux x86_64.
+
+  ./dev setup                   Install dependencies and build the workspace
+  ./dev build [colcon options]  Rebuild all packages or use --packages-select NAME
+  ./dev shell                   Enter the ROS environment (exit to leave)
+  ./dev ros2 ...                Run a ROS command
+  ./dev rviz                    View the live map, odometry and mower pose
+  ./dev code ..                 Open the repository in VS Code
+  ./dev clion ..                Open the repository in CLion
+  ./dev sim                     Start interactive Gazebo
+  ./dev state                   Read the current mission state
+  ./dev demo                    Run the recorded dock test in Gazebo
+  ./dev lawn-test               Start the Gazebo test on the lawn
+  ./dev COMMAND [ARG ...]       Run any executable in the ROS environment
+EOF
+}
+
+## Install a verified, project-local Pixi binary when the host has none.
+install_pixi() (
+    local temporary
+    temporary=$(mktemp -d)
+    trap 'rm -rf -- "$temporary"' EXIT
+    cd -- "$temporary"
+    curl -fL https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-x86_64-unknown-linux-musl.tar.gz -o pixi.tar.gz
+    echo '2cc953162d7e5d2023d2063743c7c7a1a1f3230d603e25203943246309803479  pixi.tar.gz' | sha256sum -c -
+    tar -xzf pixi.tar.gz pixi
+    install -m 755 pixi "$1"
+)
+
+case "${1:-shell}" in
+    help|-h|--help) usage; exit 0 ;;
+    setup|build)
+        ## Keep the previous install out of the environment during a build.
+        export OPENMOWER_BUILD=1
+        ## Cap compiler jobs per package. Colcon reads MAKEFLAGS directly.
+        export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
+        export MAKEFLAGS=${MAKEFLAGS:--j$CMAKE_BUILD_PARALLEL_LEVEL}
+        ;;
+esac
+
+## Use the local tool when available. Keep all commands on the same lock file.
+pixi=devenv/pixi
+if [[ ! -x $pixi ]]; then
+    if command -v pixi >/dev/null; then
+        pixi=pixi
+    elif [[ ${1:-} == setup ]]; then
+        install_pixi "$PWD/devenv/pixi"
+    else
+        echo 'Run ./dev setup from ros2/ first.' >&2
+        exit 1
+    fi
+fi
+
+## Use the ROS workspace as the working directory for shells, tools and IDEs.
+options=(--locked --manifest-path devenv/pixi.toml)
+case "${1:-shell}" in
+    shell) exec "$pixi" shell "${options[@]}" ;;
+    setup|build) set -- bash "devenv/$1.sh" "${@:2}" ;;
+    demo|lawn-test|sim|state) set -- bash tools/simulation "$@" ;;
+    rviz) set -- rviz2 -d "$PWD/src/openmower_bringup/config/live.rviz" "${@:2}" ;;
+esac
+exec "$pixi" run "${options[@]}" --executable "$@"

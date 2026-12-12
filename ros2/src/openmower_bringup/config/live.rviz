@@ -1,0 +1,73 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 32; 42; 52
+    Fixed Frame: map
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Mowing area
+      Enabled: true
+      Draw Behind: true
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/Grid
+      Name: Metre grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 60
+      Alpha: 0.22
+      Color: 108; 139; 156
+    - Class: rviz_default_plugins/Pose
+      Name: Dock
+      Enabled: true
+      Color: 234; 133; 16
+      Shaft Length: 0.35
+      Shaft Radius: 0.14
+      Head Length: 0.25
+      Head Radius: 0.25
+      Topic:
+        Value: /map/selected_dock
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/Odometry
+      Name: Wheel odometry
+      Enabled: true
+      Keep: 100
+      Covariance:
+        Value: false
+      Shape:
+        Value: Arrow
+        Color: 29; 157; 122
+        Shaft Length: 0.12
+        Head Length: 0.12
+        Head Radius: 0.07
+      Topic:
+        Value: /odom
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: Mower position
+      Enabled: true
+      Color: 42; 116; 233
+      Shaft Length: 0.65
+      Shaft Radius: 0.08
+      Head Length: 0.4
+      Head Radius: 0.22
+      Covariance:
+        Value: false
+      Topic:
+        Value: /localization/pose
+        Reliability Policy: Best Effort
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 36
+Window Geometry:
+  Width: 1200
+  Height: 800

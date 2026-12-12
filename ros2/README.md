@@ -8,31 +8,16 @@ You can leave the physical mower disconnected.
 
 ## Run locally with Pixi
 
-Use a **Linux x86_64 desktop** with Git and internet access.
-Allow about 7 GB for the installation, plus space for downloads and recordings.
-Pixi installs ROS 2 Lyrical and Gazebo Jetty in the project.
-The first build takes several minutes.
-
-### 1. Install Pixi
-
-Open a desktop terminal in a checkout that contains [`ros2/native-sim/pixi.toml`](native-sim/pixi.toml).
-Start in the repository root. If Pixi is on your PATH, run only the first line.
-Then use `pixi` in place of `./pixi` below.
+Use a Linux x86_64 desktop. [Set up the development environment](docs/development.md#set-up-the-workspace) once.
+Start in the repository root. Skip `./dev setup` if you already built the workspace.
 
 ```sh
-cd ros2/native-sim
-curl -fL https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-x86_64-unknown-linux-musl.tar.gz -o pixi.tar.gz
-echo '2cc953162d7e5d2023d2063743c7c7a1a1f3230d603e25203943246309803479  pixi.tar.gz' | sha256sum -c - && tar -xzf pixi.tar.gz pixi
+cd ros2
+./dev setup
+./dev demo
 ```
 
-### 2. Build and watch the demo
-
-```sh
-./pixi run --locked build
-./pixi run --locked demo
-```
-
-The [build script](native-sim/build.sh) also gets the Git submodules. Repeat the build after source changes.
+[Use ROS commands, RViz or your IDE](docs/development.md#use-the-ros-environment) without starting a demo.
 
 ![Gazebo view of the virtual mower in the starter garden](docs/gazebo-yard.png)
 
@@ -49,12 +34,12 @@ The same directory contains `mowing-coverage.json`, `measured-clearance.json` an
 ## Control the simulator
 
 Run **one simulator at a time**. The firmware and the broker use fixed loopback ports.
-Use `ros2/native-sim` in both terminals.
+Start each terminal in `ros2/`.
 
 | Terminal | Command | Result |
 | --- | --- | --- |
-| 1 | `./pixi run --locked sim` | Gazebo starts at the saved dock. The mower waits for a command. |
-| 2 | `./pixi run --locked state` | The terminal shows the current state, permitted commands and reasons for rejection. |
+| 1 | `./dev sim` | Gazebo starts at the saved dock. The mower waits for a command. |
+| 2 | `./dev state` | The terminal shows the current state, permitted commands and reasons for rejection. |
 
 On a fresh run, look for `state: Docked` and `navigation_ready: true` after startup.
 If you see `Emergency`, check the cause before you [acknowledge it](#acknowledge-an-emergency).
@@ -64,8 +49,10 @@ Interactive mode keeps the map and job data in `sim-data/`.
 
 ### Load the ROS commands
 
-In terminal 2, run `./pixi shell`. Then run `source install/setup.bash` in Bash or `source install/setup.zsh` in Zsh.
-This loads the installed ROS packages. Pixi selects Cyclone DDS, ROS domain 71 and local discovery.
+In terminal 2, run `./dev shell`. This loads the same packages and ROS settings as the simulator.
+To see the live map in Gazebo time, run `./dev rviz --ros-args -p use_sim_time:=true` in a third terminal.
+
+Read the mission state in terminal 2.
 
 ```sh
 ros2 topic echo --once --qos-durability transient_local /mission/state
@@ -126,14 +113,14 @@ The mower needs a separate command to move again.
 
 | Goal | Use |
 | --- | --- |
-| Repeat the dock test with a fresh map | `./pixi run --locked demo` |
-| Start on the lawn, cut four passes and stop there | `./pixi run --locked lawn-test`. Open `artifacts/lawn-test/starter-garden/driven/mowing-path.png`. |
+| Repeat the dock test with a fresh map | `./dev demo` |
+| Start on the lawn, cut four passes and stop there | `./dev lawn-test`. Open `artifacts/lawn-test/starter-garden/driven/mowing-path.png`. |
 | Test a map without a display | [Run a saved map without `--gui`](test/maps/README.md#run-the-map-tests) |
 | Test both firmware versions and build a package | [Use the Docker build](docs/development.md) |
 
 ### Run without a display
 
-From the [Pixi shell with the ROS setup file loaded](#load-the-ros-commands), start the fast model.
+From the [ROS shell](#load-the-ros-commands), start the fast model.
 
 ```sh
 ros2 launch openmower_bringup mower.launch.py start_sim_broker:=true
@@ -160,7 +147,7 @@ Restart Gazebo after a map or dock change. To attach a window to a running Gazeb
 
 | Symptom | Check |
 | --- | --- |
-| The old build refers to missing files | Move `build/`, `native-build/` and `install/` aside in `ros2/native-sim`. Keep `sim-data/` and `artifacts/`. Build again. |
+| The old build refers to missing files | Move `ros2/build/` and `ros2/install/` aside. Keep `sim-data/` and `artifacts/`. Run `./dev setup` again. |
 | `state` waits for a message | Check that `sim` is running. Use the same Pixi environment in both terminals. |
 | The mower stays at the dock | Read `command_rejections` and `navigation_ready` in `/mission/state`. Check the [fault guide](src/openmower_diagnostics/README.md). |
 | The demo fails a clearance check near the dock | Keep `artifacts/demo/`. Read `drive_error` in `starter-garden/driven/measured-clearance.json` there. Compare `mowing-path.png` with the [dock boundary](docs/starter-garden-clearance.png). Check `run-*/bringup.log` for that attempt. |
@@ -168,7 +155,7 @@ Restart Gazebo after a map or dock change. To attach a window to a running Gazeb
 The [test reports](docs/development.md#inspect-the-driven-paths-and-mowing-coverage) can include partial paths.
 A successful lawn test cannot replace a failed dock test.
 
-For an interactive Pixi run, use this command in the prepared ROS shell.
+For an interactive Gazebo session, run this check in the ROS shell.
 
 ```sh
 openmower --config "$(ros2 pkg prefix --share openmower_bringup)/config/simulation.yaml" \

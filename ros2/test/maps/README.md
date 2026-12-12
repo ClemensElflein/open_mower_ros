@@ -13,20 +13,20 @@ The other 16 areas and the dock are unchanged. [Inspect the access paths](../../
 
 ## Run the map tests
 
-In `ros2/native-sim`, run `./pixi run --locked demo` for the recorded dock start.
-For a different map, run `./pixi shell` and load `install/setup.bash` in Bash or `install/setup.zsh` in Zsh with `source`.
+In `ros2/`, run `./dev demo` for the recorded dock start.
+For a different map, run [`./dev shell`](../../docs/development.md#use-the-ros-environment).
 Replace `starter-garden` with your directory name.
 
 ```sh
-python ../src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
-  --map ../test/maps/starter-garden/map.json --artifacts "$PWD/artifacts"
+python src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
+  --map test/maps/starter-garden/map.json --artifacts "$PWD/artifacts"
 ```
 
 Omit `--gui` for a headless run.
 The world uses the saved dock, lawn, access boundaries and obstacle meshes.
 The test checks standstill and charging before departure. A blocked drive saves the failure and exits with status 1.
 
-For the separate lawn start, use `./pixi run --locked lawn-test`.
+For the separate lawn start, use `./dev lawn-test`.
 For headless operation, replace `--gui` with `--use-fixture-start` in the Python command.
 This option requires one `--map` and `drive_start_pose` in the matching `expectations.json`.
 Use map x and y in metres and yaw in radians.

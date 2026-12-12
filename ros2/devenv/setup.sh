@@ -2,12 +2,10 @@
 set -eo pipefail
 
 cd -- "$(dirname -- "$0")"
-## Local root for build products, pinned sources and the ROS overlay.
+## Build pinned dependencies outside the workspace that developers edit.
 work_dir=$PWD
 ## Repository root shared by the ROS packages and the native bridge.
 repo_dir=$(cd ../.. && pwd)
-## Limit concurrent compiler jobs during the native build.
-export CMAKE_BUILD_PARALLEL_LEVEL=2
 
 ## Fetch a missing tag and verify the exact commit before using any checkout.
 fetch_release() {
@@ -35,9 +33,7 @@ fetch_release https://github.com/eclipse-mosquitto/mosquitto.git v2.1.4 \
 fetch_release https://github.com/DaveGamble/cJSON.git v1.7.19 \
     c859b25da02955fef659d658b8f324b5cde87be3 sources/cjson
 
-# These are the YASMIN packages used by the running mower and its state viewer.
-# Let the sourced colcon overlay select its Nav2 libraries before the RoboStack underlay.
-## Use a release build with library lookup through the active ROS overlay.
+## Give the pinned Nav2 libraries precedence over RoboStack at run time.
 cmake_args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,--enable-new-dtags
     -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags
@@ -45,25 +41,23 @@ cmake_args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10
 colcon build --parallel-workers 2 --base-paths \
     "$repo_dir/ros2/src" sources/navigation2 sources/ros_gz/ros_gz_bridge sources/yasmin/yasmin \
     sources/yasmin/yasmin_msgs sources/yasmin/yasmin_ros sources/yasmin/yasmin_viewer \
-    --packages-up-to openmower_bringup --cmake-args "${cmake_args[@]}" -DBUILD_TESTING=OFF
-
-cmake -S "$repo_dir/native" -B native-build "${cmake_args[@]}" -DBUILD_TESTING=OFF \
-    -DCMAKE_INSTALL_PREFIX="$work_dir/install/openmower_bringup"
-cmake --build native-build --parallel 2
-cmake --install native-build
+    --packages-up-to openmower_bringup --packages-skip-regex '^(openmower_|mower_comms$)' \
+    --cmake-args "${cmake_args[@]}" -DBUILD_TESTING=OFF
 
 # The local broker serves both MQTT and MQTT over WebSockets.
 cmake -S sources/cjson -B build/native-cjson "${cmake_args[@]}" \
     -DCMAKE_INSTALL_PREFIX="$work_dir/build/native-cjson/install" -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DENABLE_CJSON_TEST=OFF
-cmake --build build/native-cjson --parallel 2
+cmake --build build/native-cjson
 cmake --install build/native-cjson
 cmake -S sources/mosquitto -B build/native-mosquitto "${cmake_args[@]}" \
     -DcJSON_DIR="$work_dir/build/native-cjson/install/lib/cmake/cJSON" \
-    -DCMAKE_INSTALL_PREFIX="$work_dir/install/openmower_bringup" \
+    -DCMAKE_INSTALL_PREFIX="$repo_dir/ros2/install/openmower_bringup" \
     -DCMAKE_INSTALL_SBINDIR=bin -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON \
     -DWITH_WEBSOCKETS=ON -DWITH_WEBSOCKETS_BUILTIN=ON \
     -DWITH_TESTS=OFF -DWITH_DOCS=OFF -DWITH_PLUGINS=OFF -DWITH_CTRL_SHELL=OFF -DWITH_HTTP_API=OFF
-cmake --build build/native-mosquitto --parallel 2
+cmake --build build/native-mosquitto
 cmake --install build/native-mosquitto
+
+exec bash build.sh

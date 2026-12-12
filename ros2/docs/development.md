@@ -1,16 +1,103 @@
-# Build, test and package OpenMower
+# Develop OpenMower on your PC
 
-[Local simulator](../README.md) · [Architecture](architecture.md) · [Qualification results](../PRODUCTION_READINESS.md)
+[Local simulator](../README.md) · [Architecture](architecture.md) · [CI build](#run-the-ci-simulator-build) · [Qualification results](../PRODUCTION_READINESS.md)
 
-Use [Pixi](../native-sim/pixi.toml) for desktop simulation on Linux x86_64.
-Its [build](../native-sim/build.sh) uses RoboStack, Slic3r, the V1 bridge and a local Mosquitto broker.
-It builds pinned versions of Nav2, YASMIN and [`ros_gz_bridge` 3.0.12](https://github.com/gazebosim/ros_gz/blob/3.0.12/ros_gz_bridge/CHANGELOG.rst).
-It disables package tests.
+## Set up the workspace
+
+Use Linux x86_64 with Git, curl, tar and internet access.
+Allow about 8 GB in the checkout, plus space for the Pixi cache and recordings.
+Start in the repository root. Open a terminal that has no other ROS environment.
+
+```sh
+cd ros2
+./dev setup
+```
+
+The [launcher](../dev) uses a local copy of Pixi or finds one on your PATH.
+If necessary, it downloads Pixi, checks the SHA-256 digest and installs it in [`devenv/`](../devenv/).
+[Setup](../devenv/setup.sh) gets the Git submodules and builds the pinned dependencies.
+It then builds OpenMower with tests and debug symbols. The first build takes several minutes.
+You can use the tools without starting a simulator or connecting a mower.
+
+| Location under `ros2/` | Purpose |
+| --- | --- |
+| [`src/`](../src/) | Edit the ROS packages here. |
+| [`devenv/`](../devenv/pixi.toml) | Pixi supplies ROS 2 Lyrical, the compilers, Gazebo and RViz. The pinned Nav2, YASMIN and Gazebo bridge builds stay here. |
+| `build/`, `install/`, `log/` | Local build files, runnable packages and colcon logs. |
+| `sim-data/`, `artifacts/` | Saved interactive garden and test reports. Keep these when you rebuild. |
+
+If you have an older `ros2/native-sim/` directory, move it outside the workspace.
+You can reuse its `sim-data/` and `artifacts/` directories under `ros2/`. Keep any new files separate.
+
+## Use the ROS environment
+
+Start each terminal in `ros2/`. Run `./dev shell` to load the dependencies and your local packages.
+The shell uses Cyclone DDS, ROS domain 71 and local discovery. Use `exit` to leave it.
+
+In the shell, check the package path and start the fast simulator.
+
+```sh
+ros2 pkg prefix openmower_mission
+ros2 launch openmower_bringup mower.launch.py start_sim_broker:=true
+```
+
+The first command must show a path that ends in `ros2/install/openmower_mission`.
+Use **Ctrl+C** to stop the simulator.
+
+In another terminal, prefix a single command with `./dev` to use the same environment.
+
+```sh
+./dev ros2 node list
+./dev state
+./dev rviz
+```
+
+The [live RViz view](../src/openmower_bringup/config/live.rviz) shows the map, dock, wheel odometry and mower pose.
+For [Gazebo](../README.md#control-the-simulator), use `./dev rviz --ros-args -p use_sim_time:=true` to follow its clock.
+For the default RViz view, run `rviz2` inside the shell.
+
+### Start an IDE
+
+Close existing IDE instances first. An existing process can retain the environment from its first start.
+Choose one command in `ros2/`. The two dots select the repository root.
+
+| IDE | From a normal terminal | Inside `./dev shell` |
+| --- | --- | --- |
+| VS Code | `./dev code ..` | `code ..` |
+| CLion | `./dev clion ..` | `clion ..` |
+
+The IDE launcher must be on your PATH. You can also use its absolute path.
+In the IDE terminal, run `ros2 pkg prefix openmower_mission` to verify the environment.
+
+| IDE setting | Path from the repository root |
+| --- | --- |
+| C++ compilation database | `ros2/build/compile_commands.json` |
+| V1 bridge compilation database | `ros2/build/native/compile_commands.json` |
+| Python interpreter | `ros2/devenv/.pixi/envs/default/bin/python` |
+
+### Edit, build and test
+
+Edit a [source package](architecture.md#find-the-code). Stop the affected nodes before rebuilding.
+Run these examples from `ros2/`.
+
+```sh
+./dev build --packages-select openmower_mission
+./dev ctest --test-dir build/openmower_mission -R mission_core_test --output-on-failure
+./dev python -m pytest -q src/openmower_map/test
+```
+
+- After a **C++** change, rebuild the package and restart its nodes.
+- After a **Python** change, restart the node. Rebuild to install new files.
+- After changing **interfaces or shared headers**, run `./dev build` to rebuild the workspace and the standalone V1 bridge.
+- After a **dependency** change, run `./dev setup` again. Open a new shell to load new packages.
+
+The default build uses `RelWithDebInfo`. For unoptimized code, run `CMAKE_BUILD_TYPE=Debug ./dev build --packages-select openmower_mission`.
+Run `./dev --help` for more commands.
+
+## Run the CI simulator build
 
 Use Docker for the full test suite, the optional Fields2Cover planner and the runtime image.
 The [CI workflow](../../.github/workflows/ros2-simulation.yaml) tests amd64 and arm64.
-
-## Run the CI simulator build
 
 Start in the repository root with Docker and Git.
 Use an empty `.ros2-work/build` directory. Keep old results in a separate directory.

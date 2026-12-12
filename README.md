@@ -7,24 +7,51 @@
 OpenMower plans a route across a lawn, follows the route and returns to a charging station.
 This branch uses ROS 2 Lyrical. You can run the complete control system on a virtual mower.
 
-**[Run the simulator](ros2/README.md)** · **[Explore the architecture](ros2/docs/architecture.md)** · **[Build and test](ros2/docs/development.md)**
+**[Develop on your PC](ros2/docs/development.md)** · **[Run the simulator](ros2/README.md)** · **[Explore the architecture](ros2/docs/architecture.md)**
 
-## Watch the mower in Gazebo
+## Start on Linux
 
-Use a Linux x86_64 desktop. For your first run, follow the [Pixi installation and demo](ros2/README.md#run-locally-with-pixi).
-If Pixi is already installed locally, run these commands from the repository root.
-Use `pixi` in place of `./pixi` for a system installation.
+Use a Linux x86_64 PC with Git, curl and internet access.
+From the repository root, [set up the workspace](ros2/docs/development.md#set-up-the-workspace) once.
 
 ```sh
-cd ros2/native-sim
-./pixi run --locked build
-./pixi run --locked demo
+cd ros2
+./dev setup
 ```
+
+Choose a command in `ros2/`.
+
+| Goal | Command |
+| --- | --- |
+| Use `ros2`, `colcon` and `rviz2` in a terminal | `./dev shell` |
+| Open the repository with ROS available | `./dev code ..` or `./dev clion ..` |
+| Watch the [Gazebo demo](ros2/README.md#run-locally-with-pixi) | `./dev demo` |
+| Control the virtual mower | `./dev sim` |
+| See the live mower in RViz | `./dev rviz --ros-args -p use_sim_time:=true` in another terminal during Gazebo simulation |
 
 The demo checks dock departure, four cutting passes, clearance and return to charge.
 Wait for `Verified driven cutting` to confirm that the drive passed all checks.
 Compare the plan with the [measured path](ros2/docs/starter-garden-dock-run.png).
-To control the mower yourself, run `./pixi run --locked sim` after the demo.
+
+## Folder guide
+
+| Folder | Contents |
+| --- | --- |
+| [`ros2/`](ros2/) | ROS 2 workspace and the [`dev` command](ros2/dev). |
+| [`ros2/devenv/`](ros2/devenv/) | Pixi environment, dependency versions and desktop build scripts. |
+| [`ros2/src/`](ros2/src/) | ROS packages for the mower. Start with the [source guide](ros2/docs/architecture.md#find-the-code). |
+| [`ros2/src/openmower_simulation/`](ros2/src/openmower_simulation/) | Virtual firmware, fast model and Gazebo worlds. |
+| [`ros2/docs/`](ros2/docs/) | Architecture, development and installation guides. |
+| [`ros2/test/`](ros2/test/) | Saved gardens and map tests. |
+| [`ros2/tools/`](ros2/tools/) | Simulator commands, system tests and image packaging. |
+| [`ros2/docker/`](ros2/docker/) | Container definitions for builds and the mower. |
+| [`native/`](native/README.md) | Standalone C++ bridge for the V1 mainboard and motor controllers. It runs without ROS. |
+| [`services/`](services/) | Firmware service definitions shared by the mower and ROS client. |
+| [`third_party/`](third_party/) | The xbot communication framework. |
+| [`sounds/`](sounds/) | Audio files for mower events. |
+| [`utils/`](utils/) | Sound tools and firmware utilities. |
+| [`img/`](img/) | Project images. |
+| [`.github/`](.github/) | CI workflows and scripts. |
 
 ## How it works
 

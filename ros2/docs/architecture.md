@@ -103,7 +103,7 @@ flowchart TB
 
 ## Inspect the running system
 
-Start [interactive simulation](../README.md#control-the-simulator). In a second terminal, [load Pixi and the ROS setup file](../README.md#load-the-ros-commands).
+Start [interactive simulation](../README.md#control-the-simulator). In a second terminal, [open the ROS shell](../README.md#load-the-ros-commands).
 These commands read the graph without changing mower state.
 
 ```sh
