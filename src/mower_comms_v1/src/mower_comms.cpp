@@ -21,6 +21,7 @@
 #include <mower_msgs/Emergency.h>
 #include <mower_msgs/Power.h>
 #include <mower_msgs/Status.h>
+#include <mower_msgs/battery.h>
 #include <sensor_msgs/Joy.h>
 #include <serial/serial.h>
 #include <xbot_msgs/WheelTick.h>
@@ -249,15 +250,9 @@ void publishStatus() {
   power_msg.charge_current = last_ll_status.charging_current;
   power_msg.charger_enabled = (last_ll_status.status_bitmask & LL_STATUS_BIT_CHARGING) != 0;
   power_msg.charger_status = "N/A";
-  // The v2 firmware derives the state of charge in its low level (from the charge-voltage set point
-  // the charger applies). v1 hardware has no such low level, so it is derived here from the same
-  // battery thresholds - mower_logic publishes Power.battery_pct and would otherwise report 0 % on
-  // every legacy machine.
-  const double battery_voltage_range = power_config.battery_full_voltage - power_config.battery_empty_voltage;
-  if (battery_voltage_range > 0.0) {
-    const double percent = (last_ll_status.v_system - power_config.battery_empty_voltage) / battery_voltage_range;
-    power_msg.battery_pct = static_cast<float>(std::max(0.0, std::min(1.0, percent)));
-  }
+  // V1 has no firmware estimate. Use the same ADC sample that goes out in this message.
+  power_msg.battery_pct = mower_msgs::BatteryFractionFromVoltage(
+      power_msg.battery_voltage_adc, power_config.battery_empty_voltage, power_config.battery_full_voltage);
   power_pub.publish(power_msg);
 
   xesc_msgs::XescStateStamped mow_status{}, left_status{}, right_status{};

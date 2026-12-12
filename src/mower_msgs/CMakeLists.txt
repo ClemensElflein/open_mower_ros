@@ -35,4 +35,11 @@ generate_messages(
         std_msgs
 )
 
-catkin_package()
+catkin_package(INCLUDE_DIRS include)
+
+install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
+
+if(CATKIN_ENABLE_TESTING)
+  include_directories(include)
+  catkin_add_gtest(mower_msgs_battery_test test/battery_test.cpp)
+endif()
