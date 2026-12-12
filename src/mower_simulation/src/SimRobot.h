@@ -50,6 +50,7 @@ class SimRobot {
 
   void GetIsCharging(bool& charging, double& seconds_since_start, std::string& charging_status, double& charger_volts,
                      double& battery_volts, double& charging_current);
+  static double BatteryPercentage(double battery_volts);
 
   // Simulation control hooks (driven by the ROS-layer RPCs in SimRpc).
   // When movement is disallowed the robot simulates being "stuck": the commanded twist

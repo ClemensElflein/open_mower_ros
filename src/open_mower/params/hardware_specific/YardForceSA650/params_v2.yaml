@@ -12,6 +12,9 @@ ll:
       charge_critical_high_current: 1.5
     input:
       config_file: /opt/open_mower_ros/src/open_mower/params/hardware_specific/YardForceSA650/inputs.yaml
+      # GPIO8/9 float on YardForce carriers before v1.2. Only with wired Play/Home buttons on v1.2+
+      # set ll.services.input.enabled_groups to [cover_ui_gpio] in mower_params.yaml.
+      enabled_groups: []
 
 xbot_positioning:
   antenna_offset_x: 0.1
