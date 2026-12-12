@@ -599,9 +599,7 @@ void checkSafety(const ros::TimerEvent& timer_event) {
   // actually applies (the chip clamps it), so recomputing a second value here from the same numbers
   // only invited the two to drift apart.
   const float fw_battery_pct = last_power.battery_pct;
-  const double battery_percent =
-      utils::IsValidReading(fw_battery_pct, -1.0f) ? std::min(1.0, static_cast<double>(fw_battery_pct)) : 0.0;
-  high_level_status.battery_percent = battery_percent;
+  high_level_status.battery_percent = std::isfinite(fw_battery_pct) ? std::clamp(fw_battery_pct, 0.0f, 1.0f) : 0.0f;
 
   // we are in non emergency, check if we should pause. This could be empty battery, rain or hot mower motor etc.
   bool dockingNeeded = false;
