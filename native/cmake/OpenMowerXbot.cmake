@@ -1,6 +1,6 @@
 # Build bindings from the same pinned definitions on both sides of the link.
 get_filename_component(_openmower_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-set(XBOT_FRAMEWORK_DIR "${_openmower_root}/src/lib/xbot_framework" CACHE PATH "Pinned xbot_framework checkout")
+set(XBOT_FRAMEWORK_DIR "${_openmower_root}/third_party/xbot_framework" CACHE PATH "Pinned xbot_framework checkout")
 set(OPENMOWER_SERVICES_DIR "${_openmower_root}/services" CACHE PATH "Pinned OpenMower service definitions")
 if(NOT EXISTS "${XBOT_FRAMEWORK_DIR}/codegen/cmake/AddService.cmake" OR
    NOT EXISTS "${OPENMOWER_SERVICES_DIR}/service_ids.h")

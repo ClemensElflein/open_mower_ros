@@ -88,7 +88,7 @@ def requested_area(outline, holes):
 
 
 def _exclusion(ring):
-    # The vector map may contain a legacy self-crossing obstacle. Its hull bounds
+    # The vector map may contain a self-crossing obstacle. Its hull bounds
     # every possible interior and is the same conservative extent used by the map server.
     if len(ring) < 3:
         raise ValueError('coverage exclusion requires at least three vertices')

@@ -28,7 +28,7 @@ SECRET = 'SYNTHETIC_53.1234_Place_serial_key_job'
 @pytest.fixture
 def installation(tmp_path):
     config = tmp_path / 'mower_params.yaml'
-    config.write_text('schema_version: 2\nhardware: {profile: v1}\nparameters:\n  secret: ' + SECRET + '\n')
+    config.write_text('schema_version: 3\nhardware: {profile: v1}\nfirmware:\n  secret: ' + SECRET + '\n')
     data = tmp_path / 'data'
     data.mkdir()
     return config, data
@@ -130,7 +130,7 @@ def test_catalog_is_actionable():
 
 
 @pytest.mark.parametrize('code', [
-    'HARDWARE_BLADE_DIRECTION_WAIT', 'HARDWARE_MOTOR_TEMPERATURE_UNKNOWN', 'NAVIGATION_NOT_READY', 'JOB_AREA_UNAVAILABLE', 'LEGACY_PLAN_UNVERIFIED',
+    'HARDWARE_BLADE_DIRECTION_WAIT', 'HARDWARE_MOTOR_TEMPERATURE_UNKNOWN', 'NAVIGATION_NOT_READY', 'JOB_AREA_UNAVAILABLE',
     'ACTION_OWNER_MISMATCH', 'ACTION_RESULT_UNAVAILABLE', 'MISSION_CHART_FAILED',
     'PASSIVE_STATE_GUARD_REJECTED', 'PASSIVE_STATE_ACTIVE',
     'MANUAL_INPUT_REQUIRED', 'MANUAL_INPUT_EXPIRED', 'MANUAL_INPUT_INVALID', 'MANUAL_MOWING_INTERLOCK',
@@ -149,7 +149,7 @@ def test_reported_faults_have_local_help_without_widening_telemetry(code):
 
 def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
     config, data = installation
-    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
     observations = {
         'hardware': {'at': 501, 'online': True},
@@ -182,7 +182,7 @@ def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
 def test_navigation_diagnosis_rechecks_retained_pause_reason(
         installation, mower_map, navigation_ready, start_allowed, rejections, first_failure):
     config, data = installation
-    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
     mission = {'at': 501, 'state': 'Paused', 'code': 'NAVIGATION_NOT_READY',
                'start_allowed': start_allowed, 'rejections': rejections}
@@ -220,7 +220,7 @@ def test_navigation_observation_discards_service_name(token):
 def test_navigation_observation_is_allowlisted_on_doctor_reread(
         installation, mower_map, observation, state, code, rejections):
     config, data = installation
-    config.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
     observations = {'hardware': {'at': 501, 'online': True},
                     'mission': {'at': 501, 'state': state, 'code': code, 'navigation_ready': False,
@@ -315,7 +315,7 @@ def test_none_invalid_and_low_create_no_outbound_state(installation, monkeypatch
     assert p.describe()['outbound_level'] == 'NONE'
     assert p.reconcile() is None
     assert not p.queue.exists()
-    config.write_text('schema_version: 2\ntelemetry: {level: UNKNOWN}')
+    config.write_text('schema_version: 3\ntelemetry: {level: UNKNOWN}')
     assert p.describe()['level'] == 'NONE'
     preview = p.preview('LOW')
     assert 'Withheld' in preview['availability']
@@ -403,7 +403,7 @@ def test_v2_sound_health_is_local_and_profile_scoped(tmp_path):
     run.mkdir(parents=True)
     enabled = {
         "hardware": {"profile": "v2"},
-        "parameters": {"ll": {"services": {"sound": {"enabled": True}}}},
+        "firmware": {"services": {"sound": {"enabled": True}}},
     }
     config.write_text(yaml.safe_dump(enabled))
     now = time.time()

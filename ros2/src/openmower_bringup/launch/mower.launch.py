@@ -1,6 +1,5 @@
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import json
 import os
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
@@ -23,12 +22,11 @@ from openmower_bringup.configuration import (
     ConfigError,
     atomic_write,
     fsync_directory,
-    migrate_emergency_latch,
+    input_configuration,
     native_bridge_settings,
     read_yaml,
 )
 from openmower_bringup.bridge_log import BridgeLog
-from openmower_bringup.legacy_data import import_checkpoint
 from openmower_bringup.recording import recorder_commands
 from openmower_bringup.runtime import runtime
 from openmower_bringup.sound_sync import sound_parameters
@@ -70,20 +68,19 @@ def start(context):
         bundled = Path(get_package_prefix("openmower_bringup")) / "bin" / bridge_binary
         if bundled.is_file():
             bridge_binary = str(bundled)
-    default_data_name = "ros2-gazebo" if map_derived_yard else "ros2-simulation"
-    data = Path(option("data_dir") or Path.home() / ".local/share/openmower" / default_data_name).expanduser()
+    if simulated:
+        default_data_name = "ros2-gazebo" if map_derived_yard else "ros2-simulation"
+        default_data = Path.home() / ".local/share/openmower" / default_data_name
+    else:
+        default_data = Path("/var/lib/openmower/data")
+    data = Path(option("data_dir") or default_data).expanduser()
     if not data.is_absolute():
         raise ConfigError("data_dir must be an absolute installation directory")
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     params = runtime(cfg, data, plant_backend=plant_backend)
-    if not Path(params["mission"]["checkpoint_path"]).exists() and (data / "checkpoint.bag").exists():
-        try:
-            import_checkpoint(data)
-        except (ConfigError, OSError) as exc:
-            # The mission retains the original bag and inhibits an unverifiable job.
-            get_logger("openmower_bringup.import").warning(str(exc))
-    if not simulated:
-        migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
+    input_config = input_configuration(cfg, config_path)
+    if input_config:
+        params["mower_comms"]["input_config_file"] = input_config
     common = {"use_sim_time": simulated and plant_backend == "gazebo"}
     actions = []
     try:
@@ -116,8 +113,8 @@ def start(context):
         if initial_pose is not None and plant_backend == "gazebo" and not map_derived_yard:
             raise ConfigError("nodes.simulation.initial_pose requires a map-derived yard with Gazebo")
         map_path = Path(params["map"]["path"]).expanduser().resolve()
-        seed = "ros1-starter-map.json" if map_derived_yard else "simulation-map.json"
-        if not map_path.exists() and not (data / "map.bag").exists() and not map_path.with_name("map.bag").exists():
+        seed = "starter-garden-map.json" if map_derived_yard else "simulation-map.json"
+        if not map_path.exists():
             seed_simulation_map(map_path, share("openmower_bringup") / "config" / seed)
         plant_args = {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui")}
         if map_derived_yard:
@@ -166,17 +163,6 @@ def start(context):
                 process,
             ]
         )
-    inp = cfg.get("parameters", {}).get("ll", {}).get("services", {}).get("input", {}).get("config_file")
-    if inp and not params["mower_comms"].get("input_config_file"):
-        path = Path(inp)
-        old_prefix = "/opt/open_mower_ros/src/open_mower/params/"
-        if str(path).startswith(old_prefix):
-            path = share("openmower_bringup") / "legacy/params" / str(path)[len(old_prefix) :]
-        if not path.is_absolute():
-            path = config_path.parent / path
-        generated = data / "run/input.json"
-        atomic_write(generated, json.dumps(read_yaml(path), allow_nan=False).encode())
-        params["mower_comms"]["input_config_file"] = str(generated)
     actions.extend(
         [
             node("mower_comms", "mower_comms", params["mower_comms"]),
@@ -251,8 +237,6 @@ def start(context):
         actions.append(node("openmower_coverage", "fields2cover_provider", {}))
     if params["coverage"].get("provider_action") == "coverage/providers/example":
         actions.append(node("openmower_coverage", "example_provider", {}))
-    if params["coverage"].get("provider_action") == "coverage/providers/legacy":
-        actions.append(node("openmower_coverage", "legacy_provider", params["legacy_provider"]))
     nav_args = {str(k): str(v) for k, v in params["navigation"].items()}
     nav_args["use_sim_time"] = str(common["use_sim_time"]).lower()
     nav_args["standalone"] = "false"
@@ -273,12 +257,13 @@ def generate_launch_description():
             DeclareLaunchArgument("config", default_value=str(root / "config/simulation.yaml")),
             DeclareLaunchArgument(
                 "data_dir", default_value="",
-                description="Installation data directory. Defaults to the simulation or Gazebo demo directory.",
+                description="Installation data directory. Defaults to /var/lib/openmower/data for hardware and "
+                            "a local demo directory for simulation.",
             ),
             DeclareLaunchArgument("plant_backend", default_value="fast", choices=["fast", "gazebo"]),
             DeclareLaunchArgument(
                 "simulation_yard", default_value="auto", choices=["auto", "starter", "synthetic"],
-                description="Gazebo yard. Use the saved map and seed the ROS 1 starter on a fresh install, "
+                description="Gazebo yard. Use the saved map and seed the starter garden on a fresh install, "
                             "or select the small synthetic test fixture.",
             ),
             DeclareLaunchArgument(

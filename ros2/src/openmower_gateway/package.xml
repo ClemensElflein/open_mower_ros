@@ -22,8 +22,8 @@
   <depend>std_msgs</depend>
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>python3-paho-mqtt</exec_depend>
-  <exec_depend>python3-websockets</exec_depend>
   <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>python3-websockets</test_depend>
   <test_depend>openmower_mission</test_depend>
   <test_depend>mosquitto</test_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>

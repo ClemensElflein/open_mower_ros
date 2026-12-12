@@ -1,6 +1,6 @@
 # OpenMower on ROS 2
 
-This workspace runs the mower application on ROS 2 Lyrical. Its default profile runs a simulated mower on loopback. The ROS 1 source and the pinned firmware contracts are in the same checkout. Physical deployment requires a qualified board, ESC, receiver, footprint and drive calibration for the specific mower.
+This workspace runs the mower application on ROS 2 Lyrical. Its default profile runs a simulated mower on loopback. The standalone V1 bridge and the V2 client use the pinned xbot framework and service definitions. Physical deployment requires a qualified board, ESC, receiver, footprint and drive calibration for the specific mower.
 
 ## Run the simulator
 
@@ -8,7 +8,7 @@ This workspace runs the mower application on ROS 2 Lyrical. Its default profile 
 
 On Linux x86_64, open a desktop terminal at the repository root. This setup keeps ROS 2, Gazebo and the build in `ros2/native-sim`. It needs no system ROS installation or Docker. Allow space for about 7 GB of installed files plus downloads and recordings. The first build needs internet access and takes several minutes.
 
-If you already built this checkout, skip straight to `./pixi run --locked demo` in `ros2/native-sim`. On a fresh checkout, install the pinned Pixi executable locally and build once. If Pixi is on your PATH, skip the download and use `pixi` in place of `./pixi`.
+After a successful build, run `./pixi run --locked demo` from `ros2/native-sim`. On a fresh checkout, install the pinned Pixi executable locally and build once. If Pixi is on your PATH, skip the download and use `pixi` in place of `./pixi`.
 
 ```sh
 cd ros2/native-sim
@@ -18,15 +18,17 @@ echo '2cc953162d7e5d2023d2063743c7c7a1a1f3230d603e25203943246309803479  pixi.tar
 ./pixi run --locked demo
 ```
 
-**Watch a dock start.** The demo verifies charging and standstill at the saved dock. It asks the mission to undock, drive to *Liegefläche*, mow four passes and return to charge. A failed drive exits with status 1. Open `artifacts/demo/ros1-starter/driven/mowing-path.png` to see the drive. The same directory contains `measured-clearance.json` and the logs under `run-*/`. [Gazebo at the dock](docs/gazebo-dock.png) · [Measured round trip](docs/ros1-starter-dock-run.png)
+**Rebuilding an older checkout.** Start with fresh `build/`, `native-build/` and `install/` directories under `ros2/native-sim`. Move any existing ones aside before running the build. Reused CMake caches can point to moved sources, and old installs can retain removed executables. Keep `sim-data/` and `artifacts/`. Use an empty build directory for `test-workspace` and packaging too.
 
-The dock may sit outside the drive area. The mower follows the direct exit and final approach with the blade off, using local odometry. These legs ignore the map. Nav2 uses the chassis footprint and costmap for the trip between the approach point and the lawn. The 60.9 cm mowing inset consists of 47.9 cm from the rear axle to the farthest corner plus 13 cm for tracking error. [Dock and access detail](docs/ros1-starter-clearance.png)
+**Watch a dock start.** The demo verifies charging and standstill at the saved dock. It asks the mission to undock, drive to *Liegefläche*, mow four passes and return to charge. A failed drive exits with status 1. Open `artifacts/demo/starter-garden/driven/mowing-path.png` to see the drive. The same directory contains `measured-clearance.json` and the logs under `run-*/`. [Gazebo at the dock](docs/gazebo-dock.png) · [Measured round trip](docs/starter-garden-dock-run.png)
 
-**Watch the separate mowing test.** Run `./pixi run --locked lawn-test`. The CI scenario starts directly on *Liegefläche* from the first physics frame. Gazebo follows four planned passes and closes after verified standstill. Open `artifacts/lawn-test/ros1-starter/driven/mowing-path.png` for the measured path. The same directory contains coverage and clearance reports and a `run-*` directory for each recording. The compact test yard exercises full dock departures and returns.
+The dock may sit outside the drive area. The mower follows the direct exit and final approach with the blade off, using local odometry. These legs ignore the map. Nav2 uses the chassis footprint and costmap for the trip between the approach point and the lawn. The 60.9 cm mowing inset consists of 47.9 cm from the rear axle to the farthest corner plus 13 cm for tracking error. [Dock and access detail](docs/starter-garden-clearance.png)
+
+**Watch the separate mowing test.** Run `./pixi run --locked lawn-test`. The CI scenario starts directly on *Liegefläche* from the first physics frame. Gazebo follows four planned passes and closes after verified standstill. Open `artifacts/lawn-test/starter-garden/driven/mowing-path.png` for the measured path. The same directory contains coverage and clearance reports and a `run-*` directory for each recording. The compact test yard exercises full dock departures and returns.
 
 **Explore the yard manually.** Run `./pixi run --locked sim` to open Gazebo at the dock and keep it running. In another terminal in the same directory, run `./pixi run --locked state` to see the mission state and available commands. Use Ctrl+C in the launch terminal to stop the simulator. Run only one simulator at a time. The firmware and broker use fixed loopback ports.
 
-Interactive mode keeps the map and mission data in `sim-data/`. The demo and lawn test each use a fresh copy of the [recorded example](test/maps/ros1-starter/map.json). Pixi selects Cyclone DDS on ROS domain 71 with local discovery. To use ROS commands directly, run `./pixi shell` and then `source install/setup.zsh` in Zsh or `source install/setup.bash` in Bash. Rebuild after source changes.
+Interactive mode keeps the map and mission data in `sim-data/`. The demo and lawn test each use a fresh copy of the [recorded example](test/maps/starter-garden/map.json). Pixi selects Cyclone DDS on ROS domain 71 with local discovery. To use ROS commands directly, run `./pixi shell` and then `source install/setup.zsh` in Zsh or `source install/setup.bash` in Bash. Rebuild after source changes.
 
 The native build targets local simulation with the stock Slic3r planner. It uses RoboStack, the project's pinned Nav2 and YASMIN releases, the standalone V1 bridge and a local WebSockets-enabled broker. It builds `ros_gz_bridge` 3.0.12 for the [upstream shutdown fixes](https://github.com/gazebosim/ros_gz/blob/3.0.12/ros_gz_bridge/CHANGELOG.rst). Use the CI build below for the full test suite and deployment packages.
 
@@ -51,7 +53,7 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
-The default `fast` backend uses a custom differential-drive model. It integrates wheel motion and models the blade, battery, sensors and dock contact. With `plant_backend:=gazebo`, Gazebo Jetty simulates wheel motion, chassis collisions and charging contact in a 3D yard built from the saved map. Both backends run the production mission, navigation, localization and mower communications. Select `simulation_firmware:=v1` to connect the standalone V1 bridge to emulated serial devices, or `simulation_firmware:=v2` to exercise the firmware’s xbot services. The V1 receiver emits UBX by default. Set `parameters.ll.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path.
+The default `fast` backend uses a custom differential-drive model. It integrates wheel motion and models the blade, battery, sensors and dock contact. With `plant_backend:=gazebo`, Gazebo Jetty simulates wheel motion, chassis collisions and charging contact in a 3D yard built from the saved map. Both backends run the production mission, navigation, localization and mower communications. Select `simulation_firmware:=v1` to connect the standalone V1 bridge to emulated serial devices, or `simulation_firmware:=v2` to exercise the firmware’s xbot services. The V1 receiver emits UBX by default. Set `firmware.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path.
 
 The V1 and V2 position-only NMEA missions use a longer lawn to leave room for each profile's GNSS heading baseline after resuming. Each mission checks its recording for a new heading that localization accepted from GNSS displacement, a matching RTK fix and valid undocked localization after explicit `Resume` and before physical dock contact. The mission ends with confirmed charging.
 
@@ -89,7 +91,7 @@ ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=
 
 The Gazebo view shows green lawns, tan access areas, raised brown obstacles and the selected charging dock. Closing the window leaves the simulated mower running. To attach to a headless run, use `GZ_IP=127.0.0.1 gz sim -g` in the same environment and Gazebo partition.
 
-With `simulation_yard:=auto` or `simulation_yard:=starter`, a fresh Gazebo data directory gets the recorded garden. Existing maps and legacy map bags are preserved. For a direct ROS launch, the default directory is `~/.local/share/openmower/ros2-gazebo`. Use `data_dir:=/absolute/path` for another saved yard. Restart Gazebo after editing the map or changing the dock so it can regenerate the meshes and collision shapes. Use `simulation_yard:=synthetic` with a separate fresh directory for the compact test yard.
+With `simulation_yard:=auto` or `simulation_yard:=starter`, a fresh Gazebo data directory gets the recorded garden. An existing `map.json` takes precedence. For a direct ROS launch, the default directory is `~/.local/share/openmower/ros2-gazebo`. Use `data_dir:=/absolute/path` for another saved yard. Restart Gazebo after editing the map or changing the dock so it can regenerate the meshes and collision shapes. Use `simulation_yard:=synthetic` with a separate fresh directory for the compact test yard.
 
 Two powered rear wheels drive the mower. Two passive front casters swivel and roll independently. The simulation assumes a 0.60 m × 0.44 m chassis, a 0.376 m rear track and a 0.35 m distance from the rear axle to each caster pivot along the chassis. The rear axle defines the pose origin. The navigation footprint extends 0.175 m behind it and 0.425 m ahead. [Front caster view](docs/gazebo-casters.png)
 
@@ -123,9 +125,9 @@ CI checks the swept chassis and blade against the map, verifies completion of th
 
 Put each export at `ros2/test/maps/<yard-name>/map.json`. CI discovers new directories automatically for planning and fast simulation. It loads each map through the ROS map server, checks the occupancy grid and calls the stock Slic3r planner for every active mowing area. It then runs the mission, navigation, localization and V2 mower communications on the saved coordinates. [Map fixtures and expectations](test/maps/README.md)
 
-The `real-maps/<yard-name>` artifact contains a plan overview for the entire property and the fast simulator's dock-start result. Gazebo writes the corresponding starter garden result under `gazebo-maps/ros1-starter/driven`. Both dock starts are required. The drive test checks every observed pose before authorization and measures the path from authorization onward. A blocked route fails CI even when every lawn test passes.
+The `real-maps/<yard-name>` artifact contains a plan overview for the entire property and the fast simulator's dock-start result. Gazebo writes the corresponding starter garden result under `gazebo-maps/starter-garden/driven`. Both dock starts are required. The drive test checks every observed pose before authorization and measures the path from authorization onward. A blocked route fails CI even when every lawn test passes.
 
-CI also verifies V1 and V2 charging and pose at the recorded starter dock in Gazebo. Separate V2 lawn tests check three passes in the fast simulator and four in Gazebo. Their plots and reports go to `lawn-tests/<backend>/ros1-starter/driven`. Both firmware profiles run full Gazebo round trips on the compact synthetic yard. [Full starter garden plan](docs/ros1-starter-plan.png) · [Measured Gazebo passes](docs/ros1-starter-gazebo.png) · [Measured fast-simulator passes](docs/ros1-starter-drive.png)
+CI also verifies V1 and V2 charging and pose at the recorded starter dock in Gazebo. Separate V2 lawn tests check three passes in the fast simulator and four in Gazebo. Their plots and reports go to `lawn-tests/<backend>/starter-garden/driven`. Both firmware profiles run full Gazebo round trips on the compact synthetic yard. [Full starter garden plan](docs/starter-garden-plan.png) · [Measured Gazebo passes](docs/starter-garden-gazebo.png) · [Measured fast-simulator passes](docs/starter-garden-drive.png)
 
 ### Regenerate a recorded path plot
 
@@ -174,35 +176,46 @@ ros2 launch openmower_bringup replay.launch.py bag:=/path/to/recordings/SESSION/
 
 Each launch writes a private session under `data_dir/recordings`. Set `recording.directory` to an absolute path for another disk. The file limit applies per recorder within a session. Previous sessions remain available for archiving. The player publishes sensors, the saved map and state under `/replay/`. Its RViz preset uses those same names. Headless playback works with `rviz:=false`.
 
-The importer reads `OM_ENABLE_RECORDING`, `OM_ENABLE_RECORDING_ALL`, `RECORDINGS_PATH`, `OM_SNAPSHOT_DURATION` and `OM_SNAPSHOT_MEMORY_PER_TOPIC`. ROS 2 uses an aggregate snapshot cache. The old per-topic MiB value becomes the initial total MiB limit. Set `snapshot_cache_mib` to the memory budget appropriate for the mower.
+## Configure a mower and make a backup
 
-## Import settings and make a backup
-
-Use one `mower_params.yaml` for the mower. `hardware` selects the generation, model, calibrated geometry and commissioning state. `parameters` preserves the old names and vendor fields. `nodes` holds explicit ROS 2 overrides. The importer takes a directory containing the existing YAML. For older shell installations, supply a file of resolved literal assignments with `--shell`. Keep configuration and job data in separate directories.
+Use one private `mower_params.yaml` with `schema_version: 3`. Generate it in a writable installation directory in a sourced workspace. Choose `--hardware v1` for the standalone serial bridge or `--hardware v2` for a native xbot board. Both templates start uncommissioned with blade authorization and sharing disabled.
 
 ```sh
-ros2 run openmower_bringup mower_config import /old/config /new/config/mower_params.yaml \
-  --model YardForce500 --hardware v1 --esc xesc_mini
-ros2 run openmower_bringup mower_config check /new/config/mower_params.yaml
-# Run import-data on a copy of the old data volume.
-ros2 run openmower_bringup mower_config import-data /new/data
-ros2 run openmower_bringup mower_config backup /new/config /new/data /backups/mower-1.zip
+ros2 run openmower_bringup mower_config init /etc/openmower/mower_params.yaml --hardware v2 --model YardForce500
+ros2 run openmower_bringup mower_config check /etc/openmower/mower_params.yaml
+```
+
+The model names your installation. It never selects actuator calibration or button wiring automatically. See the [V1](src/openmower_bringup/config/hardware-v1.yaml), [V2](src/openmower_bringup/config/hardware-v2.yaml) and [simulation](src/openmower_bringup/config/simulation.yaml) examples. Older schemas are rejected. Enter the reviewed values into a fresh file. There is no import command.
+
+| YAML section | Contents |
+| --- | --- |
+| `hardware` | Profile, model, commissioning, footprint, blade authorization, gamepad, V1 bridge or V2 board address and input profile |
+| `firmware` | Xbot bind address, board variant and service settings for wheels, positioning, power, sound and IMU |
+| `nodes` | Node parameters, including `mission` for mowing rules, `mower_comms` for calibrated speeds and `coverage` for the planner |
+| `telemetry` and `recording` | Independent sharing and local recording policies |
+
+For a V2 panel, compare the actual stop, lift and button wiring with the [input layouts](src/openmower_bringup/config/inputs). Set `hardware.input_profile` to the matching filename without `.json`. For a custom layout, set `nodes.mower_comms.input_config_file` to a JSON file beside the installation YAML and leave `input_profile` empty. Review the [input format](src/mower_comms/README.md#v2-input-layouts). On V1, supply the serial devices and ESC settings in `hardware.bridge`, including the actual `blade.has_motor_temp` capability before authorizing mowing.
+
+Use `nodes.mission.mode` to select `manual`, `semi_auto` or `auto`. Set `nodes.mission.cut_width` and `nodes.mission.mowing_distance` in meters. The owner console saves mission changes in this same section.
+
+Stop the application before a backup. Keep configuration and job data in separate directories. The archive includes private credentials, the map and mission data. Restore it to a new directory and inspect it before use.
+
+```sh
+ros2 run openmower_bringup mower_config backup /etc/openmower /var/lib/openmower/data /backups/mower-1.zip
 ros2 run openmower_bringup mower_config restore /backups/mower-1.zip /restored/mower-1
 ```
 
-Stop the application for a consistent private backup. Archives include credentials and map data. Restore into a new directory. Map JSON, the original bags and custom keys are preserved. An interrupted ROS 1 job retains its original progress for inspection and requires `RestartArea` or `DiscardJob`. V1 relative positioning using RELPOSNED was retired. For V1 absolute positioning select a receiver with fixed RTK and usable uncertainty information.
-
-The physical emergency store defaults to `/var/lib/openmower/safety` and is shared across restores on the same mower. Its directory must be writable by the supervised comms process. A system service can set `OPENMOWER_SAFETY_DIR` to a separate durable path outside the data volume. Keep the hardware inhibited through a host replacement or rollback. The ROS 1 software can request an emergency reset at startup. Restore its original volume with the independent inhibit in place and verify stopped hardware and released serial claims before handoff.
+The physical emergency store defaults to `/var/lib/openmower/safety`. The comms process needs write access to this persistent directory. If you set `OPENMOWER_SAFETY_DIR`, keep it outside both backup trees. Restoring settings and jobs leaves the emergency latch intact.
 
 ## Hardware and interchangeable modules
 
-Imported hardware starts uncommissioned. Measure the chassis polygon in meters around `base_link`, wheel separation, encoder ticks per meter, and linear and angular speed at full duty. Set `hardware.footprint`, the `nodes.mower_comms` calibration values and the actual V2 firmware address in `hardware.peer_ip`. Preserve the board's `ll.board` variant. Use an independent stop and blade-off commissioning to verify direction, stopping distance and clearance before enabling mowing on a physical profile. A saved map that cannot accommodate the measured mower remains available for blade-off preview.
+Keep the mower uncommissioned while setting up its hardware. Measure the chassis polygon in meters around `base_link`, wheel separation, encoder ticks per meter, and linear and angular speed at full duty. Set `hardware.footprint`, the `nodes.mower_comms` calibration values and the actual V2 firmware address in `hardware.peer_ip`. Set `firmware.board` to the installed board variant. Use an independent stop and blade-off commissioning to verify direction, stopping distance and clearance before enabling mowing on a physical profile. A saved map that cannot accommodate the measured mower remains available for blade-off preview.
 
 With a single antenna, a stationary V1 or V2 mower can have a fixed RTK position before it knows which way it faces. An aligned charging dock can establish heading. During straight travel, localization can also use measured GNSS displacement and signed wheel motion. A UBX receiver can supply course and its accuracy. Once heading is established, the mower tracks turns while the calibrated wheel encoders and gyro agree within the estimator's uncertainty limit. If `openmower doctor` reports `HEADING_UNCONFIRMED`, check dock alignment, GNSS reception, wheel calibration and gyro feedback. On V1 NMEA receivers, enable GGA for position and GST for measured uncertainty.
 
 `HEADING_MOTION_STALE` means a gap in rotation feedback interrupted heading tracking. Compare timestamps on `/hardware/twist`, `/hardware/imu` and `/localization/pose` in the recording. `HEADING_CONFIDENCE_EXHAUSTED` means heading uncertainty reached the permitted limit. A fixed RTK position alone cannot restore heading while parked. Use the approved dock alignment or heading calibration for the mower.
 
-Select `UBX` or `NMEA` with `parameters.ll.services.gps.protocol` in the central YAML. The V1 bridge reads the receiver's serial data directly. On V2 the board decodes the sentences and reports each current observation over xbot. Holding the same coordinates while parked is normal. If an older V2 board keeps reporting RTK fixed after the receiver has lost its fix, check the installed firmware revision and the upstream report. That board behavior makes a repeated old observation indistinguishable from a genuine stationary fix on the host. [V2 firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96)
+Select `UBX` or `NMEA` with `firmware.services.gps.protocol` in the central YAML. The V1 bridge reads the receiver's serial data directly. On V2 the board decodes the sentences and reports each current observation over xbot. Holding the same coordinates while parked is normal. If an older V2 board keeps reporting RTK fixed after the receiver has lost its fix, check the installed firmware revision and the upstream report. That board behavior makes a repeated old observation indistinguishable from a genuine stationary fix on the host. [V2 firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96)
 
 The xbot reference estimator is the default. CI also runs `robot_localization` on the same synthetic sensor stream. Its comparison with the reference is saved in `artifacts/localization/errors.json`.
 
@@ -210,8 +223,8 @@ The xbot reference estimator is the default. CI also runs `robot_localization` o
 |---|---|
 | `mower_comms` | One xbot client process with an internal ROS node per service. V2 uses native firmware and supports [sound synchronization](src/openmower_bringup/SOUNDS.md). V1 uses the separately built [C++ bridge](../native/README.md). |
 | `openmower_mission` | The [YASMIN statechart](src/openmower_mission/graph/mission_v1.xml), [commands and behavior guide](src/openmower_mission/README.md), state query and transition history. |
-| `openmower_map` | Editable and versioned polygon map, dock selection, legacy import and derived occupancy grid. The first stored dock is the default until selected otherwise. |
-| `openmower_coverage` | Select `nodes.coverage.provider_action`. Slic3r is the default. The [Fields2Cover 2.1.1 provider](src/openmower_navigation/README.md) supports straight swaths. `coverage/providers/example` is a working independent planner with `outline_count: 0`. Community planners can implement `LegacyPlanPath` through the ROS 2 adapter. |
+| `openmower_map` | Editable and versioned polygon map, dock selection and derived occupancy grid. The first stored dock is the default until selected otherwise. |
+| `openmower_coverage` | Select `nodes.coverage.provider_action`. Slic3r is the default. The [Fields2Cover 2.1.1 provider](src/openmower_navigation/README.md) supports straight swaths. `coverage/providers/example` is a working independent planner with `outline_count: 0`. Community planners implement the `openmower_interfaces/action/PlanCoverage` action. |
 | `openmower_navigation`, `openmower_perimeter` | [Nav2 transit, cut and dock controllers](src/openmower_navigation/README.md). A deployed wire receiver can provide `/mower/perimeter` and `/mower_service/perimeter_listen`. |
 | `openmower_teleop` | [USB controller setup, recording buttons and remote handoff](src/openmower_teleop/README.md). Xbox, PS3, Shield, Steam and Switch Pro presets use the same manual motion guard. |
 | `openmower_localization`, `openmower_ntrip` | Wheel/IMU/GNSS reference estimation, map coordinates, actual observation freshness, heading confidence and NTRIP corrections. |
@@ -223,10 +236,10 @@ The xbot reference estimator is the default. CI also runs `robot_localization` o
 Start with `openmower doctor`. It reads local observations, explains the cause and suggests the next physical or software check. It also works when ROS or MQTT has stopped. Supply the same paths used at launch. On V1 the native bridge emits bounded local health records even when ROS cannot reach the board.
 
 ```sh
-openmower --config /new/config/mower_params.yaml --data-dir /new/data doctor
-openmower --config /new/config/mower_params.yaml --data-dir /new/data support
-openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry get
-openmower --config /new/config/mower_params.yaml --data-dir /new/data telemetry preview FULL
+openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmower/data doctor
+openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmower/data support
+openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmower/data telemetry get
+openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmower/data telemetry preview FULL
 ```
 
 The local owner console offers settings Apply, Save, and a preview of each telemetry level. Enable the owner RPC and its MQTT ACL, then open the console on the mower's loopback interface or through an SSH port forward. The operator guide includes the broker settings and sign-in instructions. [Owner console](src/openmower_gateway/README.md)

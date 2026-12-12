@@ -33,8 +33,8 @@ GPS_TYPES = {
 }
 
 
-def write_legacy_sim_clock_bag(path):
-    """Write an older simulation bag with wall receipt and simulation header stamps."""
+def write_recorded_sim_clock_bag(path):
+    """Write a ROS 2 simulation bag with wall receipt and simulation header stamps."""
     messages = {
         "/clock": Clock(),
         "/tf": TFMessage(transforms=[TransformStamped(child_frame_id="base_link")]),
@@ -174,9 +174,9 @@ def main():
                 stamps.intersection_update((msg.header.stamp.sec, msg.header.stamp.nanosec) for msg in messages)
             return len(clocks) >= 3 and stamps
 
-        legacy_bag = work / "legacy-sim-clock"
-        write_legacy_sim_clock_bag(legacy_bag)
-        player = replay("play-recorded-clock", legacy_bag)
+        recorded_clock_bag = work / "recorded-sim-clock"
+        write_recorded_sim_clock_bag(recorded_clock_bag)
+        player = replay("play-recorded-clock", recorded_clock_bag)
         try:
             wait(have_matching_clock_and_observations, "No common recorded clock, transform and GNSS stamp", player)
             assert all(15 <= msg.clock.sec <= 18 for msg in clocks), clocks

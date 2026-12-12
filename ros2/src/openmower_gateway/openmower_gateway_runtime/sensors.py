@@ -3,7 +3,7 @@
 import math
 import re
 
-from .wire import decode, legacy_flag_rows
+from .wire import decode
 
 STOCK = {
     'om_v_charge': ('V Charge', 'V', 'VOLTAGE'),
@@ -137,8 +137,6 @@ class Sensors:
         available.update(custom)
         infos = [{**entry, 'available': name in available} for name, entry in catalogue.items()]
         self.gateway.publish_json('sensor_infos/json', infos, retained=True)
-        self.gateway.legacy_bson('sensor_infos', legacy_flag_rows(
-            infos, 'has_min_max', 'has_critical_low', 'has_critical_high', 'available'), retained=True)
         for name in catalogue.keys() | self.available:
             self.gateway.publish(f'sensors/{name}/availability', 'online' if name in available else 'offline',
                                  retained=True)
@@ -146,7 +144,6 @@ class Sensors:
         for name in available:
             msg, value = custom[name] if name in custom else (None, readings[name])
             self.gateway.publish(f'sensors/{name}/data', str(value))
-            self.gateway.legacy_bson(f'sensors/{name}', value)
             if pose and finite_number(value):
                 if msg is not None:
                     stamp = self.gateway.stamp_ns(msg)

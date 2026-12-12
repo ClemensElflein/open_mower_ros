@@ -7,7 +7,7 @@ from openmower_diagnostics.privacy import Privacy
 from rcl_interfaces.srv import GetParameters, ListParameters, SetParametersAtomically
 from rclpy.parameter import Parameter, parameter_value_to_python
 
-from .settings import FIELDS, PREFIX, Settings
+from .settings import FIELDS, Settings
 from .wire import RpcError
 
 OWNER_METHODS = frozenset({
@@ -43,7 +43,7 @@ class OwnerConfig:
         live_known = self.live is not None
         differences = ({name: value for name, value in self.live.items() if value != result['values'].get(name)}
                        if live_known else {})
-        updates = {name: value for name, value in differences.items() if FIELDS[name.removeprefix(PREFIX)].live}
+        updates = {name: value for name, value in differences.items() if FIELDS[name].live}
         fields = result.get('fields')
         if fields is not None:
             fields = {name: (field if name in (self.live or {}) or field['apply_mode'] == 'restart' else {
@@ -53,7 +53,7 @@ class OwnerConfig:
             result = {**result, 'fields': fields}
         restart = bool(differences) if live_known else None
         return {**result, 'effective_values': self.live, 'session_overrides': updates,
-                'requires_restart': restart, 'restart_required': restart}
+                'requires_restart': restart}
 
     def describe_settings(self):
         if self.settings is None:
@@ -139,7 +139,7 @@ class OwnerConfig:
                 update(None)
                 return
             names = set(reply.result.names)
-            fields = [(PREFIX + key, field) for key, field in FIELDS.items() if field.ros_name in names]
+            fields = [name for name in FIELDS if name in names]
             if not fields:
                 update(None)
                 return
@@ -147,14 +147,14 @@ class OwnerConfig:
             def received(reply, error):
                 values = {}
                 if error is None:
-                    for (key, field), value in zip(fields, reply.values):
+                    for name, value in zip(fields, reply.values):
                         try:
-                            values[key] = field.validate(parameter_value_to_python(value))
+                            values[name] = FIELDS[name].validate(parameter_value_to_python(value))
                         except ValueError:
                             continue
                 update(values or None)
 
-            request = GetParameters.Request(names=[field.ros_name for _, field in fields])
+            request = GetParameters.Request(names=fields)
             self.gateway.rpc.call(self.get_parameters, request, received)
 
         self.gateway.rpc.call(self.list_parameters, ListParameters.Request(depth=1), listed)
@@ -173,8 +173,7 @@ class OwnerConfig:
             return
         self.applying = True
         self.epoch += 1
-        values = [Parameter(FIELDS[full.removeprefix(PREFIX)].ros_name, value=value).to_parameter_msg()
-                  for full, value in edits.items()]
+        values = [Parameter(name, value=value).to_parameter_msg() for name, value in edits.items()]
 
         def done(reply, error):
             self.applying = False

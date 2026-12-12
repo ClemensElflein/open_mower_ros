@@ -196,8 +196,8 @@ class Privacy:
             raise ValueError('Choose NONE, LOW or FULL')
         with self.lock():
             _, config = read_config(self.config)
-            if type(config.get('schema_version')) is not int or config['schema_version'] != 2:
-                raise ValueError('Expected configuration schema_version 2')
+            if type(config.get('schema_version')) is not int or config['schema_version'] != 3:
+                raise ValueError('Expected configuration schema_version 3')
             existing, identity = self._settings()
             profile = self._profile(level)
             if existing == level and level != 'NONE' and self._grant(level)[0] and confirmation is None:

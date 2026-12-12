@@ -20,7 +20,7 @@ case "$1" in
             start_args+=(--use-fixture-start)
         fi
         exec python ../src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
-            --map ../test/maps/ros1-starter/map.json --artifacts "$PWD/artifacts/$1" "${start_args[@]}"
+            --map ../test/maps/starter-garden/map.json --artifacts "$PWD/artifacts/$1" "${start_args[@]}"
         ;;
     sim)
         exec ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=true \

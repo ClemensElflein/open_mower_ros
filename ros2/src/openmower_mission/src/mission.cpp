@@ -135,19 +135,20 @@ std::string_view rejection(State state, Command command, const Conditions& c) {
       if (state != State::Recording) return "NOT_RECORDING";
       if (command == Command::Sample) {
         if (!c.position_ready) return "POSITION_NOT_READY";
-        if (c.legacy_recording && (!c.recording_collecting || c.recording_automatic))
+        if (c.recording_polygon && (!c.recording_collecting || c.recording_automatic))
           return "MANUAL_COLLECTION_INACTIVE";
       }
       if (command == Command::BeginPolygon && (!c.recording_polygon || c.recording_collecting))
         return "POLYGON_ALREADY_ACTIVE_OR_DOCK_RECORDING";
-      if (command == Command::FinishPolygon && !c.recording_collecting) return "POLYGON_COLLECTION_INACTIVE";
+      if (command == Command::FinishPolygon && (!c.recording_polygon || !c.recording_collecting))
+        return "POLYGON_COLLECTION_INACTIVE";
       if (command == Command::EnableAutomaticCollection &&
           (!c.recording_polygon || !c.recording_collecting || c.recording_automatic))
         return "AUTOMATIC_COLLECTION_UNAVAILABLE";
       if (command == Command::DisableAutomaticCollection &&
           (!c.recording_polygon || !c.recording_collecting || !c.recording_automatic))
         return "AUTOMATIC_COLLECTION_INACTIVE";
-      if (command == Command::SaveRecording && c.legacy_recording && c.recording_polygon && !c.recording_polygon_ready)
+      if (command == Command::SaveRecording && c.recording_polygon && !c.recording_polygon_ready)
         return "NO_RECORDED_BOUNDARY";
       return "";
     case Command::SkipSegment:

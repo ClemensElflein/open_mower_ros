@@ -152,7 +152,7 @@ class MissionNode final : public rclcpp::Node {
     bool automatic{true};
     bool collecting{false};
     bool neutral_seen{false};
-    bool legacy{false};
+    bool has_closed_polygon{false};
   };
 
   void tick();
@@ -206,7 +206,7 @@ class MissionNode final : public rclcpp::Node {
   void finish_recording_part();
   void toggle_recording();
   void sample_dock();
-  void reset_recording_draft(bool preserve_collection_mode);
+  void reset_recording_draft();
   void save_recording(const std::string& kind, bool keep_recording = false);
   void commit_map(std::string revision, std::string data, bool clearing, bool keep_recording = false);
   void reset_plan(Checkpoint& checkpoint);

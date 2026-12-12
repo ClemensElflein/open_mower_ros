@@ -97,10 +97,8 @@ def positive(value):
 
 
 def configured_dimensions(config):
-    logic = config.get("parameters", {}).get("mower_logic", {})
-    overrides = config.get("nodes", {}).get("mission", {})
-    return (positive(overrides.get("cut_width", logic.get("tool_width"))),
-            positive(overrides.get("blade_confirmed_rpm", logic.get("mower_spinup_rpm"))))
+    mission = config.get("nodes", {}).get("mission", {})
+    return positive(mission.get("cut_width")), positive(mission.get("blade_confirmed_rpm"))
 
 
 def valid_bounds(bounds):

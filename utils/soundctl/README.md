@@ -31,11 +31,11 @@ engines (the engine is chosen per language file). Resolution order, first hit
 wins, per engine:
 
 ```
---api-key > --api-key-file > $ELEVENLABS_API_KEY > /data/sounds/.elevenlabs.key
-                            $CARTESIA_API_KEY   > /data/sounds/.cartesia.key
+--api-key > --api-key-file > $ELEVENLABS_API_KEY > /var/lib/openmower/data/sounds/.elevenlabs.key
+                            $CARTESIA_API_KEY   > /var/lib/openmower/data/sounds/.cartesia.key
 ```
 
-On the mower the key belongs in `/data/sounds/.elevenlabs.key` (mode 600): that
+On the mower the key belongs in `/var/lib/openmower/data/sounds/.elevenlabs.key` (mode 600): that
 directory is the writable overlay, it is mounted by everyone who customises
 sounds anyway, and it is never uploaded (`sync` only sends the files named in
 `sounds_*.yaml`) nor deleted (`cleanup` compares the low level's listing against
@@ -80,29 +80,29 @@ argument.
 
 ### Check and render the definitions
 
-Outside the image the YAML's absolute `/opt/open_mower_ros/...` paths do not
+Outside the image the YAML's absolute `/opt/openmower/install/...` paths do not
 exist, so pass `--sound-ids` and `--sound-path` (paths are relative to
 `utils/soundctl`):
 
 ```bash
 # paths, 16 kHz mono, tts texts; an unrendered `tts:` sound counts as `pending`
 go run ./cmd/soundctl validate --sound-ids ../../services/sound_service.json \
-  --sound-path ../../sounds --config ../../src/open_mower/params/sounds_en.yaml --check-mp3
+  --sound-path ../../sounds --config ../../ros2/src/openmower_bringup/config/sounds/sounds_en.yaml --check-mp3
 
 # render into a scratch dir; --check only reports missing/stale (exit 1 if any)
 go run ./cmd/soundctl tts --sound-ids ../../services/sound_service.json \
-  --sound-path ../../sounds --config ../../src/open_mower/params/sounds_en.yaml --sounds-dir /tmp/sounds
+  --sound-path ../../sounds --config ../../ros2/src/openmower_bringup/config/sounds/sounds_en.yaml --sounds-dir /tmp/sounds
 go run ./cmd/soundctl tts --sound-ids ../../services/sound_service.json \
-  --sound-path ../../sounds --config ../../src/open_mower/params/sounds_en.yaml --sounds-dir /tmp/sounds --check
+  --sound-path ../../sounds --config ../../ros2/src/openmower_bringup/config/sounds/sounds_en.yaml --sounds-dir /tmp/sounds --check
 
 # the registry tag of this definition's render stand: "<language>-<hash>", where the hash
 # covers every render job (file name, text, engine, voice, settings, bitrate). It needs no
 # key, no ffmpeg and no overlay - only the YAML is read.
-go run ./cmd/soundctl tts --config ../../src/open_mower/params/sounds_en.yaml --print-store-key
+go run ./cmd/soundctl tts --config ../../ros2/src/openmower_bringup/config/sounds/sounds_en.yaml --print-store-key
 # en-fbcec9dabc7b
 
 # every language into the build context, exactly like CI
-for cfg in ../../src/open_mower/params/sounds_*.yaml; do
+for cfg in ../../ros2/src/openmower_bringup/config/sounds/sounds_*.yaml; do
   go run ./cmd/soundctl tts \
     --config "${cfg}" \
     --sound-ids ../../services/sound_service.json \
@@ -226,18 +226,20 @@ go test ./...          # no robot, no network, no ffmpeg needed
 go vet ./... && staticcheck ./...
 ```
 
-The binary is CGO-free (`CGO_ENABLED=0`) so it runs in the focal-based image;
+The binary is CGO-free (`CGO_ENABLED=0`) so it runs in the ROS 2 runtime image;
 that also means no glibc version of the build host leaks in.
 
 ## Runtime notes
 
 - `--sound-path` overrides the YAML's `sound_path` for host runs from a checkout
   (the YAMLs carry the absolute image path).
-- The writable overlay is `/data/sounds` (`$OPENMOWER_SOUNDS_DIR`, `--sounds-dir`):
-  renders and customised files go there and win over the shipped ones. On a stock
-  robot this directory is *not* mounted, i.e. it lives in the container and is
-  empty after the next restart — fine for the shipped sounds (they are read from
-  the image), relevant only for customisations (see `sounds/README.md`).
+- The packaged default overlay is `/var/lib/openmower/data/sounds`, under
+  the data volume. Set `OPENMOWER_SOUNDS_DIR` or `--sounds-dir` for manual
+  commands with a different overlay. Bringup passes the overlay for the
+  active installation automatically.
+- The ROS 2 supervisor syncs available clips at startup. Run `soundctl tts`
+  separately on a machine with ffmpeg and the engine's API key to render
+  announcements.
 - File resolution order: `<overlay>/<lang>`, `<sound_path>/<lang>`, `<overlay>`,
   `<sound_path>`. A *render* - a variant with a `tts:` text - is resolved by
   `Layout.FindRender`: the first copy whose sidecar still matches the YAML wins, so
@@ -247,17 +249,13 @@ that also means no glibc version of the build host leaks in.
   render, has no sidecar, and is uploaded as-is.
 - Log format: `--log-time=false` drops the CLI's own date/time and
   `--log-prefix '[soundctl] '` prefixes every line — log lines *and* the progress
-  lines a command prints itself. `sound_sync` uses both, because the ROS log already
-  stamps each line: `[soundctl sync] INFO uploading file=de_x.mp3`. A manual run
-  keeps the timestamp and no prefix.
+  lines a command prints itself. The ROS 2 supervisor uses
+  `--log-time=false` and captures the command's output.
 - Colour: `validate`, `tts --check`, `discover` and the error line colour their
   status markers **only when stdout/stderr is a terminal** (`golang.org/x/term`) and
   neither `--no-color`, `$NO_COLOR` nor `TERM=dumb` says otherwise. That is what
-  keeps the ROS log clean: `sound_sync` reads the CLI through `popen()`, i.e. a
-  pipe, and a redirected log is a pipe too — so no escape sequence ever reaches a
-  log file. The level token of a log line is coloured at the writer of the `log`
-  package, so the line format itself is unchanged. `sound_sync` passes
-  `--no-color` on top, so even a hand-run binary cannot colour its output.
+  keeps redirected logs readable. The ROS 2 supervisor passes `--no-color`
+  when syncing.
 - An xbot service advertises every 1 s only while unclaimed and younger than
   60 s, afterwards every 10 s — hence `sync --wait` defaults to 30 s and the
   discovery errors list what was actually advertised.

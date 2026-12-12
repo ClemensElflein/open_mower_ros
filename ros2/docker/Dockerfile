@@ -14,9 +14,6 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ros-lyrical-diagnostic-aggregator python3-cryptography \
-    && python3 -m venv --system-site-packages /opt/openmower/importer \
-    && /opt/openmower/importer/bin/pip install --no-cache-dir 'rosbags==0.11.11' \
-    && python3 -c "import site, pathlib; p=pathlib.Path(site.getsitepackages()[0]); p.mkdir(parents=True,exist_ok=True); p.joinpath('openmower-importer.pth').write_text(str(next(pathlib.Path('/opt/openmower/importer/lib').glob('python*/site-packages')))+'\n')" \
     && rm -rf /var/lib/apt/lists/*
 ENV PIP_FIND_LINKS=/opt/openmower/wheels PIP_NO_INDEX=1
 
@@ -37,7 +34,7 @@ RUN go mod download
 COPY utils/soundctl/ ./
 COPY services/sound_service.json /workspace/services/sound_service.json
 COPY sounds/ /workspace/sounds/
-COPY src/open_mower/params/sounds_*.yaml /workspace/src/open_mower/params/
+COPY ros2/src/openmower_bringup/config/sounds/sounds_*.yaml /workspace/ros2/src/openmower_bringup/config/sounds/
 RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /out/soundctl ./cmd/soundctl
 
 FROM ros-runtime

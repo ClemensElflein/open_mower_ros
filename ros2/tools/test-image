@@ -20,14 +20,25 @@ docker exec -i "$container" mower-entrypoint python3 - <<'PY'
 import os
 import time
 from pathlib import Path
-from rosbags.highlevel import AnyReader
-from ament_index_python.packages import get_package_prefix
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from openmower_bringup.configuration import input_configuration, read_yaml, validate
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, MissionState
 
 assert os.geteuid() != 0
 assert os.access(Path(get_package_prefix("openmower_bringup")) / "bin/openmower-v1-bridge", os.X_OK)
+stock = Path(get_package_share_directory("openmower_bringup")) / "config"
+for generation in ("v1", "v2"):
+    source = stock / f"hardware-{generation}.yaml"
+    config = validate(read_yaml(source))
+    assert config["hardware"]["profile"] == generation
+    assert not config["hardware"]["commissioned"] and not config["hardware"]["enable_blade"]
+    if generation == "v2":
+        config["hardware"]["input_profile"] = "YardForce500"
+        assert Path(input_configuration(config, source)).is_file()
+assert (stock / "sounds/sounds_en.yaml").is_file()
+assert (stock / "starter-garden-map.json").is_file()
 rclpy.init()
 node = rclpy.create_node("installed_image_check")
 samples = {}

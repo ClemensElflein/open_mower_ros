@@ -1,6 +1,5 @@
-"""Broker and legacy socket I/O. ROS callbacks consume a bounded ingress queue."""
+"""MQTT broker I/O. ROS callbacks consume a bounded ingress queue."""
 
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -10,7 +9,7 @@ from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
 from paho.mqtt.subscribeoptions import SubscribeOptions
 
-from .wire import MAX_PACKET
+from .wire import MAX_PACKET, TELEOP_MAX_PACKET
 
 
 @dataclass(frozen=True)
@@ -39,7 +38,7 @@ class Broker:
         self.connected = False
         self.large_reply = None
         self.topics = {self.prefix + topic: topic for topic in (
-            'action', '/action', 'teleop', '/teleop', 'rpc/request',
+            'action', 'teleop', 'rpc/request',
         )}
         if self.owner_enabled:
             self.topics[self.prefix + 'owner/rpc/request'] = 'owner/rpc/request'
@@ -98,7 +97,10 @@ class Broker:
 
     def _message(self, _client, _userdata, message):
         topic = self.topics.get(message.topic)
-        limit = MAX_PACKET if topic in ('rpc/request', 'owner/rpc/request') else 128
+        if topic == 'teleop':
+            limit = TELEOP_MAX_PACKET
+        else:
+            limit = MAX_PACKET if topic in ('rpc/request', 'owner/rpc/request') else 128
         if topic is not None and len(message.payload) <= limit:
             self.ingress(Packet(self, self.generation, topic, message.payload, time.monotonic(),
                                 message.retain, message.dup))
@@ -133,46 +135,3 @@ class Broker:
                 pass
         self.client.disconnect()
         self.client.loop_stop()
-
-
-class SocketPeer:
-    connected = True
-
-    def valid(self, _generation):
-        return self.connected
-
-
-class RemoteSocket:
-    """Optional legacy WebSocket listener carrying binary BSON velocity frames."""
-
-    def __init__(self, host, port, ingress):
-        from websockets.sync.server import serve
-
-        self.ingress = ingress
-        self.stop = threading.Event()
-        self.server = serve(self._handle, host, port, max_size=64, max_queue=1,
-                            open_timeout=2, close_timeout=0.25, compression=None)
-        self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.worker.start()
-
-    def _handle(self, websocket):
-        from websockets.exceptions import ConnectionClosed
-
-        peer = SocketPeer()
-        try:
-            while not self.stop.is_set():
-                try:
-                    payload = websocket.recv(timeout=0.2)
-                except TimeoutError:
-                    continue
-                if isinstance(payload, bytes):
-                    self.ingress(Packet(peer, 0, 'teleop', payload, time.monotonic()))
-        except ConnectionClosed:
-            pass
-        finally:
-            peer.connected = False
-
-    def close(self):
-        self.stop.set()
-        self.server.shutdown()
-        self.worker.join(timeout=1)

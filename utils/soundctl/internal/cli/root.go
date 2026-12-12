@@ -11,16 +11,14 @@ import (
 )
 
 const (
-	// Container paths inside the open_mower_ros image. Both can be overridden with
-	// --config / --sound-ids when running soundctl outside the container.
-	defaultConfigPath   = "/opt/open_mower_ros/src/open_mower/params/sounds_en.yaml"
-	defaultSoundIDsPath = "/opt/open_mower_ros/services/sound_service.json"
+	// The production image copies the isolated ROS 2 package here.
+	defaultSharePath    = "/opt/openmower/install/openmower_bringup/share/openmower_bringup"
+	defaultConfigPath   = defaultSharePath + "/config/sounds/sounds_en.yaml"
+	defaultSoundIDsPath = defaultSharePath + "/firmware/sound_service.json"
 )
 
 // version is what `soundctl version` prints and what `soundctl tts` writes into
-// the sidecar's "generator" field. The image build injects the OpenMower version
-// with -ldflags "-X .../internal/cli.version=…" (see docker/Dockerfile), so a
-// render on the mower can be traced back to an image.
+// the sidecar's "generator" field.
 var version = "dev"
 
 // Execute runs the root command.

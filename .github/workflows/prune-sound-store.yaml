@@ -85,7 +85,7 @@ jobs:
           # are that ref's, and protecting their keys would say nothing about main's.
           if [ -z "$(sh .github/scripts/sound-store.sh owner)" ]; then
             for lang in ${langs}; do
-              key=$("${RUNNER_TEMP}/soundctl" tts --config "src/open_mower/params/sounds_${lang}.yaml" --print-store-key)
+              key=$("${RUNNER_TEMP}/soundctl" tts --config "ros2/src/openmower_bringup/config/sounds/sounds_${lang}.yaml" --print-store-key)
               keep="${keep}${key} "
             done
           else

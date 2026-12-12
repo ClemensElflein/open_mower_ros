@@ -9,7 +9,7 @@ from openmower_bringup.sound_sync import SoundSupervisor, sound_parameters, sync
 
 
 def config(profile="v2", **settings):
-    return {"hardware": {"profile": profile}, "parameters": {"ll": {"services": {"sound": settings}}}}
+    return {"hardware": {"profile": profile}, "firmware": {"services": {"sound": settings}}}
 
 
 def parameters(tmp, cfg, profile="v2", peer="192.0.2.2"):
@@ -23,7 +23,7 @@ def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
     settings = parameters(tmp_path, config(enabled=True, language="de", volume=0))
     command = sync_command(settings)
     assert command[4:6] == ["soundctl", "sync"]
-    assert command[command.index("--config") + 1].endswith("/legacy/params/sounds_de.yaml")
+    assert command[command.index("--config") + 1].endswith("/config/sounds/sounds_de.yaml")
     assert command[command.index("--sound-ids") + 1].endswith("/firmware/sound_service.json")
     assert command[command.index("--sound-path") + 1] == str(tmp_path / "share/sounds")
     assert command[command.index("--sounds-dir") + 1] == str(tmp_path / "data/sounds")
@@ -31,16 +31,16 @@ def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
     assert command[-2:] == ["--volume", "0"]
 
 
-def test_resolves_legacy_and_custom_config_paths(tmp_path):
-    legacy = parameters(tmp_path, config(enabled=True,
-                        config_file="/opt/open_mower_ros/src/open_mower/params/sounds_fi.yaml"))
-    assert legacy["definition"] == str(tmp_path / "share/legacy/params/sounds_fi.yaml")
+def test_resolves_custom_config_paths(tmp_path):
+    absolute = parameters(tmp_path, config(enabled=True,
+                          config_file="/mnt/mower-config/sounds_fi.yaml"))
+    assert absolute["definition"] == "/mnt/mower-config/sounds_fi.yaml"
     custom = parameters(tmp_path, config(enabled=True, config_file="my recordings.yaml",
-                        sounds_dir="private recordings", sound_path="/opt/open_mower_ros/sounds"))
+                        sounds_dir="private recordings", sound_path="shared clips"))
     command = sync_command(custom)
     assert command[command.index("--config") + 1] == str(tmp_path / "config/my recordings.yaml")
     assert command[command.index("--sounds-dir") + 1] == str(tmp_path / "config/private recordings")
-    assert command[command.index("--sound-path") + 1] == str(tmp_path / "share/sounds")
+    assert command[command.index("--sound-path") + 1] == str(tmp_path / "config/shared clips")
     assert "--volume" not in command
     with pytest.raises(ValueError):
         parameters(tmp_path, config(enabled=True, language="../outside"))

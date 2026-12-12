@@ -1,15 +1,15 @@
 name: Render sounds
 
-# Reusable: build-image.yaml calls this as its `render` job. It renders the `tts:` variants
-# of every shipped definition and keeps them in ghcr.io/<repo>/tts-sounds, so an unchanged
-# definition costs no TTS request. It has to run inside the calling run: the artifact it
-# produces is run-scoped, and the build jobs order themselves behind it with `needs:`.
+# Render the text variants of the shipped definitions and cache them in the
+# registry so unchanged announcements can be reused. Run this manually to
+# download the sounds artifact, or call it from an authorized release workflow.
 #
 # What the tags mean, the order they are read in and who may write which:
 # sounds/README.md, "Where the renders live". The naming rules (languages, owner tag, tag
 # suffix) are in .github/scripts/sound-store.sh.
 
 on:
+  workflow_dispatch:
   workflow_call:
     secrets:
       ELEVENLABS_API_KEY:
@@ -51,8 +51,7 @@ jobs:
           go-version-file: utils/soundctl/go.mod
           cache-dependency-path: utils/soundctl/go.sum
 
-      # The render encodes the announcements (EBU R128 + MP3) with ffmpeg, which the image
-      # has but the runner does not.
+      # The render uses ffmpeg to normalize and encode the announcements.
       - name: Install ffmpeg
         run: |
           sudo apt-get update -qq
@@ -131,7 +130,7 @@ jobs:
           }
 
           for lang in ${SOUND_LANGUAGES}; do
-            storetag=$("${SOUNDCTL}" tts --config "src/open_mower/params/sounds_${lang}.yaml" --print-store-key)
+            storetag=$("${SOUNDCTL}" tts --config "ros2/src/openmower_bringup/config/sounds/sounds_${lang}.yaml" --print-store-key)
             # The tag names sounds/<lang>.tgz: a definition whose `language:` differs from its
             # file name would store one language under the other's name.
             if [ "${storetag#"${lang}"-}" = "${storetag}" ]; then
@@ -245,7 +244,7 @@ jobs:
           }
 
           for lang in ${SOUND_LANGUAGES}; do
-            cfg="../../src/open_mower/params/sounds_${lang}.yaml"
+            cfg="../../ros2/src/openmower_bringup/config/sounds/sounds_${lang}.yaml"
             read -r state from sha storetag < "${STORE_STATE}/${lang}"
             if [ "${state}" = "unreachable" ]; then
               echo "::error::${lang}: not rendered - the store could not be read (see the restore step), and a render from scratch would pay for every announcement again. Re-run the job."
@@ -305,17 +304,17 @@ jobs:
               continue
             fi
             if ! ( cd utils/soundctl && "${SOUNDCTL}" tts --check \
-                --config "../../src/open_mower/params/sounds_${lang}.yaml" \
+                --config "../../ros2/src/openmower_bringup/config/sounds/sounds_${lang}.yaml" \
                 --sound-ids ../../services/sound_service.json \
                 --sound-path ../../sounds \
                 --sounds-dir ../../sounds ); then
-              echo "::warning::${lang} was not rendered in this run and the stored announcements do not match the definitions - shipping ${lang} without them (the robot renders them with its own key)."
+              echo "::warning::${lang} was not rendered in this run and the stored announcements do not match the definitions - omitting ${lang} from the artifact."
               rm -rf "sounds/${lang}"
             fi
           done
 
-      # The artifact is the hand-over to the build jobs: they all wait for this job and
-      # unpack it into sounds/, so exactly one render per run reaches every image.
+      # Extract this artifact under sounds/ before building an install tree that
+      # should package these announcements.
       - name: Upload the rendered announcements
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -323,15 +322,13 @@ jobs:
           name: sounds
           path: |
             sounds/*/
-          # No renders at all (no key and nothing matching in the store): the artifact is
-          # simply empty and the build jobs tolerate that (the robot renders them itself).
+          # A run without a key or matching stored clips may have no files.
           if-no-files-found: ignore
           retention-days: 3
 
-      # A red step inside a green job is easy to miss, and the PR image is only pushed for a
-      # successful build - so the failure is also stated as a check annotation.
+      # Keep partial results visible with a workflow annotation.
       - name: Report an incomplete render
         if: steps.render.outcome == 'failure'
         run: |
-          echo "::warning title=Announcements not rendered::The render failed (see the step above); the image ships whatever the store had."
-          echo "Some announcements could not be rendered - the image ships what the store had." >> "${GITHUB_STEP_SUMMARY}"
+          echo "::warning title=Announcements not rendered::The artifact contains the available matching clips."
+          echo "Some announcements could not be rendered. The artifact contains the available matching clips." >> "${GITHUB_STEP_SUMMARY}"

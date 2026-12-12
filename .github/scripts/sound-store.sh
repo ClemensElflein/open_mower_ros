@@ -7,7 +7,7 @@
 # ("Where the renders live").
 #
 #   sound-store.sh languages      the shipped languages, space separated: one per
-#                                 src/open_mower/params/sounds_<lang>.yaml
+#                                 ros2/src/openmower_bringup/config/sounds/sounds_<lang>.yaml
 #   sound-store.sh owner          the owner-tag suffix of this run (GITHUB_* env): empty on
 #                                 main, which owns the base tags <lang>; "-<suffix>" for every
 #                                 other ref (a pull request, a branch, a release tag)
@@ -31,8 +31,8 @@ suffix() {
 case "${1:-}" in
   languages)
     langs=""
-    for f in "${root}"/src/open_mower/params/sounds_*.yaml; do
-      [ -e "${f}" ] || { echo "sound-store.sh: no sounds_*.yaml in src/open_mower/params" >&2; exit 1; }
+    for f in "${root}"/ros2/src/openmower_bringup/config/sounds/sounds_*.yaml; do
+      [ -e "${f}" ] || { echo "sound-store.sh: no sounds_*.yaml in ros2/src/openmower_bringup/config/sounds" >&2; exit 1; }
       lang=${f##*/sounds_}
       langs="${langs:+${langs} }${lang%.yaml}"
     done

@@ -23,9 +23,10 @@ interrupted. Inspect the snapshot before issuing a new command.
 | `RestartArea` | Resets the interrupted area's progress. An explicit active area ID can replace an area removed from the map. |
 | `DiscardJob` | Drops the interrupted job. |
 | `AcknowledgeEmergency` | Requires a current, cleared hardware cause and fresh confirmation. Give a separate command to move. |
-| `StartRecording` | `manual` or `automatic`. Automatic mode samples polygon points as the position changes. |
-| `SampleRecording` | Captures a fresh map pose. For a dock, capture the approach first and then the charger pose. |
-| `RecordHole`, `RecordNavigationArea`, `RecordDock` | Finishes the current drawing and opens the specified recording. |
+| `StartRecording` | `paused` (default), `manual` for immediate manual polygon collection, or `automatic` to start sampling as the position changes. |
+| `SampleRecording` | Captures a fresh map pose during manual polygon collection or explicit dock recording. |
+| `RecordHole`, `RecordNavigationArea` | Finishes the current drawing and starts collecting the specified polygon type. |
+| `RecordDock` | `sample` captures the approach on the first call and saves the charging pose on the second. An empty argument opens a dock draft for `SampleRecording` and `SaveRecording`. |
 | `SaveRecording`, `DiscardRecording` | Saves against the original map revision or drops the scratch recording. |
 | `StartManualMowing`, `StopManualMowing` | Enables or stops the blade during recording. Starting needs fresh manual motion input, a usable pose, measured blade feedback and clear interlocks. Neutral or expired input stops the blade and requires a separate start. |
 
@@ -62,8 +63,8 @@ losing contact following a completed dock in the current mission instance.
 `rain_mode` values 0–3 select ignore, return, return until dry, and return
 with automatic resume disarmed. Mode 2 uses `rain_delay_seconds`.
 The final dock/undock path waits until the localization status confirms GNSS
-corrections are gated and odometry is fresh. Recorded station poses preserve
-the legacy `position` and `heading` fields and add `approach_position`.
+corrections are gated and odometry is fresh. Each recorded station stores
+`position`, `heading` and `approach_position`.
 The first listed station remains the default when no station is selected.
 
 The coverage provider is selected through `coverage_action` and must pass
@@ -189,10 +190,9 @@ and footprint collision checking enabled. Rounded outlines preserve their
 source vertices and continue through one tracking action. Progress can cross
 multiple dense vertices when the independent pose proves the crossings in order.
 
-## Legacy mission controls
+## Mission holds and recovery
 
-The mission accepts the ROS 1 mowing hold and position-quality settings as
-runtime parameters. Setting `manual_pause_mowing` holds the current mowing job
+Setting `manual_pause_mowing` holds the current mowing job
 and requests a guarded return to the dock. Releasing it restores eligibility to
 start or resume. An already authorized automatic job still waits for the usual
 charging and start conditions.
@@ -231,12 +231,14 @@ compose `Planning`, `Transit`, `SpinUp`, `Transfer`, `NavigationTest` and
 The mission uses the existing runtime handlers and keeps the original state
 names in the mission status API. The YASMIN viewer shows the custom chart names.
 
-`StartRecording` with argument `legacy` enters recording with collection
-stopped. `BeginPolygon` and `FinishPolygon` control one boundary or exclusion at
-a time. Automatic point collection can be enabled or disabled, and
-`SampleRecording` adds a manual point when automatic collection is off.
+## Recording areas and docks
+
+Start a `paused` session to position the mower before beginning collection.
+`BeginPolygon` and `FinishPolygon` control one boundary or exclusion at a time.
+`EnableAutomaticCollection` and `DisableAutomaticCollection` select how to
+collect points while a polygon is active. `SampleRecording` adds a point during
+manual collection.
 `SaveRecording` with `mow_keep` or `navigation_keep` commits the polygon and
 keeps recording open. `DiscardRecordingDraft` clears the draft while keeping
-recording open. `DiscardRecording` exits. `RecordDock` with argument `legacy`
-samples the approach and charging poses on successive calls. Manual blade
-commands remain subject to fresh drive input and measured blade feedback.
+recording open. `DiscardRecording` exits. Manual blade commands require fresh
+drive input and measured blade feedback.

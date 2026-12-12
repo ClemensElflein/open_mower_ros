@@ -101,15 +101,6 @@ class CoverageServer(Node):
             self.map = self.create_client(GetMap, 'map/get', callback_group=self.group)
             self.remote = ActionClient(self, PlanCoverage, target, callback_group=self.group)
             self.plan = self.plan_remote
-        elif provider == 'legacy':
-            from openmower_interfaces.srv import LegacyPlanPath
-
-            service = self.declare_parameter('legacy_service', 'coverage/legacy/plan_path').value
-            self.provider = self.declare_parameter('legacy_provider_name', 'legacy').value
-            self.provider_version = self.declare_parameter('legacy_provider_version', '1').value
-            self.legacy_type = LegacyPlanPath
-            self.legacy_client = self.create_client(LegacyPlanPath, service, callback_group=self.group)
-            self.plan = self.plan_legacy
         else:
             workers = {
                 'slic3r': (plan_slic3r, SLIC3R_VERSION, 'slic3r_paths'),
@@ -210,50 +201,6 @@ class CoverageServer(Node):
                 segments.append(segment)
         if not segments:
             raise ValueError('provider found no coverage paths for the requested area and clearance')
-        plan_id = 'provider:' + stable_id([segment.id for segment in segments])
-        return PlanCoverage.Result(success=True, plan_id=plan_id, segments=segments,
-                                   provider=self.provider, provider_version=self.provider_version)
-
-    def plan_legacy(self, request, canceled, deadline):
-        if not request.header.frame_id or not request.map_revision or not request.area_id:
-            raise ValueError('coverage requires a frame, map revision and area ID')
-        settings_of(request)
-        goal = self.legacy_type.Request()
-        for field in goal.get_fields_and_field_types():
-            setattr(goal, field, getattr(request, field))
-        while not self.legacy_client.wait_for_service(timeout_sec=0.05):
-            check_running(canceled, deadline)
-        future = self.legacy_client.call_async(goal)
-        try:
-            response = self.wait_future(future, canceled, deadline)
-        except (PlanCanceled, TimeoutError):
-            # ROS services have no cancellation protocol. Remove our pending request
-            # so an expired response cannot authorize cutting or complete a later goal.
-            self.legacy_client.remove_pending_request(future)
-            raise
-        if not response.success or not 1 <= len(response.paths) <= MAX_SEGMENTS:
-            raise ValueError(response.reason or 'legacy service returned no usable paths')
-        if sum(len(item.path.poses) for item in response.paths) > MAX_SAMPLES:
-            raise ValueError('legacy service returned too many path samples')
-        segments = []
-        for item in response.paths:
-            check_running(canceled, deadline)
-            if item.classification == item.CUT:
-                kind = CoverageSegment.CUT
-            elif item.classification == item.TRANSFER:
-                kind = CoverageSegment.TRANSFER
-            else:
-                raise ValueError('legacy service must declare cut or transfer for every path')
-            if item.direction not in (CoverageSegment.FORWARD, CoverageSegment.REVERSE):
-                raise ValueError('legacy service must declare a driving direction for every path')
-            segment = CoverageSegment(kind=kind, direction=item.direction, path=item.path)
-            if kind == CoverageSegment.CUT:
-                segment.outline_classification = segment.OUTLINE if item.is_outline else segment.INFILL
-            samples = [yaw_from_pose(pose.pose) for pose in segment.path.poses]
-            segment.id = stable_id((request.map_revision, request.area_id, len(segments),
-                                    segment.kind, segment.direction, samples))
-            segment.sample_ids = [f'{segment.id}:{index}' for index in range(len(samples))]
-            segments.append(segment)
         plan_id = 'provider:' + stable_id([segment.id for segment in segments])
         return PlanCoverage.Result(success=True, plan_id=plan_id, segments=segments,
                                    provider=self.provider, provider_version=self.provider_version)
@@ -364,10 +311,6 @@ def example_main():
 
 def slic3r_main():
     _main('slic3r')
-
-
-def legacy_main():
-    _main('legacy')
 
 
 def fields2cover_main():

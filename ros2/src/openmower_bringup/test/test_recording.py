@@ -11,19 +11,19 @@ GPS_TOPICS = {"/hardware/fix", "/hardware/gnss_local", "/hardware/gnss_course",
               "/hardware/gnss_velocity", "/hardware/gnss_heading"}
 
 
-def test_off_and_legacy_snapshot(tmp_path):
+def test_off_and_diagnostics_snapshot(tmp_path):
     assert recorder_commands({}, tmp_path) == []
     assert not list(tmp_path.iterdir())
-    old = {"OM_ENABLE_RECORDING": "true", "OM_SNAPSHOT_MEMORY_PER_TOPIC": "2.5",
-           "OM_SNAPSHOT_DURATION": "8", "RECORDINGS_PATH": str(tmp_path)}
-    settings = recording_settings({"legacy_environment": old})
+    config = {"recording": {"mode": "diagnostics", "snapshot_cache_mib": 2.5,
+                            "snapshot_seconds": 8, "directory": str(tmp_path)}}
+    settings = recording_settings(config)
     assert settings["mode"] == "diagnostics" and settings["snapshot_cache_bytes"] == 2_621_440
-    regular, snapshot = recorder_commands({"legacy_environment": old}, tmp_path)
+    regular, snapshot = recorder_commands(config, tmp_path)
     assert "--snapshot-mode" in snapshot and "/hardware/command" in regular
     assert "--use-sim-time" not in regular and "--use-sim-time" not in snapshot
     assert next(tmp_path.iterdir()).stat().st_mode & 0o777 == 0o700
-    assert recorder_commands({"legacy_environment": old, "recording": {"mode": "off", "snapshot_seconds": 0}},
-                             tmp_path) == []
+    config["recording"].update(mode="off", snapshot_seconds=0)
+    assert recorder_commands(config, tmp_path) == []
 
 
 def test_simulation_recorder_clock_and_diagnostic_observations(tmp_path):

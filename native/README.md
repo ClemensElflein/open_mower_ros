@@ -3,6 +3,7 @@
 Build and install the Linux C++20 bridge with plain CMake. The target uses the repository's pinned xbot framework and OpenMower service definitions. Initialize both submodules recursively. The xbot build requires Python with `venv`, its pinned code-generation packages, CMake and Boost headers. Builds with the default `BUILD_TESTING=ON` also build a native xbot client and require the framework's ASIO dependency.
 
 ```sh
+git submodule update --init --recursive third_party/xbot_framework services
 cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build build/native
 cmake --install build/native
@@ -22,3 +23,5 @@ cmake -S native -B build/native-test
 cmake --build build/native-test
 ctest --test-dir build/native-test --output-on-failure
 ```
+
+The V1 bridge and serial emulator share the mainboard and ESC packet formats in [`protocol/`](protocol/). The mainboard packet definitions are part of OpenMower and use the repository's GPL-3.0 license. The COBS implementation retains Christopher Baker's and Jacques Fortier's MIT notice. The xESC 2040 and YFR4 packet definitions come from xESC, with its Apache-2.0 license included in that directory. The VESC packet files retain their SoftBank and Michael T. Boulet notices and the licenses in each file.

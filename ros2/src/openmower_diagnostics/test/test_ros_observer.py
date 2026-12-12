@@ -19,7 +19,7 @@ from openmower_diagnostics.node import Diagnostics
 
 def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
     cfg = tmp_path / 'mower_params.yaml'
-    cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
+    cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
     monkeypatch.setattr('openmower_diagnostics.node.Outbox', lambda *_: pytest.fail('NONE started a FULL worker'))
     monkeypatch.setattr('openmower_diagnostics.node.LowOutbox', lambda *_: pytest.fail('NONE started a LOW worker'))
     rclpy.init(args=['--ros-args', '-p', f'data_dir:={tmp_path}', '-p', f'config_path:={cfg}'])
@@ -72,7 +72,7 @@ def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
 
 def test_repeated_shutdown_signal_allows_cleanup(tmp_path):
     cfg = tmp_path / 'mower_params.yaml'
-    cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
+    cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
     # Hold the node in cleanup so the second SIGINT always arrives during shutdown.
     child = '''
 from pathlib import Path

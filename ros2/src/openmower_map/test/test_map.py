@@ -21,7 +21,7 @@ def cell(grid, x, y, resolution=0.1):
     return grid.cells[int((y - grid.y) / resolution), int((x - grid.x) / resolution)]
 
 
-def test_legacy_defaults_and_durable_dock_selection(tmp_path):
+def test_first_dock_default_and_durable_dock_selection(tmp_path):
     path = tmp_path / 'map.json'
     store = MapStore(path)
     document = {'schema_extension': [1, {'foo': True}],
@@ -49,18 +49,14 @@ def test_legacy_defaults_and_durable_dock_selection(tmp_path):
     assert store.save(reopened, new_revision, validate_changed_geometry) == new_revision
 
 
-def test_corrupt_json_and_unimported_bag_are_preserved(tmp_path):
+def test_missing_map_starts_empty_and_corrupt_json_is_preserved(tmp_path):
     path = tmp_path / 'map.json'
-    bag = tmp_path / 'map.bag'
-    bag.write_bytes(b'old')
     store = MapStore(path)
-    with pytest.raises(ValueError, match='import the legacy map'):
-        store.read()
+    assert store.read()[0]['areas'] == []
     path.write_text('{broken')
     with pytest.raises(ValueError):
         store.read()
     assert path.read_text() == '{broken'
-    assert bag.read_bytes() == b'old'
     path.write_text('{"areas": [], "docking_stations": []}')
     assert store.read()[0]['areas'] == []
 
@@ -96,44 +92,10 @@ def test_invalid_new_ring_rejected_and_old_crossing_is_retained():
 
 
 def test_repository_sim_map_is_readable():
-    fixture = Path(__file__).resolve().parents[4] / 'docker-simulation/data/ros/map.json'
+    fixture = Path(__file__).resolve().parents[3] / 'test/maps/starter-garden/map.json'
     document, revision = MapStore(fixture).read()
     assert len(revision) == 64
-    assert document['areas']
+    assert len(document['areas']) == 18
     grid = rasterize(document)
     assert (grid.cells == 0).any()
-    assert len(grid.diagnostics) == 2
-
-
-def test_import_embedded_legacy_message_definitions_once(tmp_path):
-    pytest.importorskip('rosbags')
-    from rosbags.rosbag1 import Writer
-    from rosbags.typesys import Stores, get_typestore, get_types_from_msg
-
-    from openmower_map.import_bag import import_map
-
-    types = get_typestore(Stores.ROS1_NOETIC)
-    area_type = 'mower_map/msg/MapArea'
-    types.register(get_types_from_msg(
-        'string name\ngeometry_msgs/Polygon area\ngeometry_msgs/Polygon[] obstacles\n', area_type))
-    point32 = types.types['geometry_msgs/msg/Point32']
-    polygon = types.types['geometry_msgs/msg/Polygon']
-    lawn = polygon(points=[point32(0.0, 0.0, 0.0), point32(3.0, 0.0, 0.0), point32(0.0, 3.0, 0.0)])
-    hole = polygon(points=[point32(0.1, 0.1, 0.0), point32(0.2, 0.1, 0.0), point32(0.1, 0.2, 0.0)])
-    pose_type = 'geometry_msgs/msg/Pose'
-    position = types.types['geometry_msgs/msg/Point'](1.0, 2.0, 0.0)
-    rotation = types.types['geometry_msgs/msg/Quaternion'](0.0, 0.0, 0.0, 1.0)
-    bag = tmp_path / 'map.bag'
-    with Writer(bag) as writer:
-        mowing = writer.add_connection('/mowing_areas', area_type, typestore=types)
-        docking = writer.add_connection('docking_point', pose_type, typestore=types)
-        writer.write(mowing, 100, types.serialize_ros1(types.types[area_type]('Lawn', lawn, [hole]), area_type))
-        writer.write(docking, 200, types.serialize_ros1(types.types[pose_type](position, rotation), pose_type))
-    old_bag = bag.read_bytes()
-    imported_revision = import_map(tmp_path)
-    store = MapStore(tmp_path / 'map.json')
-    document, revision = store.read()
-    assert revision == imported_revision == import_map(tmp_path)
-    assert [a['properties']['type'] for a in document['areas']] == ['mow', 'obstacle']
-    assert selected_dock(document)['position'] == {'x': 1.0, 'y': 2.0}
-    assert bag.read_bytes() == old_bag
+    assert not grid.diagnostics

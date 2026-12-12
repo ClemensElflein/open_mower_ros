@@ -6,10 +6,7 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
-// soundPathHelp documents the --sound-path override; it exists for local runs
-// from a checkout, where the absolute /opt/open_mower_ros/sounds of the YAML
-// does not exist.
-const soundPathHelp = "override the YAML sound_path (for host runs from a checkout)"
+const soundPathHelp = "override the YAML sound_path (for a checkout or custom install prefix)"
 
 // newLayout resolves files like the runtime does. soundPath overrides the
 // definition's sound_path when it is not empty, overlay is the writable

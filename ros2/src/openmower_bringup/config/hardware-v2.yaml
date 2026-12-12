@@ -1,0 +1,32 @@
+schema_version: 3
+hardware:
+  profile: v2
+  model: CUSTOM
+  commissioned: false
+  enable_blade: false
+  # Enter the mower firmware's address on the xbot network.
+  peer_ip: ""
+  # Select a verified input layout from config/inputs by model name, or supply input_config_file below.
+  input_profile: ""
+  # Measure the chassis polygon around base_link in meters before commissioning.
+  footprint: null
+telemetry:
+  level: NONE
+firmware:
+  # Set this to the host IPv4 address on the xbot network.
+  bind_ip: 127.0.0.1
+  # Set board to the firmware variant for boards that require stage-two configuration.
+  board: ""
+  services:
+    gps:
+      protocol: UBX
+    # Set wheel_distance_m and ticks_per_m from measured wheel geometry and encoders.
+    diff_drive: {}
+    sound:
+      enabled: false
+      language: en
+nodes:
+  mower_comms:
+    # Enter the board's input configuration JSON path relative to this YAML or as an absolute path.
+    input_config_file: ""
+    # Set linear_mps_per_duty and angular_rps_per_duty from drive calibration.

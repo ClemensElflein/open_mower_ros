@@ -1,15 +1,14 @@
-"""Private, versioned mower settings and the ROS 1 import path."""
+"""Private, versioned mower settings."""
 
 import copy
 import fcntl
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import re
-import shlex
 import tempfile
-import xml.etree.ElementTree as ET
 
 import yaml
 
@@ -87,35 +86,10 @@ def atomic_write(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def migrate_emergency_latch(data_dir, latch):
-    """Import a legacy latch once for this physical mower, independently of restored job data."""
-    latch = Path(latch)
-    marker = latch.with_name("legacy-latch-migrated")
-    try:
-        latch.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with latch.with_name(".legacy-latch.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if marker.exists():
-                return
-            if (Path(data_dir) / "hardware-emergency").exists() and not latch.exists():
-                atomic_write(latch, b"")
-            atomic_write(marker, b"1\n")
-    except OSError as error:
-        raise ConfigError(
-            f"Cannot initialize the physical emergency store at {latch.parent}. "
-            "Check the service account's write access before starting the mower."
-        ) from error
-
-
 def gamepad_settings(config):
     hardware = config["hardware"]
-    legacy = config.get("legacy_environment", {})
-    from_environment = legacy.get("OM_MOWER_GAMEPAD") if isinstance(legacy, dict) else None
-    if "gamepad" in hardware:
-        settings = mapping(hardware["gamepad"], "hardware.gamepad")
-    else:
-        settings = {"enabled": bool(from_environment), "profile": from_environment or "xbox360"}
-    enabled = settings.get("enabled", True)
+    settings = mapping(hardware.get("gamepad", {}), "hardware.gamepad")
+    enabled = settings.get("enabled", "gamepad" in hardware)
     profile = settings.get("profile", "xbox360")
     device = settings.get("device", "/dev/input/js0")
     if not isinstance(enabled, bool):
@@ -140,9 +114,24 @@ def validated_initial_pose(value):
     raise ConfigError("nodes.simulation.initial_pose must contain finite [x, y, yaw] in meters and radians")
 
 
+def v1_motor_temperature(config):
+    """Use one measured blade temperature capability across the two processes."""
+    hardware = config["hardware"]
+    bridge = mapping(hardware.get("bridge", {}), "hardware.bridge")
+    drive = config.get("firmware", {}).get("services", {}).get("diff_drive", {})
+    esc = mapping(drive.get("mower_xesc", {}), "firmware.services.diff_drive.mower_xesc")
+    values = [settings[key] for settings, key in
+              ((bridge, "blade.has_motor_temp"), (esc, "has_motor_temp")) if key in settings]
+    if not values and hardware.get("enable_blade"):
+        raise ConfigError("Set hardware.bridge blade.has_motor_temp for the installed V1 blade ESC before enabling mowing")
+    if any(type(value) is not bool for value in values) or len(set(values)) > 1:
+        raise ConfigError("V1 blade.has_motor_temp must be a consistent YAML boolean")
+    return values[0] if values else True
+
+
 def validate(config, *, strict_telemetry=True):
-    if config.get("schema_version") != 2:
-        raise ConfigError("Expected configuration schema_version 2. Run config import for a ROS 1 file.")
+    if type(config.get("schema_version")) is not int or config["schema_version"] != 3:
+        raise ConfigError("Expected configuration schema_version 3. Start with mower_config init and review the new settings.")
     hardware = mapping(config.get("hardware"), "hardware")
     if hardware.get("profile") not in ("v1", "v2", "simulation"):
         raise ConfigError("Select hardware.profile v1, v2 or simulation")
@@ -158,7 +147,15 @@ def validate(config, *, strict_telemetry=True):
         level = mapping(config.get("telemetry", {}), "telemetry").get("level", "NONE")
         if level not in ("NONE", "LOW", "FULL"):
             raise ConfigError("telemetry.level must be NONE, LOW or FULL. Sharing is disabled.")
-    mapping(config.get("parameters", {}), "parameters")
+    if "parameters" in config:
+        raise ConfigError("Unsupported parameters section. Use firmware for board settings and nodes.mission for behavior.")
+    firmware = mapping(config.get("firmware", {}), "firmware")
+    for service, values in mapping(firmware.get("services", {}), "firmware.services").items():
+        mapping(values, f"firmware.services.{service}")
+    if not isinstance(hardware.get("enable_blade", False), bool):
+        raise ConfigError("hardware.enable_blade must be a YAML boolean")
+    if hardware["profile"] == "v1":
+        v1_motor_temperature(config)
     overrides = mapping(config.get("nodes", {}), "nodes")
     for node, params in overrides.items():
         mapping(params, node)
@@ -170,8 +167,55 @@ def validate(config, *, strict_telemetry=True):
     return config
 
 
+def input_configuration(config, source):
+    """Resolve and check V2 input definitions before starting any nodes."""
+    hardware = config["hardware"]
+    if hardware["profile"] != "v2":
+        return None
+    comms = config.get("nodes", {}).get("mower_comms", {})
+    enabled = comms.get("enable_input", True)
+    if type(enabled) is not bool:
+        raise ConfigError("nodes.mower_comms.enable_input must be a YAML boolean")
+    if not enabled:
+        return None
+    profile = hardware.get("input_profile", "")
+    custom = comms.get("input_config_file", "")
+    if not isinstance(profile, str) or not isinstance(custom, str):
+        raise ConfigError("hardware.input_profile and nodes.mower_comms.input_config_file must be text")
+    if profile and custom:
+        raise ConfigError("Select either hardware.input_profile or nodes.mower_comms.input_config_file")
+    if profile:
+        from ament_index_python.packages import get_package_share_directory
+
+        stock = Path(get_package_share_directory("openmower_bringup")) / "config/inputs"
+        profiles = {path.stem: path for path in stock.glob("*.json")}
+        if profile not in profiles:
+            raise ConfigError("Choose hardware.input_profile from " + ", ".join(sorted(profiles)))
+        path = profiles[profile]
+    elif custom:
+        path = Path(source).resolve().parent / Path(custom).expanduser()
+    elif hardware.get("commissioned"):
+        raise ConfigError("Verify the V2 button and stop inputs. Set hardware.input_profile or nodes.mower_comms.input_config_file.")
+    else:
+        return None
+    try:
+        drivers = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise ConfigError(f"Cannot read V2 input definitions. Check permissions and JSON in {path.name}.") from None
+    if not isinstance(drivers, dict) or not all(isinstance(group, list) for group in drivers.values()):
+        raise ConfigError("V2 input definitions need one array per driver")
+    entries = [item for group in drivers.values() for item in group]
+    if not 1 <= len(entries) <= 64:
+        raise ConfigError("V2 input definitions need 1 to 64 inputs")
+    for item in entries:
+        actions = mapping(mapping(item, "V2 input").get("actions", {}), "V2 input actions")
+        if not all(isinstance(action, str) and action for action in actions.values()):
+            raise ConfigError("V2 input actions must name mission commands")
+    return str(path)
+
+
 def write_config(path, config, expected=None):
-    """Create, repeat an identical import, or replace a known on-disk revision."""
+    """Create settings, repeat an identical write, or replace a known on-disk revision."""
     validate(config)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,161 +235,12 @@ def write_config(path, config, expected=None):
     return hashlib.sha256(body).hexdigest()
 
 
-def literal_environment(path):
-    env = {}
-    for n, line in enumerate(Path(path).read_text().splitlines(), 1):
-        try:
-            words = shlex.split(line, comments=True, posix=True)
-        except ValueError:
-            raise ConfigError(f"Unclosed quote at line {n} of the settings file") from None
-        if words[:1] == ["export"]:
-            words = words[1:]
-        if not words:
-            continue
-        if len(words) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*=.*", words[0]):
-            raise ConfigError(
-                f"Line {n} needs a resolved environment export; shell scripts are never executed"
-            )
-        key, value = words[0].split("=", 1)
-        if any(c in value for c in ("$", "`", "\n")):
-            raise ConfigError(
-                f"{key} uses an expression. Supply its resolved value in an environment export."
-            )
-        env[key] = value
-    return env
-
-
-def _nested(path, value):
-    for key in reversed(path.split("/")):
-        value = {key: value}
-    return value
-
-
-def _env_overlay(env, launch_path):
-    """Use the original parameter-to-environment mapping as the compatibility table."""
-    result = {}
-    group = ET.parse(launch_path).getroot().find("./group[@if]")
-    if group is None:
-        raise ConfigError("The installed legacy parameter mapping is missing")
-    for param in group.iter("param"):
-        path = param.get("name")
-        # These are the only conditional parameter families in the pinned
-        # legacy launch. Read literal values without evaluating shell or XML code.
-        if (
-            path in ("ll/services/gps/tcp_host", "ll/services/gps/tcp_port")
-            and env.get("OM_GPS_DEVICE_TYPE", "serial") != "tcp"
-        ):
-            continue
-        relative = env.get("OM_USE_RELATIVE_POSITION", "false").lower() == "true"
-        if path.startswith("ll/services/gps/datum_") and relative:
-            continue
-        if path == "ll/services/gps/mode":
-            result = merge(result, _nested(path, "relative" if relative else "absolute"))
-            continue
-        match = re.fullmatch(r"\$\((?:opt)?env (\w+)(?: (.*))?\)", param.get("value", ""))
-        if match:
-            key, default = match.groups()
-            value = env.get(key, default)
-        else:
-            value = param.get("value", "")
-            if "$" in value:
-                continue
-        if value is None or value == "":
-            continue
-        if (
-            path.endswith(("password", "username", "mountpoint", "tcp_host", "hostname", "serial_port"))
-            or param.get("type") == "string"
-        ):
-            parsed = value
-        elif value.lower() in ("true", "false"):
-            parsed = value.lower() == "true"
-        elif re.fullmatch(r"[-+]?\d+", value):
-            parsed = int(value)
-        elif re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", value):
-            parsed = float(value)
-        else:
-            parsed = value
-        result = merge(result, _nested(path, parsed))
-    empty = env.get("OM_BATTERY_EMPTY_VOLTAGE")
-    critical = env.get("OM_BATTERY_CRITICAL_VOLTAGE") or empty
-    if critical:
-        result = merge(result, _nested("ll/services/power/battery_critical_voltage", float(critical)))
-    return result
-
-
-def import_legacy(directory, model, profile, esc, stock, shell=None):
-    directory, stock = Path(directory), Path(stock)
-    for value in (model, esc):
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
-            raise ConfigError("Invalid model or ESC profile name")
-    if profile not in ("v1", "v2"):
-        raise ConfigError("Legacy imports require the installed firmware generation, v1 or v2")
-    params = {}
-    model_dir = stock / "params" / "hardware_specific" / model
-    env = literal_environment(shell) if shell else {}
-
-    def add(path, prefix=None):
-        nonlocal params
-        overlay = read_yaml(path)
-        params = merge(params, _nested(prefix, overlay) if prefix else overlay)
-
-    if model == "CUSTOM" and not shell:
-        add(directory / "custom_params.yaml")
-    else:
-        if shell or profile == "v1":
-            add(stock / "params" / "openmower_defaults_v1.yaml")
-            if model != "CUSTOM":
-                add(model_dir / "comms_general_params.yaml", "ll")
-                add(model_dir / f"comms_{esc}_params.yaml", "ll/services/diff_drive")
-                add(model_dir / "comms_gps_params.yaml", "ll/services/gps")
-            else:
-                if env.get("OM_NO_COMMS", "").lower() != "true":
-                    add(directory / "comms_params.yaml", "ll")
-                add(directory / "gps_params.yaml", "ll/services/gps")
-        if shell:
-            params = merge(params, _env_overlay(env, stock / "_params.launch"))
-        else:
-            add(stock / "params" / "openmower_defaults_v2.yaml")
-            add(model_dir / "params_v2.yaml")
-            add(directory / "mower_params.yaml")
-
-    gps = params.get("ll", {}).get("services", {}).get("gps", {})
-    if profile == "v1" and (
-        str(gps.get("mode", "")).lower() == "relative"
-        or env.get("OM_USE_RELATIVE_POSITION", "").lower() == "true"
-    ):
-        raise ConfigError("V1 RELPOSNED was retired. Choose an absolute position source and import again.")
-    config = {
-        "schema_version": 2,
-        "hardware": {"profile": profile, "model": model},
-        "telemetry": {"level": "NONE"},
-        "parameters": params,
-        "nodes": {},
-    }
-    if env.get("OM_MOWER_GAMEPAD"):
-        config["hardware"]["gamepad"] = {"enabled": True, "profile": env["OM_MOWER_GAMEPAD"]}
-    planner = env.get("OM_PLANNER")
-    if planner:
-        config["legacy_planner"] = planner
-        if planner != "slic3r":
-            config["nodes"]["coverage"] = {"provider_action": "coverage/providers/legacy"}
-            config["nodes"]["legacy_provider"] = {
-                "legacy_service": "slic3r_coverage_planner/plan_path",
-                "legacy_provider_name": planner,
-            }
-    if env:
-        config["legacy_environment"] = env
-    return validate(config)
-
-
 def native_bridge_settings(config):
     validate(config, strict_telemetry=False)
-    ll = config["parameters"].get("ll", {})
-    services = ll.get("services", {})
+    services = config.get("firmware", {}).get("services", {})
     drive = services.get("diff_drive", {})
     gps = services.get("gps", {})
     result = {
-        "board_port": ll.get("ll_serial_port"),
         "wheel_distance_m": drive.get("wheel_distance_m"),
         "wheel_ticks_per_m": drive.get("ticks_per_m"),
         "commissioned": config["hardware"].get("commissioned", False),
@@ -361,7 +256,7 @@ def native_bridge_settings(config):
         result["gps_port"] = f"tcp://{host}:{port}"
     elif gps.get("serial_port"):
         result.update(
-            gps_port=gps["serial_port"], gps_baudrate=gps.get("baud_rate", gps.get("baudrate", 921600))
+            gps_port=gps["serial_port"], gps_baudrate=gps.get("baud_rate", 921600)
         )
     for label, src in (("left", "left_xesc"), ("right", "right_xesc"), ("blade", "mower_xesc")):
         esc = drive.get(src, {})
@@ -376,7 +271,6 @@ def native_bridge_settings(config):
             native_key = {"serial_port": "port", "xesc_type": "type"}.get(key, key)
             result[label + "." + native_key] = esc[key]
     sound, power = services.get("sound", {}), services.get("power", {})
-    logic = config["parameters"].get("mower_logic", {})
     sources = (
         (
             sound,
@@ -398,17 +292,6 @@ def native_bridge_settings(config):
                 "charge_critical_high_current": "board.i_charge_cutoff",
             },
         ),
-        (
-            logic,
-            {
-                "ignore_charging_current": "board.ignore_charging_current",
-                "cu_rain_threshold": "board.rain_threshold",
-                "emergency_lift_period": "board.lift_period",
-                "emergency_tilt_period": "board.tilt_period",
-                "shutdown_esc_max_pitch": "board.shutdown_esc_max_pitch",
-                "emergency_input_config": "board.hall_inputs",
-            },
-        ),
     )
     for source, names in sources:
         for key, native_key in names.items():
@@ -417,9 +300,8 @@ def native_bridge_settings(config):
                 result[native_key] = val
     result.update(config["hardware"].get("bridge", {}))
     result["commissioned"] = config["hardware"].get("commissioned", False)
-    result["enable_blade"] = logic.get("enable_mower", False)
-    if not isinstance(result["enable_blade"], bool):
-        raise ConfigError("mower_logic.enable_mower must be a YAML boolean")
+    result["enable_blade"] = config["hardware"].get("enable_blade", False)
+    result["blade.has_motor_temp"] = v1_motor_temperature(config)
     for k in ("board_port", "wheel_distance_m", "wheel_ticks_per_m", "left.port", "right.port"):
         if result.get(k) in (None, ""):
             raise ConfigError(f"V1 bridge setting {k} is missing")

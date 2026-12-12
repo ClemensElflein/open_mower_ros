@@ -63,8 +63,8 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
                     f'{user}allow_anonymous false\npassword_file {passwords}\nacl_file {acl}\n')
     owner = Mqtt(port, credentials=('owner', 'test-pass'))
     config = tmp_path / 'settings.yaml'
-    config.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
-                      'parameters: {mower_logic: {outline_count: 1, outline_overlap_count: 0}}\n')
+    config.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
+                      'nodes: {mission: {outline_count: 1, outline_overlap_count: 0}}\n')
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
                      '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
                      '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_enabled:=false',
@@ -99,7 +99,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
     chart = base / 'share/openmower_mission/graph/mission_v1.xml'
 
     def launch():
-        saved = yaml.safe_load(config.read_text())['parameters']['mower_logic']
+        saved = yaml.safe_load(config.read_text())['nodes']['mission']
         return subprocess.Popen([
             str(executable), '--ros-args', '-p', f'checkpoint_path:={tmp_path / "job.checkpoint"}',
             '-p', f'chart_path:={chart}', '-p', 'publish_yasmin_viewer:=false',
@@ -132,11 +132,11 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
     def action(action_id, allowed):
         until(lambda: ((current := gateway.mission.message) is not None
                        and current.revision == fixture.state.revision and allowed in current.allowed_commands),
-              f'legacy action {allowed} ready')
+              f'Home Assistant action {allowed} ready')
         owner.send('action', 'mower_logic:' + action_id)
 
-    count = '/mower_logic/outline_count'
-    overlap = '/mower_logic/outline_overlap_count'
+    count = 'outline_count'
+    overlap = 'outline_overlap_count'
     mission = launch()
     try:
         fixture.await_state(lambda value: value.state == 'Docked' and 'StartMowing' in value.allowed_commands,
@@ -147,7 +147,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
 
         action('idle/start_area_recording', 'StartRecording')
         fixture.await_state(lambda value: value.state == 'Recording' and not value.recording_collecting,
-                            'legacy recording opened without collecting')
+                            'recording opened with point collection paused')
         action('area_recording/start_recording', 'BeginPolygon')
         fixture.await_state(lambda value: value.recording_collecting, 'polygon starts')
         action('area_recording/auto_point_collecting_disable', 'DisableAutomaticCollection')
@@ -173,31 +173,31 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         action('area_recording/exit_recording_mode', 'DiscardRecording')
         fixture.await_state(lambda value: value.state in ('Ready', 'Docked'), 'recording exited')
 
-        tuning = '/mower_logic/add_fake_obstacle'
-        boot = '/mower_logic/docking_waiting_time'
-        assert request('params.set', {'params': {tuning: True}})['result'][tuning] is True
+        tuning = 'add_fake_obstacle'
+        boot = 'docking_waiting_time'
+        assert request('params.set', {'params': {tuning: True}}, private=True)['result'][tuning] is True
         stored = request('params.get', private=True)['result']
         assert stored['fields'][tuning]['type'] == 'boolean' and stored['effective_values'][tuning] is True
         assert stored['fields'][boot]['apply_mode'] == 'restart'
-        assert request('params.set', {'params': {boot: 1.5}})['error']['code'] == -32602
+        assert request('params.set', {'params': {boot: 1.5}}, private=True)['error']['code'] == -32602
 
 
         edits = {count: 3, overlap: 2}
-        assert request('params.set', {'params': edits})['result'] == edits
+        assert request('params.set', {'params': edits}, private=True)['result'] == edits
         stored = request('params.get', private=True)['result']
         assert stored['effective_values'][count] == 3 and stored['values'][count] == 1
         assert request('mowing.plan', {'area_id': 'lawn'})['result']['preview_only']
         assert fixture.preview[-1].outline_count == 3 and fixture.preview[-1].outline_overlap_count == 2
 
-        bad = {count: 1, '/mower_logic/outline_offset': 0.3}
-        assert request('params.set', {'params': bad})['error']['data']['reason_code'] == 'LIVE_SETTINGS_REJECTED'
+        bad = {count: 1, 'outline_offset': 0.3}
+        assert request('params.set', {'params': bad}, private=True)['error']['data']['reason_code'] == 'LIVE_SETTINGS_REJECTED'
         atomic = request('params.get', private=True)['result']
         assert atomic['effective_values'][count] == 3
-        assert atomic['effective_values']['/mower_logic/outline_offset'] == 0.0
+        assert atomic['effective_values']['outline_offset'] == 0.0
 
         rolled_back = request('params.rollback', {'expected_revision': initial['revision']}, private=True)['result']
         assert rolled_back['effective_values'][count] == 1
-        assert request('params.set', {'params': {count: 4}})['result'][count] == 4
+        assert request('params.set', {'params': {count: 4}}, private=True)['result'][count] == 4
         prior_session = fixture.state.session_id
         stop(mission)
         mission = launch()
@@ -205,11 +205,11 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
                             and 'StartMowing' in value.allowed_commands, 'idle mission after restart')
         until(lambda: gateway.owner.live and gateway.owner.live[count] == 1, 'saved value after restart')
 
-        assert request('params.set', {'params': edits})['result'] == edits
+        assert request('params.set', {'params': edits}, private=True)['result'] == edits
         save = request('params.save', {'expected_revision': initial['revision'], 'params': edits},
                        private=True)['result']
         assert save['saved'] and not save['requires_restart']
-        assert yaml.safe_load(config.read_text())['parameters']['mower_logic']['outline_count'] == 3
+        assert yaml.safe_load(config.read_text())['nodes']['mission']['outline_count'] == 3
         prior_session = fixture.state.session_id
         stop(mission)
         mission = launch()
@@ -219,7 +219,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         plan = until(lambda: fixture.plans and fixture.plans[-1], 'actual mowing plan request')
         assert not plan.preview_only and plan.outline_count == 3 and plan.outline_overlap_count == 2
         assert fixture.state.outing_sequence > 0 and fixture.state.outing_job_id == fixture.state.job_id
-        assert request('params.set', {'params': {count: 4}})['error']['data']['reason_code'] == 'LIVE_SETTINGS_REJECTED'
+        assert request('params.set', {'params': {count: 4}}, private=True)['error']['data']['reason_code'] == 'LIVE_SETTINGS_REJECTED'
     finally:
         fixture.release.set()
         if mission.poll() is None:

@@ -24,7 +24,7 @@ def checked_polygon(points, name):
     return polygon
 
 
-def _legacy_polygon(points, name, exclusion, diagnostics):
+def _map_polygon(points, name, exclusion, diagnostics):
     try:
         return checked_polygon(points, name)
     except ValueError as error:
@@ -50,18 +50,18 @@ def active_shapes(document, diagnostics=None):
             continue
         label = area['id']
         exclusion = area_type == 'obstacle'
-        outline = _legacy_polygon(ring_points(area['outline']), label, exclusion, diagnostics)
+        outline = _map_polygon(ring_points(area['outline']), label, exclusion, diagnostics)
         if exclusion:
             # A malformed obstacle outline cannot safely grant free space through its holes.
             if Polygon(ring_points(area['outline'])).is_valid:
-                holes = [_legacy_polygon(ring_points(hole), f'{label} hole', False, diagnostics)
+                holes = [_map_polygon(ring_points(hole), f'{label} hole', False, diagnostics)
                          for hole in area.get('holes', [])]
                 outline = outline.difference(unary_union(holes))
             obstacles.append(outline)
         else:
             if outline is not None:
                 driving.append(outline)
-            obstacles.extend(_legacy_polygon(ring_points(hole), f'{label} hole', True, diagnostics)
+            obstacles.extend(_map_polygon(ring_points(hole), f'{label} hole', True, diagnostics)
                              for hole in area.get('holes', []))
     return driving, obstacles
 

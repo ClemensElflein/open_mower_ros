@@ -104,7 +104,7 @@ def scenario(fixture, executable, chart, path):
                             "fresh measured blade rest released blade-off navigation")
         fixture.await_state(lambda value: value.reason_code == "BLADE_OFF_TEST_FINISHED", "blade-off route finished")
 
-        assert fixture.send("StartRecording", "coast-recording", "legacy").accepted
+        assert fixture.send("StartRecording", "coast-recording", "paused").accepted
         fixture.await_state(lambda value: value.state == "Recording", "recording enabled")
         fixture.manual_request = 0.0
         time.sleep(0.10)

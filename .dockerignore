@@ -1,34 +1,13 @@
-# Local catkin build artifacts - the Dockerfiles do their own catkin_init_workspace /
-# catkin_make from a clean src tree, and collide with these if present (e.g.
-# catkin_init_workspace fails because src/CMakeLists.txt, a symlink, already exists).
+# Source builds use their own build and install trees.
 build/
-devel/
-build_isolated/
-devel_isolated/
-.catkin_workspace
-src/CMakeLists.txt
+install/
+log/
 cmake-build-debug/
-src/cmake-build-debug-ros
-
-# Not needed in the build context
 .git/
 .idea/
 .vscode/
 .venv/
-# Local Pixi installation, generated maps, recordings and native simulation builds.
+.ros2-work/
+**/__pycache__/
 ros2/native-sim/
-
-# docker-simulation/ is runtime-only for the sim compose stack - none of it is source.
-# Only Dockerfile.sim consumes docker-simulation/assets/; everything else here (.env,
-# docker-compose.yaml, sim.sh, data/, ...) must stay out of the build context so it can't
-# bust the catkin build cache in docker/Dockerfile (COPY ./ /opt/open_mower_ros).
-docker-simulation/**
-!docker-simulation/assets
-!docker-simulation/assets/**
-
-# os/ is the Buildroot-based embedded-Linux OS build system, not ROS source --
-# a Buildroot checkout, ccache/download caches, and build output all live
-# under here (multi-GB), and OMR_SOURCE=local (os/build.sh) uses this repo's
-# own root as the docker build context, so it must stay out or COPY ./
-# in docker/Dockerfile's assemble stage would vendor it wholesale.
-os/
+web/

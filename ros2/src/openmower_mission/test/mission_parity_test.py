@@ -1,9 +1,8 @@
-"""Exercise the mission's bounded field recovery and typed legacy controls."""
+"""Exercise bounded field recovery, runtime controls, and map recording."""
 
 from contextlib import contextmanager
 from copy import deepcopy
 import json
-import math
 from pathlib import Path
 import subprocess
 import sys
@@ -172,10 +171,49 @@ def recovery(fixture):
     fixture.await_state(lambda value: "Resume" in value.allowed_commands, "hold cleared and job can resume")
 
 
+def native_recording_modes(fixture):
+    for mode in ("legacy", "unknown"):
+        assert not fixture.send("StartRecording", f"reject-recording-{mode}", mode).accepted
+    assert fixture.send("StartRecording", "default-recording").accepted
+    opened = fixture.await_state(lambda value: value.state == "Recording", "default recording ready")
+    assert opened.recording_automatic and not opened.recording_collecting
+    assert fixture.send("ToggleRecording", "gamepad-polygon").accepted
+    assert fixture.send("ToggleAutomaticCollection", "gamepad-manual-points").accepted
+    assert fixture.send("SampleRecording", "gamepad-sample", "gamepad").accepted
+    assert fixture.send("DiscardRecordingDraft", "gamepad-discard-draft").accepted
+
+    for mode in ("legacy", "unknown"):
+        assert not fixture.send("RecordDock", f"reject-dock-{mode}", mode).accepted
+    assert fixture.send("RecordDock", "dock-approach", "sample").accepted
+    fixture.await_state(lambda value: value.reason_code == "DOCK_APPROACH_RECORDED", "dock approach sampled")
+    assert fixture.saved_map is None
+    assert fixture.send("DiscardRecording", "close-default-recording").accepted
+
+    assert fixture.send("StartRecording", "manual-recording", "manual").accepted
+    opened = fixture.await_state(lambda value: value.reason_code == "RECORDING_STARTED", "manual recording ready")
+    assert opened.recording_collecting and not opened.recording_automatic
+    assert fixture.send("FinishPolygon", "finish-empty-manual-polygon").accepted
+    fixture.await_state(lambda value: not value.recording_collecting, "manual collection stopped")
+    for command, polygon_type, offset in (("RecordNavigationArea", "nav", 0.0), ("RecordHole", "obstacle", 0.3)):
+        assert fixture.send(command, f"open-{polygon_type}").accepted
+        opened = fixture.await_state(lambda value: value.substate == polygon_type and value.recording_collecting,
+                                    f"{polygon_type} collection started")
+        assert not opened.recording_automatic
+        for index, (x, y) in enumerate(((0.2, 0.2), (1.0, 0.2), (1.0, 1.0), (0.2, 1.0))):
+            fixture.x, fixture.y = x + offset, y + offset
+            time.sleep(0.09)
+            assert fixture.send("SampleRecording", f"{polygon_type}-{index}").accepted
+        assert fixture.send("FinishPolygon", f"finish-{polygon_type}").accepted
+        fixture.await_state(lambda value: not value.recording_collecting, f"{polygon_type} collection stopped")
+    fixture.await_state(lambda value: "SaveRecording" in value.allowed_commands, "completed navigation and hole")
+    assert fixture.send("DiscardRecording", "close-manual-recording").accepted
+
+
 def recording(fixture):
-    assert fixture.send("StartRecording", "record-mode", "legacy").accepted
-    entered = fixture.await_state(lambda value: value.state == "Recording", "legacy recording ready")
+    assert fixture.send("StartRecording", "record-mode", "paused").accepted
+    entered = fixture.await_state(lambda value: value.state == "Recording", "paused recording ready")
     assert entered.recording_automatic and not entered.recording_collecting
+    assert not fixture.send("SampleRecording", "inactive-sample").accepted
     assert not fixture.send("SaveRecording", "empty-save", "mow_keep").accepted
     assert fixture.send("BeginPolygon", "short-polygon").accepted
     assert fixture.send("FinishPolygon", "finish-short-polygon").accepted
@@ -202,11 +240,11 @@ def recording(fixture):
     fixture.manual_request = 0.0
     time.sleep(0.12)
     fixture.manual_request = 0.12
-    fixture.start_manual_mowing("legacy-manual-blade")
+    fixture.start_manual_mowing("recording-manual-blade")
     until(lambda: fixture.state.substate == "ManualMowing" and len(fixture.blade_directions) > before,
           "confirmed manual blade with separately authorized reverse direction")
     assert fixture.blade_directions[-1] != fixture.blade_directions[0]
-    assert fixture.send("StopManualMowing", "legacy-stop-blade").accepted
+    assert fixture.send("StopManualMowing", "recording-stop-blade").accepted
     fixture.manual_request = 0.0
 
     assert fixture.send("BeginPolygon", "second-draft").accepted
@@ -217,20 +255,17 @@ def recording(fixture):
     assert fixture.send("DiscardRecording", "exit-mode").accepted
 
 
-def legacy_marker(fixture, executable, chart, directory):
+def unrelated_checkpoint_files(fixture, executable, chart, directory):
     fixture.x, fixture.y = 0.55, 0.0
     fixture.dock_contact_override = None
-    for name, digest, expected in (("reset", "", "Ready"), ("uncertain", "legacy-digest", "Paused")):
-        path = directory / name
-        marker = path.with_suffix(".legacy.json")
-        marker.write_text(json.dumps(dict(format=1, verified=False, job_id="", area_index=0, path_index=0,
-                                          progress_index=0, angle_increment_sum=37.0, plan_digest=digest)))
-        prior = fixture.state.session_id
-        with mission(executable, chart, path):
-            state = fixture.await_state(lambda value: value.session_id != prior and value.state == expected,
-                                        f"legacy {name} checkpoint is {expected.lower()}")
-            assert bool(state.job_id) == bool(digest)
-            assert math.isclose(state.angle_offset_radians, math.radians(37.0))
+    path = directory / "new-mission"
+    path.with_suffix(".legacy.json").write_text("{}")
+    (directory / "checkpoint.bag").write_bytes(b"#ROSBAG V2.0\n")
+    prior = fixture.state.session_id
+    with mission(executable, chart, path):
+        state = fixture.await_state(lambda value: value.session_id != prior and value.state == "Ready",
+                                    "ready with no native checkpoint")
+        assert not state.job_id and state.angle_offset_radians == 0.0
 
 
 def composed_chart(source, path):
@@ -276,8 +311,9 @@ def main():
             composed_chart(chart, composed)
             with mission(executable, composed, directory / "parity"):
                 recovery(fixture)
+                native_recording_modes(fixture)
                 recording(fixture)
-            legacy_marker(fixture, executable, chart, directory)
+            unrelated_checkpoint_files(fixture, executable, chart, directory)
     finally:
         fixture.finish_plant.set()
         firmware.join(timeout=3)

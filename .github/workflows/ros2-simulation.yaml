@@ -86,7 +86,7 @@ jobs:
         env:
           PLOTS_URL: ${{ steps.mowing-plots.outputs.artifact-url }}
         run: echo "[Download driven paths and measured mowing coverage]($PLOTS_URL)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Capture the classic client MQTT wire fixture
+      - name: Capture the MQTT fixture for the app
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -95,11 +95,9 @@ jobs:
               source /opt/ros/lyrical/setup.bash
               source /work/install/setup.bash
               export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=143 PYTHONDONTWRITEBYTECODE=1
-              export OPENMOWER_CLASSIC_BSON_FIXTURE=/work/artifacts/classic-flutter/mqtt-bson.json
-              export OPENMOWER_MODERN_JSON_FIXTURE=/work/artifacts/classic-flutter/mqtt-json.json
+              export OPENMOWER_MODERN_JSON_FIXTURE=/work/artifacts/modern-app/mqtt-json.json
               python3 -m pytest -q -p no:cacheprovider \
-                /repo/ros2/src/openmower_gateway/test/test_mosquitto.py::test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands
-              test -s "$OPENMOWER_CLASSIC_BSON_FIXTURE"
+                /repo/ros2/src/openmower_gateway/test/test_mosquitto.py::test_leaf_brokers_publish_state_and_guard_ros_commands
               test -s "$OPENMOWER_MODERN_JSON_FIXTURE"
             '
       - name: Check out the modern app source
@@ -114,22 +112,7 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           npm ci --prefix .ci/modern-app --ignore-scripts --no-audit --no-fund
-          node ros2/tools/test-modern-app.mjs .ci/modern-app "$RUNNER_TEMP/mower-build/artifacts/classic-flutter/mqtt-json.json"
-      - name: Check out the classic Flutter client source
-        if: matrix.runner == 'ubuntu-24.04'
-        uses: actions/checkout@v4
-        with:
-          repository: ClemensElflein/OpenMowerApp
-          ref: 5333e435b8d4943b0c096239c6768e06068fedea
-          path: .ci/classic-flutter
-          persist-credentials: false
-      - name: Verify the classic Flutter source decodes the gateway MQTT fixture
-        if: matrix.runner == 'ubuntu-24.04'
-        run: |
-          git clone --depth 1 --branch 3.38.3 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          FLUTTER="$RUNNER_TEMP/flutter/bin/flutter" OPENMOWER_FLUTTER_ISOLATE=1 \
-            ros2/tools/test-classic-flutter .ci/classic-flutter \
-              "$RUNNER_TEMP/mower-build/artifacts/classic-flutter/mqtt-bson.json"
+          node ros2/tools/test-modern-app.mjs .ci/modern-app "$RUNNER_TEMP/mower-build/artifacts/modern-app/mqtt-json.json"
       - name: Download the OpenMower 0.6.3 HACS release
         if: matrix.runner == 'ubuntu-24.04'
         run: |

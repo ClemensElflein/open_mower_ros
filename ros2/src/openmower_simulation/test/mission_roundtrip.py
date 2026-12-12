@@ -58,7 +58,7 @@ def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="U
     data.mkdir(mode=0o700)
     config = yaml.safe_load((stock / "simulation.yaml").read_text())
     config["hardware"]["simulation_firmware"] = firmware
-    config["parameters"]["ll"]["services"]["gps"]["protocol"] = gps_protocol
+    config["firmware"]["services"]["gps"]["protocol"] = gps_protocol
     config["nodes"]["mission"].update(outline_count=int(outlines), skip_area_outline=not outlines,
                                       skip_obstacle_outlines=not outlines, skip_fill=outlines)
     if simulation is not None:
@@ -599,7 +599,7 @@ class Scenario:
         params = runtime(profile, data, plant_backend=self.backend)
         metrics = verify_travel(
             self.physical_trace, field, json.loads(params["navigation"]["footprint"]),
-            profile["parameters"]["mower_logic"]["tool_width"] / 2,
+            profile["nodes"]["mission"]["cut_width"] / 2,
         )
         metrics["mission_process_loss"] = crash
         # Both simulated NMEA receivers supply position alone. The UBX V1 receiver

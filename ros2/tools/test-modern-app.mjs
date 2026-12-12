@@ -1,16 +1,18 @@
-// Exercise the editable client's schemas and generated RPC methods with real MQTT payloads.
+// Exercise the pinned app's schemas, generated RPCs and browser joystick frames.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
-import {resolve} from 'node:path';
+import {dirname, resolve} from 'node:path';
+import {runInNewContext} from 'node:vm';
 
 const [checkout, fixture] = process.argv.slice(2);
 if (!checkout || !fixture) throw new Error('Usage: node test-modern-app.mjs APP_CHECKOUT MQTT_JSON_FIXTURE');
 const source = resolve(checkout);
 const expected = '8b4ac09da47f91e5d99322027e734b391f84f8b8';
 assert.equal(execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), expected);
-const {build} = createRequire(resolve(source, 'package.json'))('esbuild');
+const requireFromApp = createRequire(resolve(source, 'package.json'));
+const {build} = requireFromApp('esbuild');
 async function loadSource(file) {
   const {outputFiles} = await build({absWorkingDir: source, entryPoints: [file], bundle: true,
     platform: 'node', format: 'esm', write: false});
@@ -39,4 +41,31 @@ assert.deepEqual(requests, [
   ['sim.battery.set', {volts: 24.5}], ['sim.dock.move', undefined],
   ['sim.displace', {dx: 1.0, dheading: 0.3}], ['sim.twist.set', {enabled: false}],
 ]);
-console.log('Modern MQTT data and simulator RPCs passed against the pinned app source.');
+
+const mowerStore = resolve(source, 'src/stores/mowersStore.ts');
+const {outputFiles} = await build({
+  absWorkingDir: source,
+  stdin: {contents: readFileSync(mowerStore, 'utf8') + '\nexport {Mower};',
+    sourcefile: mowerStore, resolveDir: dirname(mowerStore), loader: 'ts'},
+  bundle: true, platform: 'browser', format: 'iife', globalName: 'app', write: false,
+  plugins: [{
+    name: 'mqtt-fixture',
+    setup(builder) {
+      builder.onResolve({filter: /^mqtt$/}, () => ({path: 'mqtt', namespace: 'fixture'}));
+      builder.onLoad({filter: /^mqtt$/, namespace: 'fixture'}, () => ({contents: 'export default {};'}));
+    },
+  }],
+});
+// Use the browser Buffer polyfill so BSON does not allocate from Node's shared pool.
+const {Buffer: browserBuffer} = requireFromApp('next/dist/compiled/buffer');
+const browser = {Buffer: browserBuffer, TextDecoder, TextEncoder, URL, crypto, console};
+runInNewContext(outputFiles[0].text, browser);
+const joystickFrames = [];
+const mower = new browser.app.Mower({mqtt_prefix: 'garden/'}, {
+  publish(topic, payload) { joystickFrames.push({topic, hex: payload.toString('hex')}); },
+});
+mower.publishTeleop(0, 0);
+mower.publishTeleop(0.5, -0.75);
+mower.publishTeleop(1, -1);
+assert.deepEqual(joystickFrames, samples.teleop);
+console.log('Modern MQTT data, simulator RPCs and browser joystick frames passed against the pinned app source.');

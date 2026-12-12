@@ -13,7 +13,6 @@ from .wire import RpcError
 
 @dataclass(frozen=True)
 class Field:
-    ros_name: str
     label: str
     description: str
     default: bool | int | float
@@ -43,58 +42,57 @@ class Field:
 
 
 FIELDS = {
-    'outline_count': Field('outline_count', 'Outline count', 'Number of passes around each mowing area.', 1, 0, 255),
-    'outline_overlap_count': Field('outline_overlap_count', 'Outline overlap count',
+    'outline_count': Field('Outline count', 'Number of passes around each mowing area.', 1, 0, 255),
+    'outline_overlap_count': Field('Outline overlap count',
                                    'Number of outline passes that may overlap the fill.', 0, 0, 255),
-    'outline_offset': Field('outline_offset', 'Outline offset (m)',
+    'outline_offset': Field('Outline offset (m)',
                             'Adjust the path offset from the perimeter before applying clearance.', 0.0, -1.0, 100.0),
-    'mow_angle_offset': Field('mow_angle_degrees', 'Mowing angle offset (degrees)',
-                              'Adjust the direction of the fill passes.', 0.0, -360, 360),
-    'mow_angle_increment': Field('mow_angle_increment_degrees', 'Angle increment (degrees)',
-                                 'Rotate the fill direction after completing a job.', 0.0, -360, 360),
-    'manual_pause_mowing': Field('manual_pause_mowing', 'Pause mowing',
+    'mow_angle_degrees': Field('Mowing angle offset (degrees)',
+                               'Adjust the direction of the fill passes.', 0.0, -360, 360),
+    'mow_angle_increment_degrees': Field('Angle increment (degrees)',
+                                         'Rotate the fill direction after completing a job.', 0.0, -360, 360),
+    'manual_pause_mowing': Field('Pause mowing',
                                  'Hold mowing until the pause is released.', False),
-    'gps_timeout': Field('gps_timeout', 'GPS loss timeout (s)',
+    'gps_timeout': Field('GPS loss timeout (s)',
                          'Set the time before pausing a job after localization becomes unavailable.', 0.0, 0.0, 60.0),
-    'max_position_accuracy': Field('max_position_accuracy', 'Position accuracy limit (m)',
-                                    'Require position uncertainty at or below this limit.', 0.2, 0.01, 1.0),
-    'docking_extra_time': Field('docking_extra_time', 'Extra docking contact time (s)',
+    'max_position_accuracy': Field('Position accuracy limit (m)',
+                                   'Require position uncertainty at or below this limit.', 0.2, 0.01, 1.0),
+    'docking_extra_time': Field('Extra docking contact time (s)',
                                 'Set the extra time for verifying a docking contact.', 0.0, 0.0, 1.0),
-    'add_fake_obstacle': Field('add_fake_obstacle', 'Approach obstacle',
+    'add_fake_obstacle': Field('Approach obstacle',
                                'Use a temporary obstacle to guide the approach to a pass.', False),
-    'randomize_mow_motor_direction': Field('randomize_mow_motor_direction', 'Alternate blade rotation',
-                                          'Select a blade direction per job on approved reversible hardware.', False),
-    'max_first_point_attempts': Field('max_first_point_attempts', 'Path approach attempts',
+    'randomize_mow_motor_direction': Field('Alternate blade rotation',
+                                           'Select a blade direction per job on approved reversible hardware.', False),
+    'max_first_point_attempts': Field('Path approach attempts',
                                       'Limit retries to reach the beginning of a pass.', 3, 1, 10),
-    'docking_distance': Field('dock_contact_search_distance', 'Dock search distance (m)',
-                              'Maximum contact search distance beyond the dock pose.', 0.12, 0.0, 100.0, live=False),
-    'docking_approach_distance': Field('dock_approach_distance', 'Dock approach distance (m)',
-                                       'Distance from the dock pose to the approach pose.', 1.0, 0.01, 5.0, live=False),
-    'docking_retry_count': Field('dock_retry_limit', 'Dock retries', 'Maximum retries after missing contact.',
-                                  2, 0, 10, live=False),
-    'docking_redock': Field('docking_redock', 'Redock after contact loss',
+    'dock_contact_search_distance': Field('Dock search distance (m)',
+                                          'Maximum contact search distance beyond the dock pose.', 0.12, 0.0, 100.0, live=False),
+    'dock_approach_distance': Field('Dock approach distance (m)',
+                                    'Distance from the dock pose to the approach pose.', 1.0, 0.01, 5.0, live=False),
+    'dock_retry_limit': Field('Dock retries', 'Maximum retries after missing contact.',
+                              2, 0, 10, live=False),
+    'docking_redock': Field('Redock after contact loss',
                             'Retry docking if a docked mower loses contact.', False, live=False),
-    'docking_waiting_time': Field('docking_waiting_time', 'Dock wait (s)',
-                                   'Wait before beginning the docking maneuver.', 0.0, 0.0, 60.0, live=False),
-    'undocking_waiting_time': Field('undocking_waiting_time', 'Undock wait (s)',
-                                     'Wait before beginning the undocking maneuver.', 0.0, 0.0, 60.0, live=False),
-    'undock_angled_distance': Field('undock_angled_distance', 'Angled undock distance (m)',
+    'docking_waiting_time': Field('Dock wait (s)',
+                                  'Wait before beginning the docking maneuver.', 0.0, 0.0, 60.0, live=False),
+    'undocking_waiting_time': Field('Undock wait (s)',
+                                    'Wait before beginning the undocking maneuver.', 0.0, 0.0, 60.0, live=False),
+    'undock_angled_distance': Field('Angled undock distance (m)',
                                     'Distance to back out during the second stage of undocking.',
                                     0.0, 0.0, 100.0, live=False),
-    'undock_angle': Field('undock_angle_degrees', 'Undock angle (degrees)',
-                          'Heading change during the second stage of undocking.', 0.0, -90.0, 90.0, live=False),
-    'undock_fixed_angle': Field('undock_fixed_angle', 'Fixed undock angle',
+    'undock_angle_degrees': Field('Undock angle (degrees)',
+                                  'Heading change during the second stage of undocking.', 0.0, -90.0, 90.0, live=False),
+    'undock_fixed_angle': Field('Fixed undock angle',
                                 'Use the configured angle for every undock.', True, live=False),
-    'undock_use_curve': Field('undock_use_curve', 'Curved undock',
+    'undock_use_curve': Field('Curved undock',
                               'Use a curve in the second stage of undocking.', True, live=False),
-    'gps_wait_time': Field('gps_wait_time', 'GPS settle time (s)',
+    'gps_wait_time': Field('GPS settle time (s)',
                            'Wait for a continuous valid fix before driving.', 0.0, 0.0, 60.0, live=False),
-    'rain_mode': Field('rain_mode', 'Rain response', '0 ignore, 1 dock, 2 dock until dry, 3 pause automatic mode.',
+    'rain_mode': Field('Rain response', '0 ignore, 1 dock, 2 dock until dry, 3 pause automatic mode.',
                        0, 0, 3, live=False),
-    'mow_angle_offset_is_absolute': Field('mow_angle_offset_is_absolute', 'Angle relative to east',
+    'mow_angle_offset_is_absolute': Field('Angle relative to east',
                                           'Measure the fill angle from east when enabled.', False, live=False),
 }
-PREFIX = '/mower_logic/'
 
 
 class Settings:
@@ -105,33 +103,20 @@ class Settings:
 
     def read(self):
         raw, config = read_config(self.path)
-        if type(config.get('schema_version')) is not int or config['schema_version'] != 2:
-            raise ValueError('Expected installation configuration schema version 2')
-        nested(config)
+        if type(config.get('schema_version')) is not int or config['schema_version'] != 3:
+            raise ValueError('Expected installation configuration schema version 3')
+        mission_settings(config)
         return hashlib.sha256(raw).hexdigest(), config
 
     @staticmethod
     def values(config):
-        logic, overrides = nested(config)
-        values = {}
-        for name, field in FIELDS.items():
-            value = overrides.get(field.ros_name, logic.get(name, field.default))
-            values[PREFIX + name] = field.validate(value)
-        return values
+        mission = mission_settings(config)
+        return {name: field.validate(mission.get(name, field.default)) for name, field in FIELDS.items()}
 
     def describe(self):
         revision, config = self.read()
-        _, overrides = nested(config)
-        values = self.values(config)
-        schema = {}
-        for name, field in FIELDS.items():
-            info = field.metadata()
-            if field.ros_name in overrides:
-                info['readOnly'] = True
-                info['live_editable'] = False
-                info['reason_code'] = 'NODE_OVERRIDE'
-            schema[PREFIX + name] = info
-        return {'schema': 1, 'revision': revision, 'values': values, 'fields': schema}
+        return {'schema': 1, 'revision': revision, 'values': self.values(config),
+                'fields': {name: field.metadata() for name, field in FIELDS.items()}}
 
     def preview(self, params):
         revision, config = self.read()
@@ -182,7 +167,7 @@ class Settings:
         revision, config = self.read()
         if expected is not None and revision != expected:
             raise conflict(revision)
-        return self.normalize(config, edits, live_only=True)
+        return self.normalize(edits, live_only=True)
 
     def rollback(self, params):
         if not isinstance(params, dict) or set(params) != {'expected_revision'}:
@@ -192,47 +177,38 @@ class Settings:
         revision, config = self.read()
         if revision != expected:
             raise conflict(revision)
-        _, overrides = nested(config)
         values = self.values(config)
-        return {PREFIX + name: values[PREFIX + name] for name, field in FIELDS.items()
-                if field.live and field.ros_name not in overrides}
+        return {name: values[name] for name, field in FIELDS.items() if field.live}
 
     @staticmethod
-    def normalize(config, edits, *, live_only=False):
-        _, overrides = nested(config)
+    def normalize(edits, *, live_only=False):
         updates = {}
-        for full, value in edits.items():
-            field = FIELDS.get(full.removeprefix(PREFIX)) if full.startswith(PREFIX) else None
+        for name, value in edits.items():
+            field = FIELDS.get(name)
             if field is None:
                 raise ValueError('A requested parameter is outside the editable settings')
             if live_only and not field.live:
                 raise ValueError(f'{field.label} takes effect after restart. Save it using the local owner connection.')
-            if field.ros_name in overrides:
-                raise ValueError(f'{field.label} is set by a node override')
-            updates[full] = field.validate(value)
+            updates[name] = field.validate(value)
         return updates
 
     def edit(self, config, edits):
-        logic, _ = nested(config)
-        updates = self.normalize(config, edits)
-        for full, value in updates.items():
-            logic[full.removeprefix(PREFIX)] = value
+        updates = self.normalize(edits)
+        mission_settings(config).update(updates)
         effective = self.values(config)
-        if effective[PREFIX + 'outline_overlap_count'] > effective[PREFIX + 'outline_count']:
+        if effective['outline_overlap_count'] > effective['outline_count']:
             raise ValueError('Outline overlap count must not exceed outline count')
         return updates
 
 
-def nested(config):
-    params = config.setdefault('parameters', {})
-    nodes = config.get('nodes', {})
-    if not isinstance(params, dict) or not isinstance(nodes, dict):
-        raise ValueError('Invalid installation settings maps')
-    logic = params.setdefault('mower_logic', {})
-    overrides = nodes.get('mission', {})
-    if not isinstance(logic, dict) or not isinstance(overrides, dict):
-        raise ValueError('Invalid mission settings maps')
-    return logic, overrides
+def mission_settings(config):
+    nodes = config.setdefault('nodes', {})
+    if not isinstance(nodes, dict):
+        raise ValueError('Invalid installation node settings')
+    mission = nodes.setdefault('mission', {})
+    if not isinstance(mission, dict):
+        raise ValueError('Invalid mission settings')
+    return mission
 
 
 def conflict(revision):

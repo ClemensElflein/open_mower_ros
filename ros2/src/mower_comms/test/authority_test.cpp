@@ -66,13 +66,13 @@ int main() {
   check(evidence_time >= arrival + 1949ms && evidence_time <= arrival + 1951ms);
   check(panel_context("Cutting") == "mowing" && panel_context("DockApproach") == "docking" &&
       panel_context("Ready") == "idle" && panel_context("Recording") == "area_recording");
-  check(panel_action("mower_logic:idle/start_mowing", "idle") == "StartMowing");
-  check(panel_action("mower_logic:mowing/continue", "paused") == "Resume");
-  check(panel_action("mower_logic:mowing/abort_mowing", "mowing") == "Dock");
-  check(panel_action("mower_logic:mowing/pause", "mowing") == "Pause");
-  check(panel_action("mower_logic:mowing/skip_area", "mowing") == "SkipArea");
-  check(panel_action("mower_logic:mowing/skip_path", "mowing") == "SkipSegment");
-  check(panel_action("mower_logic/reset_emergency", "emergency") == "AcknowledgeEmergency");
+  check(panel_action("StartMowing", "idle") == "StartMowing");
+  check(panel_action("Resume", "paused") == "Resume");
+  check(panel_action("Dock", "mowing") == "Dock");
+  check(panel_action("Pause", "mowing") == "Pause");
+  check(panel_action("SkipArea", "mowing") == "SkipArea");
+  check(panel_action("SkipSegment", "mowing") == "SkipSegment");
+  check(panel_action("AcknowledgeEmergency", "emergency") == "AcknowledgeEmergency");
   check(panel_action("v1/s1", "idle") == "StartRecording" && panel_action("v1/s1", "mowing") == "Pause");
   check(panel_action("v1/home", "area_recording") == "DiscardRecording");
   for (const auto* recovery : {"RecoveryBackup", "RecoveryForward"}) {

@@ -28,12 +28,6 @@ class History:
             CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, stamp REAL);
             CREATE TABLE IF NOT EXISTS active_outing(
                 slot INTEGER PRIMARY KEY CHECK(slot = 1), mission TEXT, job TEXT, sequence TEXT, session TEXT);
-
-            CREATE TABLE IF NOT EXISTS legacy_history_sources(name TEXT PRIMARY KEY, digest TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS legacy_events(seq INTEGER PRIMARY KEY, day TEXT, payload TEXT);
-            CREATE TABLE IF NOT EXISTS legacy_jobs(job TEXT PRIMARY KEY, stamp INTEGER);
-            CREATE TABLE IF NOT EXISTS legacy_segments(
-                seq INTEGER PRIMARY KEY, job TEXT REFERENCES legacy_jobs(job), payload TEXT);
         ''')
 
     def close(self):
@@ -92,37 +86,28 @@ class History:
         if date is None:
             date = datetime.datetime.now().strftime('%Y%m%d')
         size = self.db.execute(
-            'SELECT SUM(length(CAST(payload AS BLOB)) + 1) FROM ('
-            'SELECT payload FROM legacy_events WHERE day = ? UNION ALL SELECT payload FROM events WHERE day = ?)',
-            (date, date),
+            'SELECT SUM(length(CAST(payload AS BLOB)) + 1) FROM events WHERE day = ?', (date,),
         ).fetchone()[0]
-        self.check_size(size)
+        if size and size > MAX_HISTORY_RESPONSE:
+            raise RpcError(-32004, 'History exceeds the maximum MQTT response size',
+                           {'reason_code': 'HISTORY_RESPONSE_TOO_LARGE'})
         return [decode(row[0]) for row in self.db.execute(
-            'SELECT payload FROM legacy_events WHERE day = ? ORDER BY seq', (date,),
-        )] + [decode(row[0]) for row in self.db.execute(
             'SELECT payload FROM events WHERE day = ? ORDER BY seq', (date,),
         )]
 
     def dates(self):
-        return [row[0] for row in self.db.execute('SELECT day FROM events UNION SELECT day FROM legacy_events ORDER BY day DESC')]
+        return [row[0] for row in self.db.execute('SELECT DISTINCT day FROM events ORDER BY day DESC')]
 
     def jobs(self):
         return [{'job_id': job, 'timestamp': stamp} for job, stamp in self.db.execute(
-            'SELECT job, MIN(stamp) AS start FROM (SELECT job, stamp FROM points UNION ALL '
-            'SELECT job, stamp FROM legacy_jobs) GROUP BY job ORDER BY start DESC, job',
+            'SELECT job, MIN(stamp) AS start FROM points GROUP BY job ORDER BY start DESC, job',
         )]
 
     def track(self, job):
         if not job:
             jobs = self.jobs()
             job = jobs[0]['job_id'] if jobs else ''
-        archive_size = self.db.execute(
-            'SELECT SUM(length(CAST(payload AS BLOB)) + 1) FROM legacy_segments WHERE job = ?', (job,),
-        ).fetchone()[0]
-        self.check_size(archive_size)
-        segments = [decode(row[0]) for row in self.db.execute(
-            'SELECT payload FROM legacy_segments WHERE job = ? ORDER BY seq', (job,),
-        )]
+        segments = []
         previous = None
         for stamp, raw, x, y in self.db.execute(
             'SELECT stamp, attrs, x, y FROM points WHERE job = ? ORDER BY seq', (job,),
@@ -131,15 +116,9 @@ class History:
                 segments.append({'attributes': decode(raw), 'started_at': stamp, 'points': []})
                 previous = raw
             segments[-1]['points'].append([x, y])
-        if job and not segments and not self.db.execute('SELECT 1 FROM legacy_jobs WHERE job = ?', (job,)).fetchone():
+        if job and not segments:
             return {'error': 'not found'}
         return {'segments': segments, 'buffer': []}
-
-    @staticmethod
-    def check_size(size):
-        if size and size > MAX_HISTORY_RESPONSE:
-            raise RpcError(-32004, 'History exceeds the maximum MQTT response size',
-                           {'reason_code': 'HISTORY_RESPONSE_TOO_LARGE'})
 
     def delete_events(self, date):
         with self.db:
@@ -147,8 +126,7 @@ class History:
             selected = self.dates()
             if date is not None:
                 selected = [day for day in selected if day == date]
-            for table in ('events', 'legacy_events'):
-                self.db.executemany(f'DELETE FROM {table} WHERE day = ?', ((day,) for day in selected))
+            self.db.executemany('DELETE FROM events WHERE day = ?', ((day,) for day in selected))
         return {'deleted': len(selected)}
 
     def delete_track(self, job, current_job):
@@ -158,6 +136,5 @@ class History:
             protected = {current_job, outing[0] if outing else ''}
             selected = [entry['job_id'] for entry in self.jobs()
                         if entry['job_id'] not in protected and (job is None or entry['job_id'] == job)]
-            for table in ('points', 'legacy_segments', 'legacy_jobs'):
-                self.db.executemany(f'DELETE FROM {table} WHERE job = ?', ((key,) for key in selected))
+            self.db.executemany('DELETE FROM points WHERE job = ?', ((key,) for key in selected))
         return {'deleted': len(selected)}

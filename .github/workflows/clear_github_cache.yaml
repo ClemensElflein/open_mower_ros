@@ -2,7 +2,7 @@ name: Clear cache
 
 # Manual helper: deletes the repository's Actions caches. Without a prefix everything is
 # removed - including the render cache, which then has to be rebuilt with TTS requests
-# (see the render job in build-image.yaml), so use the prefix to clear a single family.
+# (see render-sounds.yaml), so use the prefix to clear a single family.
 on:
   workflow_dispatch:
     inputs:

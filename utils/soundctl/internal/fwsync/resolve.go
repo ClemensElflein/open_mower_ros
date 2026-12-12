@@ -12,7 +12,7 @@ import (
 // The firmware only knows the flat /sounds/<file> contract, but on the host the
 // same logical file can live in three places: the image (read only, shipped),
 // a language sub directory of the image (pre-rendered by the CI) and the
-// writable overlay (--sounds-dir, on the mower /data/sounds, holding the
+// writable overlay (--sounds-dir, on the mower /var/lib/openmower/data/sounds, holding the
 // customised / re-rendered files). Find and Candidates implement the precedence
 // "runtime before image, language specific before shared", so a customised file
 // always wins over the shipped one without copying anything around.

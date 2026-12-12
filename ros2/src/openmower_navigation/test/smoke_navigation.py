@@ -167,23 +167,6 @@ class rclpy_client:
         self.node.destroy_client(self.client)
 
 
-def legacy_fixture(node):
-    from openmower_interfaces.msg import LegacyCoveragePath
-    from openmower_interfaces.srv import LegacyPlanPath
-
-    def plan(request, response):
-        if request.angle == 0.8:
-            time.sleep(0.7)
-        strip = LegacyCoveragePath(classification=LegacyCoveragePath.CUT, direction=1)
-        strip.path = Path(header=node.pose(1.0, 2.0).header,
-                          poses=[node.pose(1.0 + index * 0.1, 2.0) for index in range(30)])
-        response.success = True
-        response.paths = [strip]
-        return response
-
-    node.create_service(LegacyPlanPath, 'coverage/legacy/plan_path', plan)
-
-
 def assert_costmaps(node, namespace, footprint, padding, inflation):
     wanted = ['footprint', 'footprint_padding', 'plugins', 'global_frame', 'robot_base_frame',
               'rolling_window', 'inflation_layer.inflation_radius']
@@ -450,24 +433,13 @@ def smoke(node, provider, coverage_only=False):
         else:
             raise AssertionError('Fields2Cover trial accepted a turn radius requiring unqualified transit')
         goal.min_turn_radius = 0.0
-    if provider == 'legacy':
-        legacy_fixture(node)
-        goal.angle = 0.8
-        try:
-            node.action(PlanCoverage, 'coverage/plan', goal)
-        except RuntimeError as error:
-            if 'coverage request expired' not in str(error):
-                raise
-        else:
-            raise AssertionError('late legacy response was accepted')
-        goal.angle = 0.1
     result = node.action(PlanCoverage, 'coverage/plan', goal)
     assert result.success and result.plan_id.startswith('plan:') and result.provider == provider
     if provider == 'fields2cover':
         assert result.provider_version.startswith('2.1.1/')
         assert all(segment.kind == segment.CUT and segment.outline_classification == segment.INFILL
                    for segment in result.segments)
-    assert len(result.segments) >= (1 if provider == 'legacy' else 10)
+    assert len(result.segments) >= 10
     goal.preview_only = True
     preview = node.action(PlanCoverage, 'coverage/plan', goal)
     assert preview.plan_id == result.plan_id.replace('plan:', 'preview:')
@@ -526,7 +498,7 @@ def smoke(node, provider, coverage_only=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--provider', choices=['slic3r', 'example', 'legacy', 'fields2cover'], default='slic3r')
+    parser.add_argument('--provider', choices=['slic3r', 'example', 'fields2cover'], default='slic3r')
     parser.add_argument('--coverage-only', action='store_true')
     args = parser.parse_args()
     rclpy.init()

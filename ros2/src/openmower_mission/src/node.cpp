@@ -244,7 +244,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   dock_approach_distance_ = positive("dock_approach_distance", 1.0);
   dock_contact_search_distance_ = positive("dock_contact_search_distance", 0.12, true);
   if (dock_contact_search_distance_ > 100.0)
-    throw std::invalid_argument("dock_contact_search_distance exceeds the 100 metre legacy setting range");
+    throw std::invalid_argument("dock_contact_search_distance exceeds the 100 metre setting range");
   undock_distance_ = declare_parameter("undock_distance", -1.0);
   undock_angled_distance_ = positive("undock_angled_distance", 0.0, true);
   undock_angle_ = declare_parameter("undock_angle_degrees", 0.0) * std::numbers::pi / 180.0;
@@ -267,7 +267,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   const auto approach_attempts = declare_parameter("max_first_point_attempts", 3);
   if (gps_timeout_ > 60.0 || max_position_accuracy_ < 0.01 || max_position_accuracy_ > 1.0 ||
       docking_extra_time_ > 1.0 || approach_attempts < 1 || approach_attempts > 10) {
-    throw std::invalid_argument("Invalid legacy mission settings");
+    throw std::invalid_argument("Invalid mission settings");
   }
   max_first_point_attempts_ = static_cast<unsigned>(approach_attempts);
   redock_enabled_ = declare_parameter("docking_redock", false);
@@ -318,52 +318,7 @@ MissionNode::MissionNode() : Node("openmower_mission") {
   coverage_settings_.outline_overlap_count = static_cast<std::uint8_t>(overlap);
 
   try {
-    const bool native_checkpoint = std::filesystem::exists(checkpoint_path_);
     checkpoint_ = read_checkpoint(checkpoint_path_);
-    const auto legacy_marker = std::filesystem::path(checkpoint_path_.string() + ".legacy.json");
-    const auto legacy_bag = checkpoint_path_.parent_path() / "checkpoint.bag";
-    if (!native_checkpoint && (std::filesystem::exists(legacy_marker) || std::filesystem::exists(legacy_bag))) {
-      checkpoint_.job_id = "legacy-checkpoint";
-      checkpoint_.plan_id = "legacy:unverified";
-      if (std::filesystem::exists(legacy_marker)) {
-        try {
-          std::ifstream input(legacy_marker);
-          const auto legacy = Json::parse(input);
-          if (legacy.at("format") != 1 || legacy.at("verified") != false) {
-            throw std::invalid_argument("Unsupported legacy checkpoint marker");
-          }
-          const auto index_field = [&](const char* key) {
-            const auto index = legacy.at(key).get<std::int64_t>();
-            if (index < 0 || index > std::numeric_limits<std::uint32_t>::max()) {
-              throw std::invalid_argument("Invalid legacy checkpoint index");
-            }
-            return static_cast<std::size_t>(index);
-          };
-          const auto area = index_field("area_index");
-          const auto path = index_field("path_index");
-          const auto sample = index_field("progress_index");
-          const auto angle = legacy.at("angle_increment_sum").get<double>();
-          if (!std::isfinite(angle)) throw std::invalid_argument("Invalid legacy mowing angle");
-          const auto job = legacy.at("job_id").get<std::string>();
-          if (!job.empty()) checkpoint_.job_id = job;
-          if (job.empty() && area == 0 && path == 0 && sample == 0 && legacy.contains("plan_digest") &&
-              legacy.at("plan_digest").get<std::string>().empty()) {
-            checkpoint_.job_id.clear();
-            checkpoint_.plan_id.clear();
-          }
-          checkpoint_.segment = path;
-          checkpoint_.confirmed = sample;
-          checkpoint_.angle_offset = std::remainder(angle, 360.) * std::numbers::pi / 180.;
-        } catch (const std::exception& error) {
-          RCLCPP_WARN(get_logger(), "Preserving unreadable legacy checkpoint marker: %s", error.what());
-        }
-      }
-      write_checkpoint(checkpoint_path_, checkpoint_);
-    }
-    if (checkpoint_.plan_id == "legacy:unverified") {
-      reason_ = "LEGACY_PLAN_UNVERIFIED";
-      detail_ = "Choose an active area to restart, or discard the imported job.";
-    }
     receipts_ = std::make_unique<Receipts>(checkpoint_path_.string() + ".receipts.sqlite3");
     recovery_action_ = checkpoint_.pending_action;
     restart_required_ = !checkpoint_.job_id.empty() && checkpoint_.digest.empty() &&
@@ -680,12 +635,10 @@ Conditions MissionNode::conditions() const {
   c.manual_mowing = manual_mowing_;
   c.manual_pause = manual_pause_mowing_;
   if (state_ == State::Recording && recording_) {
-    c.legacy_recording = recording_->legacy;
     c.recording_collecting = recording_->collecting;
     c.recording_automatic = recording_->automatic;
     c.recording_polygon = recording_->type != "dock";
-    c.recording_polygon_ready =
-        !recording_->area_id.empty() || (c.recording_polygon && recording_->samples.size() >= 3);
+    c.recording_polygon_ready = recording_->has_closed_polygon || recording_->samples.size() >= 3;
   }
   c.manual_input = state_ == State::Recording && recording_ && recording_->neutral_seen && manual_velocity_ &&
                    fresh(manual_velocity_->header.stamp, manual_received_, 0.2) &&
@@ -1544,15 +1497,15 @@ std::string_view MissionNode::command(Command action, const std::string& argumen
       return {};
     case Command::Record: {
       if (map_.revision().empty()) throw std::invalid_argument("Wait for the map service before recording.");
-      if (!argument.empty() && argument != "manual" && argument != "automatic" && argument != "legacy") {
-        throw std::invalid_argument("Choose manual, automatic or legacy recording.");
+      if (!argument.empty() && argument != "paused" && argument != "manual" && argument != "automatic") {
+        throw std::invalid_argument("Choose paused, manual or automatic recording.");
       }
       publish_outputs(true);
       Recording recording;
       recording.map = map_.edit();
       recording.revision = map_.revision();
-      recording.collecting = argument == "automatic";
-      recording.legacy = argument == "legacy";
+      recording.collecting = argument == "automatic" || argument == "manual";
+      recording.automatic = argument != "manual";
       recording_ = std::move(recording);
       dispatch_outcome(outcome(state_, action, conditions()), "RECORDING_STARTED");
       return {};
@@ -1599,17 +1552,22 @@ std::string_view MissionNode::command(Command action, const std::string& argumen
       transition_to(state_, "MANUAL_MOWING_AUTHORIZED", {});
       return {};
     case Command::StopManualMowing: stop_manual_mowing("MANUAL_MOWING_STOPPED"); return {};
-    case Command::RecordHole:
-    case Command::RecordNavigation:
     case Command::RecordDock:
       if (!recording_) throw std::logic_error("Recording is not initialized");
-      if (action == Command::RecordDock && (argument == "sample" || argument == "legacy")) {
+      if (argument == "sample") {
         sample_dock();
-        return {};
+      } else {
+        if (!argument.empty()) throw std::invalid_argument("Use sample to capture a docking pose.");
+        finish_recording_part();
+        recording_->type = "dock";
+        recording_->collecting = false;
       }
+      return {};
+    case Command::RecordHole:
+    case Command::RecordNavigation:
       finish_recording_part();
-      recording_->type =
-          action == Command::RecordHole ? "obstacle" : (action == Command::RecordNavigation ? "nav" : "dock");
+      recording_->type = action == Command::RecordHole ? "obstacle" : "nav";
+      recording_->collecting = true;
       return {};
     case Command::SaveRecording:
       if (argument == "mow_keep" || argument == "navigation_keep") {
@@ -1629,7 +1587,7 @@ std::string_view MissionNode::command(Command action, const std::string& argumen
     }
     case Command::DiscardRecordingDraft:
       stop_manual_mowing("MANUAL_MOWING_STOPPED");
-      reset_recording_draft(true);
+      reset_recording_draft();
       transition_to(state_, "RECORDING_DRAFT_DISCARDED", {});
       return {};
     case Command::DiscardRecording:
@@ -1698,6 +1656,7 @@ void MissionNode::finish_recording_part() {
     if (recording.area_id.empty() && (recording.type == "mow" || recording.type == "nav")) recording.area_id = id;
     Json area{{"id", id}, {"outline", outline}, {"properties", {{"type", recording.type}}}};
     recording.map["areas"].push_back(std::move(area));
+    recording.has_closed_polygon = true;
   }
   samples.clear();
   recording_pub_->publish(nav_msgs::msg::Path{});
@@ -1717,13 +1676,15 @@ void MissionNode::toggle_recording() {
 
 void MissionNode::sample_dock() {
   if (recording_->type != "dock") {
-    if (recording_->collecting || !recording_->samples.empty() || !recording_->area_id.empty()) {
+    if ((recording_->collecting && recording_->automatic) || !recording_->samples.empty() ||
+        recording_->has_closed_polygon) {
       throw std::invalid_argument("Save or discard the current polygon before recording a dock.");
     }
     if (!conditions().position_ready || !conditions().heading_ready) {
       throw std::invalid_argument("A fresh pose and verified heading are required to record the dock.");
     }
     recording_->type = "dock";
+    recording_->collecting = false;
   }
   record_sample();
   if (recording_->samples.size() == 2) {
@@ -1733,12 +1694,10 @@ void MissionNode::sample_dock() {
   }
 }
 
-void MissionNode::reset_recording_draft(bool preserve_collection_mode) {
-  const auto legacy = recording_->legacy;
-  const auto automatic = !preserve_collection_mode || recording_->automatic;
+void MissionNode::reset_recording_draft() {
+  const auto automatic = recording_->automatic;
   const auto neutral_seen = recording_->neutral_seen;
   recording_ = Recording{};
-  recording_->legacy = legacy;
   recording_->automatic = automatic;
   recording_->neutral_seen = neutral_seen;
   recording_->map = map_.edit();
@@ -1799,7 +1758,7 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
         }
         map_ = Map(response->revision, data, dock_approach_distance_);
         if (keep_recording && state_ == State::Recording) {
-          reset_recording_draft(recording_->legacy);
+          reset_recording_draft();
           transition_to(state_, docking ? "DOCK_RECORDING_SAVED" : "RECORDING_SAVED", {});
           return;
         }

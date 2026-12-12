@@ -25,7 +25,7 @@ type Options struct {
 	Volume       int // master volume 0..100; < 0 leaves the firmware value unchanged
 
 	// SoundsDir is the writable overlay that holds customised / re-rendered
-	// files (on the mower /data/sounds). It takes precedence over sound_path,
+	// files (on the mower /var/lib/openmower/data/sounds). It takes precedence over sound_path,
 	// which stays read-only. Empty means "read everything from sound_path".
 	SoundsDir string
 

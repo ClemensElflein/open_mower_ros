@@ -8,8 +8,8 @@ const {settingsActivation} = await import('../owner_ui/app.js');
 delete globalThis.document;
 
 const fields = {
-  '/mower_logic/outline_count': {apply_mode: 'idle'},
-  '/mower_logic/docking_waiting_time': {apply_mode: 'restart'},
+  outline_count: {apply_mode: 'idle'},
+  docking_waiting_time: {apply_mode: 'restart'},
 };
 const [outline, docking] = Object.keys(fields);
 const view = effective_values => ({
@@ -19,7 +19,7 @@ const view = effective_values => ({
   requires_restart: true,
 });
 
-test('a saved live edit can be applied while idle even when the legacy flag is true', () => {
+test('a saved live edit can be applied while idle when other changes require a restart', () => {
   assert.deepEqual(settingsActivation(view({[outline]: 2, [docking]: 4}), [outline]), [
     'Apply them while idle.',
   ]);

@@ -1,0 +1,136 @@
+{
+  "gpio": [
+    {
+      "name": "Front left wheel lift",
+      "line": "GPIO10",
+      "active": "low",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "Front right wheel lift",
+      "line": "GPIO11",
+      "active": "low",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "Top stop button 1",
+      "line": "GPIO12",
+      "active": "low",
+      "emergency": {
+        "reason": "stop",
+        "delay": 10
+      }
+    },
+    {
+      "name": "Top stop button 2",
+      "line": "GPIO13",
+      "active": "low",
+      "emergency": {
+        "reason": "stop",
+        "delay": 10
+      }
+    }
+  ],
+  "yf_cover_ui": [
+    {
+      "name": "CoverUI Protocol",
+      "id": "protocol",
+      "value": "om"
+    },
+    {
+      "name": "CoverUI stop button 1",
+      "channel": "stop1",
+      "emergency": {
+        "reason": "stop",
+        "delay": 10
+      }
+    },
+    {
+      "name": "CoverUI stop button 2",
+      "channel": "stop2",
+      "emergency": {
+        "reason": "stop",
+        "delay": 10
+      }
+    },
+    {
+      "name": "CoverUI lift sensor 1",
+      "channel": "lift",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "CoverUI lift sensor 2",
+      "channel": "liftx",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "CoverUI Home/docking button",
+      "channel": "button",
+      "button_id": 2,
+      "actions": {
+        "mowing/short": "Dock",
+        "paused/short": "Dock"
+      }
+    },
+    {
+      "name": "CoverUI play/start button",
+      "channel": "button",
+      "button_id": 3,
+      "actions": {
+        "idle/short": "StartMowing",
+        "mowing/short": "Pause",
+        "paused/short": "Resume",
+        "idle/long": "AcknowledgeEmergency",
+        "mowing/long": "AcknowledgeEmergency",
+        "paused/long": "AcknowledgeEmergency",
+        "docking/long": "AcknowledgeEmergency",
+        "undocking/long": "AcknowledgeEmergency",
+        "area_recording/long": "AcknowledgeEmergency"
+      }
+    },
+    {
+      "name": "CoverUI S1 button",
+      "channel": "button",
+      "button_id": 4,
+      "actions": {
+        "idle/short": "StartMowing",
+        "mowing/short": "Pause",
+        "paused/short": "Resume"
+      }
+    },
+    {
+      "name": "CoverUI S2/home button",
+      "channel": "button",
+      "button_id": 5,
+      "actions": {
+        "mowing/short": "Dock",
+        "paused/short": "Dock"
+      }
+    },
+    {
+      "name": "CoverUI lock/reset button (long press)",
+      "channel": "button",
+      "button_id": 6,
+      "actions": {
+        "idle/long": "AcknowledgeEmergency",
+        "mowing/long": "AcknowledgeEmergency",
+        "paused/long": "AcknowledgeEmergency",
+        "docking/long": "AcknowledgeEmergency",
+        "undocking/long": "AcknowledgeEmergency",
+        "area_recording/long": "AcknowledgeEmergency"
+      }
+    }
+  ]
+}

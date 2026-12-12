@@ -3,8 +3,8 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 provider=${1:-slic3r}
-if [[ $provider != slic3r && $provider != example && $provider != legacy && $provider != fields2cover ]]; then
-    echo 'Usage: run_smoke.sh [slic3r|example|legacy|fields2cover] [ARTIFACT_DIRECTORY]' >&2
+if [[ $provider != slic3r && $provider != example && $provider != fields2cover ]]; then
+    echo 'Usage: run_smoke.sh [slic3r|example|fields2cover] [ARTIFACT_DIRECTORY]' >&2
     exit 2
 fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-77}"
@@ -32,11 +32,7 @@ trap cleanup EXIT
 
 setsid ros2 run openmower_map map_server >map.log 2>&1 &
 pids+=("$!")
-provider_arguments=()
-if [[ $provider == legacy ]]; then
-    provider_arguments+=(--ros-args -p planning_timeout_s:=0.3)
-fi
-setsid ros2 run openmower_coverage "${provider}_provider" "${provider_arguments[@]}" >provider.log 2>&1 &
+setsid ros2 run openmower_coverage "${provider}_provider" >provider.log 2>&1 &
 pids+=("$!")
 setsid ros2 run openmower_coverage coverage_server --ros-args \
     -p "provider_action:=coverage/providers/$provider" >coverage.log 2>&1 &

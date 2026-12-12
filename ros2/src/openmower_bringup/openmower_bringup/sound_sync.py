@@ -18,46 +18,41 @@ RETRY_DELAY = 20.0
 ATTEMPTS = 3
 RUN_LIMIT = 300
 STOP_GRACE = 3.0
-LEGACY_DEFINITIONS = Path("/opt/open_mower_ros/src/open_mower/params")
-LEGACY_SOUNDS = Path("/opt/open_mower_ros/sounds")
 
 
 def sound_parameters(config, source, data, share, comms):
     if config["hardware"]["profile"] != "v2" or comms["profile"] != "v2":
         return None
-    settings = mapping(config.get("parameters", {}).get("ll", {}).get("services", {}).get("sound", {}), "ll.services.sound")
+    settings = mapping(config.get("firmware", {}).get("services", {}).get("sound", {}), "firmware.services.sound")
     enabled = settings.get("enabled", False)
     if type(enabled) is not bool:
-        raise ConfigError("ll.services.sound.enabled must be a YAML boolean")
+        raise ConfigError("firmware.services.sound.enabled must be a YAML boolean")
     if not enabled:
         return None
 
     def path(key, default):
         value = settings.get(key, str(default))
         if not isinstance(value, str) or not value.strip() or "\0" in value or "\n" in value:
-            raise ConfigError(f"ll.services.sound.{key} must name a local path")
+            raise ConfigError(f"firmware.services.sound.{key} must name a local path")
         chosen = Path(value).expanduser()
         return chosen if chosen.is_absolute() else source.parent / chosen
 
-    installed = share / "legacy/params"
+    installed = share / "config/sounds"
     if "config_file" in settings:
         definition = path("config_file", "")
-        if definition.parent == LEGACY_DEFINITIONS:
-            definition = installed / definition.name
     else:
         language = settings.get("language", "en")
         if not isinstance(language, str) or not re.fullmatch(r"[a-z]{2}", language):
-            raise ConfigError("ll.services.sound.language must be a two-letter sound definition name")
+            raise ConfigError("firmware.services.sound.language must be a two-letter sound definition name")
         definition = installed / f"sounds_{language}.yaml"
 
     volume = settings.get("volume", -1)
     if type(volume) is not int or not -1 <= volume <= 100:
-        raise ConfigError("ll.services.sound.volume must be -1 or an integer from 0 to 100")
+        raise ConfigError("firmware.services.sound.volume must be -1 or an integer from 0 to 100")
 
     sound_path = ""
     if "sound_path" in settings:
-        override = path("sound_path", "")
-        sound_path = str(share / "sounds" if override == LEGACY_SOUNDS else override)
+        sound_path = str(path("sound_path", ""))
     elif definition.parent == installed:
         sound_path = str(share / "sounds")
     bind = comms.get("bind_ip", "127.0.0.1")

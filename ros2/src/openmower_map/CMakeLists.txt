@@ -4,7 +4,7 @@ project(openmower_map)
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 ament_python_install_package(${PROJECT_NAME})
-install(PROGRAMS scripts/map_server scripts/import_map DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/map_server DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)

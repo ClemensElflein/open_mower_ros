@@ -20,25 +20,17 @@ import (
 )
 
 const (
-	// DataDir is the writable data partition of the mower (a mount in the OS image,
-	// ./data in docker-simulation).
-	DataDir = "/data"
+	// DataDir is the default ROS 2 installation data directory.
+	DataDir = "/var/lib/openmower/data"
 	// SoundsDirName is the sound overlay below DataDir.
 	SoundsDirName = "sounds"
 
-	// DefaultElevenLabsKeyFile is where the mower keeps the ElevenLabs key. The
-	// sounds overlay is the one directory every user who customises sounds mounts
-	// anyway, and it lives on the data partition, so the key needs no extra volume
-	// and survives image updates. It is never uploaded (sync only sends the files
-	// named in sounds_*.yaml) and never deleted (cleanup compares the low level's
-	// listing against those names) - hence the dot-file name.
-	DefaultElevenLabsKeyFile = "/data/sounds/.elevenlabs.key"
-	// DefaultCartesiaKeyFile is the same trick for the Cartesia key.
-	DefaultCartesiaKeyFile = "/data/sounds/.cartesia.key"
+	// Keys for manual rendering live with the persistent sound overlay.
+	DefaultElevenLabsKeyFile = DataDir + "/" + SoundsDirName + "/.elevenlabs.key"
+	DefaultCartesiaKeyFile   = DataDir + "/" + SoundsDirName + "/.cartesia.key"
 )
 
-// SoundsDir returns the writable overlay: $OPENMOWER_SOUNDS_DIR, else /data/sounds
-// when the data partition exists, else "" (image only).
+// SoundsDir uses OPENMOWER_SOUNDS_DIR or the sound overlay under the default data directory.
 func SoundsDir() string {
 	if d := os.Getenv("OPENMOWER_SOUNDS_DIR"); d != "" {
 		return d
@@ -46,10 +38,8 @@ func SoundsDir() string {
 	return DataSoundsDir(DataDir, isDirectory)
 }
 
-// DataSoundsDir is the /data part of SoundsDir. Only the data partition has to
-// exist: the overlay directory itself is created by the first render
-// (`soundctl tts`), so a mower with a fresh data partition still gets its
-// announcements instead of writing into the read-only image.
+// DataSoundsDir finds the sound overlay under an existing data directory.
+// The first manual render creates the overlay itself if needed.
 func DataSoundsDir(data string, isDir func(string) bool) string {
 	if !isDir(data) {
 		return ""

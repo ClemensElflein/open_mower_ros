@@ -1,0 +1,26 @@
+schema_version: 3
+hardware:
+  profile: v1
+  model: CUSTOM
+  commissioned: false
+  enable_blade: false
+  # Measure the chassis polygon around base_link in meters before commissioning.
+  footprint: null
+  bridge:
+    # Enter the actual serial device paths and fitted ESC types before starting the bridge.
+    board_port: ""
+    left.port: ""
+    right.port: ""
+    left.type: xesc_mini
+    right.type: xesc_mini
+    # Declare blade.port, blade.type and blade.has_motor_temp for the fitted ESC before enabling mowing.
+telemetry:
+  level: NONE
+firmware:
+  services:
+    gps: {}
+    # Set wheel_distance_m and ticks_per_m from measured wheel geometry and encoders.
+    diff_drive: {}
+nodes:
+  # Set linear_mps_per_duty and angular_rps_per_duty from drive calibration.
+  mower_comms: {}

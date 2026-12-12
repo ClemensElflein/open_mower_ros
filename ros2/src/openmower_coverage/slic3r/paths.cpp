@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Outline traversal and fill adapted from src/lib/slic3r_coverage_planner/src/coverage_planner.cpp.
+// Outline traversal and fill adapted from OpenMower’s Slic3r coverage planner (commit 99a9fdf).
 
 #include <algorithm>
 #include <cmath>

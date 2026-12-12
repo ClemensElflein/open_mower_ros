@@ -10,7 +10,7 @@ from openmower_teleop.profiles import AUTO, DOCK, MOWING, NAVIGATION, POLYGON, S
     ('steam_touch', (3, 2), 14, 3, 4, (6, 17), (6, 18)),
     ('switch_pro', (1, 0), 0, 1, 3, (2, 10), (2, 9)),
 ])
-def test_legacy_linux_positions(name, axes, deadman, polygon, dock, nav, mow):
+def test_linux_positions(name, axes, deadman, polygon, dock, nav, mow):
     profile = PROFILES[name]
     axis = [0.0] * 10
     axis[axes[0]], axis[axes[1]] = 0.35, -0.75

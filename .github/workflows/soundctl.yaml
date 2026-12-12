@@ -16,23 +16,24 @@ on:
     branches:
       - "main"
       - "releases/**"
-      - "v2"
+      - "ros2"
     paths:
       - "utils/soundctl/**"
       - "services"
       - "services/**"
       - "sounds/**"
-      - "src/open_mower/params/sounds_*.yaml"
+      - "ros2/src/openmower_bringup/config/sounds/sounds_*.yaml"
       - ".github/workflows/soundctl.yaml"
   pull_request:
     branches:
       - "main"
+      - "ros2"
     paths:
       - "utils/soundctl/**"
       - "services"
       - "services/**"
       - "sounds/**"
-      - "src/open_mower/params/sounds_*.yaml"
+      - "ros2/src/openmower_bringup/config/sounds/sounds_*.yaml"
       - ".github/workflows/soundctl.yaml"
   workflow_dispatch:
 
@@ -81,21 +82,15 @@ jobs:
 
       # Gate the shipped definitions: ids/types/ranges against the shared
       # sound_service.json, and 16 kHz mono for every referenced MP3. The
-      # announcements that only a `tts:` text produces are reported as "pending"
-      # (they are rendered on the mower), so no ffmpeg/engine is needed here.
+      # Text variants without a render are reported as pending. This job needs
+      # neither synthesis credentials nor ffmpeg.
       - name: validate the shipped sound definitions
         run: |
           # Every shipped definition, the same set render-sounds.yaml renders.
-          for cfg in ../../src/open_mower/params/sounds_*.yaml; do
+          for cfg in ../../ros2/src/openmower_bringup/config/sounds/sounds_*.yaml; do
             go run ./cmd/soundctl validate \
               --config "${cfg}" \
               --sound-ids ../../services/sound_service.json \
               --sound-path ../../sounds \
               --check-mp3
           done
-
-  # This workflow deliberately has no render job: rendering lives in render-sounds.yaml,
-  # which build-image.yaml calls (see the note there). A `workflow_call` of this file would
-  # drag gofmt/vet/test/validate into every image build, and a sound-only PR would render
-  # twice. A second render "to prove the store works" is unnecessary too: the `tts --check`
-  # in render-sounds.yaml walks the same upToDate() the render skips on, for free.

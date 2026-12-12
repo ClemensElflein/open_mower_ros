@@ -1,0 +1,9 @@
+{
+  "source": "Recorded OpenMower garden from commit 99a9fdf. The access boundaries follow the outer edges of the recorded loops in Zur Liegewiese and Zum Plateau.",
+  "sha256": "cab040db4bd21ef6f78884ecc3192f9795e644c327b30164ab5706d5904ddfb3",
+  "drive_start_pose": [0.75, 2.82, 0.434],
+  "gazebo_cut_passes": 4,
+  "minimum_driven_cut_area_m2": 1.05,
+  "minimum_planned_cut_percent_of_mowable_union": 45,
+  "plan_rejections": {}
+}

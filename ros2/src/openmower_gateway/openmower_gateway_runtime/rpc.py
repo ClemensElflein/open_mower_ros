@@ -47,8 +47,6 @@ class Rpc:
         }
         if gateway.heatmaps.publishers:
             self.methods['heatmap.get'] = gateway.heatmaps.get
-        if gateway.owner.settings:
-            self.methods['params.set'] = partial(gateway.owner.request, 'params.set')
         self.owner_methods = {name: partial(gateway.owner.request, name) for name in OWNER_METHODS
                               if (gateway.owner.privacy if name.startswith('telemetry.') else gateway.owner.settings)}
         self.mutations = {'mission.command', 'map.replace', 'events.history.delete',
@@ -118,8 +116,6 @@ class Rpc:
                 handler = self.methods.get(method)
             if handler is None and provider is None:
                 raise RpcError(-32601, f'Method "{method[:96]}" not found')
-            if method == 'params.set' and not packet.source.local:
-                raise RpcError(-32601, 'Method "params.set" requires the local broker')
             if method in self.mutations or method in PRIVATE_WRITES or provider is not None:
                 if packet.source.read_only:
                     raise RpcError(-32002, 'Broker connection is read-only')
@@ -238,7 +234,6 @@ class Rpc:
         if packet.topic == 'owner/rpc/request':
             return sorted({'rpc.methods', 'rpc.ping', *self.owner_methods})
         if not packet.source.local:
-            names.discard('params.set')
             names.discard('heatmap.get')
             names.discard('logs.recent')
             names.discard('diagnostics.get')
@@ -288,8 +283,8 @@ class Rpc:
         gateway = self.gateway
         if gateway.map_document is None or gateway.map_writing:
             raise RpcError(-32001, 'Map service is unavailable or saving a previous request')
-        legacy = isinstance(params, list)
-        if legacy:
+        positional = isinstance(params, list)
+        if positional:
             if len(params) != 1:
                 raise RpcError(-32602, 'Missing map parameter')
             proposed = params[0]
@@ -306,7 +301,7 @@ class Rpc:
                            {'revision': gateway.map_revision})
         # The deployed app strips fields outside its editing schema. Preserve
         # map and record extensions for that client, including saved holes.
-        if legacy or 'expected_revision' not in params:
+        if positional or 'expected_revision' not in params:
             previous = gateway.map_document
             proposed = {**previous, **proposed}
             for key in ('areas', 'docking_stations'):
@@ -326,7 +321,7 @@ class Rpc:
             if error:
                 self.reply(packet, request_id, error=error)
                 return
-            result = f'Successfully stored map ({area_count} areas)' if legacy else {
+            result = f'Successfully stored map ({area_count} areas)' if positional else {
                 'revision': reply.revision, 'reason': reply.reason,
             }
             self.reply(packet, request_id, result)

@@ -6,17 +6,15 @@ import (
 	"testing"
 )
 
-// TestDataSoundsDir pins where the writable sound overlay lives: /data/sounds on a
-// mower whose data partition is mounted, "" (image only) otherwise. The overlay
-// itself need not exist yet - the first `soundctl tts` render creates it.
+// The base data directory can exist before the first sound render.
 func TestDataSoundsDir(t *testing.T) {
-	isData := func(p string) bool { return p == "/data" }
-	if got := DataSoundsDir("/data", isData); got != "/data/sounds" {
-		t.Errorf("DataSoundsDir(/data) = %q, want /data/sounds", got)
+	isData := func(p string) bool { return p == DataDir }
+	if got := DataSoundsDir(DataDir, isData); got != "/var/lib/openmower/data/sounds" {
+		t.Errorf("DataSoundsDir(%s) = %q, want /var/lib/openmower/data/sounds", DataDir, got)
 	}
 
 	nothing := func(string) bool { return false }
-	if got := DataSoundsDir("/data", nothing); got != "" {
+	if got := DataSoundsDir(DataDir, nothing); got != "" {
 		t.Errorf("DataSoundsDir without the data partition = %q, want \"\"", got)
 	}
 }
@@ -53,7 +51,7 @@ func TestAPIKeyResolutionOrder(t *testing.T) {
 
 	t.Run("missing key names the way out", func(t *testing.T) {
 		t.Setenv("ELEVENLABS_API_KEY", "")
-		// The default file lives under /data, which does not exist in a test.
+		// No default key file is installed by the tests.
 		if _, err := APIKey("elevenlabs", "", ""); err == nil {
 			t.Fatal("an empty environment and no default file must fail")
 		}
@@ -72,8 +70,8 @@ func TestAPIKeyResolutionOrder(t *testing.T) {
 // README and the flag help both print them.
 func TestAPIKeySourceNamesTheDefaults(t *testing.T) {
 	cases := []struct{ engine, env, file string }{
-		{"elevenlabs", "ELEVENLABS_API_KEY", "/data/sounds/.elevenlabs.key"},
-		{"cartesia", "CARTESIA_API_KEY", "/data/sounds/.cartesia.key"},
+		{"elevenlabs", "ELEVENLABS_API_KEY", "/var/lib/openmower/data/sounds/.elevenlabs.key"},
+		{"cartesia", "CARTESIA_API_KEY", "/var/lib/openmower/data/sounds/.cartesia.key"},
 	}
 	for _, c := range cases {
 		env, file := APIKeySource(c.engine)

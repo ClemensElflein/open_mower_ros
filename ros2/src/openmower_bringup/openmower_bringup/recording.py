@@ -18,24 +18,12 @@ OBSERVATIONS = (
 DIAGNOSTICS = (*OBSERVATIONS, "/clock", "/hardware/command", "/teleop/joy")
 
 
-def _legacy_flag(env, name):
-    value = str(env.get(name, "false")).lower()
-    if value not in ("true", "false", "0", "1"):
-        raise ConfigError(f"{name} must be true or false")
-    return value in ("true", "1")
-
-
 def recording_settings(config):
-    """Translate legacy recorder flags into the ROS 2 recorder's total cache budget."""
-    env = mapping(config.get("legacy_environment", {}), "legacy_environment")
     values = mapping(config.get("recording", {}), "recording")
-    mode = "diagnostics" if _legacy_flag(env, "OM_ENABLE_RECORDING") else "off"
-    if _legacy_flag(env, "OM_ENABLE_RECORDING_ALL"):
-        mode = "all"
-    mode = values.get("mode", mode)
+    mode = values.get("mode", "off")
     if mode not in ("off", "diagnostics", "all"):
         raise ConfigError("recording.mode must be off, diagnostics or all")
-    directory = values.get("directory", env.get("RECORDINGS_PATH"))
+    directory = values.get("directory")
     if directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()):
         raise ConfigError("recording.directory must be an absolute path writable by the mower")
 
@@ -55,10 +43,8 @@ def recording_settings(config):
             raise ConfigError(f"recording.{key} must be a whole number")
         return int(value)
 
-    # ROS 1 allocated this many MiB per topic. Retain the numeric value as
-    # a conservative process-wide limit on a Pi, exposed in the central YAML.
-    cache = number("snapshot_cache_mib", env.get("OM_SNAPSHOT_MEMORY_PER_TOPIC", 0))
-    duration = number("snapshot_seconds", env.get("OM_SNAPSHOT_DURATION", 1200))
+    cache = number("snapshot_cache_mib", 0)
+    duration = number("snapshot_seconds", 1200)
     return dict(mode=mode, directory=directory, snapshot_cache_bytes=math.ceil(cache * 1024**2),
                 snapshot_seconds=math.ceil(duration), split_bytes=positive_integer("split_mib", 64) * 1024**2,
                 files=positive_integer("files_per_session", 8))

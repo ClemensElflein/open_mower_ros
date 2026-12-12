@@ -146,7 +146,7 @@ def test_replay_assesses_outcome_from_retained_transitions(tmp_path, monkeypatch
     "bounded_dock", "charge_before_dock", "other_outing", "no_post_charge_stop",
 ])
 def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monkeypatch, missing):
-    (tmp_path / "mower.yaml").write_text("parameters: {mower_logic: {tool_width: 0.22, mower_spinup_rpm: 1200}}")
+    (tmp_path / "mower.yaml").write_text("nodes: {mission: {cut_width: 0.22, blade_confirmed_rpm: 1200}}")
     field = {"areas": [{"id": "lawn", "properties": {"type": "mow"},
                        "outline": [{"x": x, "y": y} for x, y in ((-1, -1), (2, -1), (2, 1), (-1, 1))]}],
              "docking_stations": []}

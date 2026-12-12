@@ -1,7 +1,7 @@
 # Sounds
 
 MP3 files for the HW v2 sound system, plus the `sounds_<lang>.yaml` definitions
-(`src/open_mower/params/`) that reference them.
+(`ros2/src/openmower_bringup/config/sounds/`) that reference them.
 
 ## Files
 
@@ -20,12 +20,13 @@ name from language and sound id. The lookup adds the language subdirectory by it
 **Format:** MP3, 16 kHz mono, CBR — the firmware decodes at 16 kHz and does *not*
 resample. `soundctl validate --check-mp3` checks it.
 
-**Announcements with a `tts:` text are not checked in.** `sounds/<language>/` is
-generated (see `.gitignore`) and rendered by `soundctl tts` in CI before the image
-build - but only for a language whose engine key is configured. Without one (a
-pull request from a fork, or a revoked/rotated key) the image ships without those
-MP3s and the robot renders them at startup with its own key. A hand-made recording
-still works: give the sound a `file:` and no `tts:`.
+Generated announcements live in `sounds/<language>/` alongside their JSON
+sidecars. Run the [Render sounds workflow](../.github/workflows/render-sounds.yaml)
+on the target ref and extract its `sounds` artifact into this directory before
+building the ROS 2 install tree to include those renders in an image. You can
+also run `soundctl tts` on a machine with ffmpeg and the configured engine's
+credentials, then place the renders and sidecars in the installation's sound
+overlay. Definitions can reference an existing recording with `{file: name.mp3}`.
 
 ## Sound IDs
 
@@ -78,10 +79,9 @@ has no definition yet cannot beep by accident.
 
 ### Who triggers what
 
-The **high level** decides what the robot does and reports it in
-`/high_level_status` (`HighLevelStatus`: IDLE / AUTONOMOUS / RECORDING plus the behaviour
-name `UNDOCKING`, `MOWING`, `PAUSED`, `DOCKING`, `AREA_RECORDING`). The firmware's sound
-state machine turns that into the announcements, so a definition needs no high-level code.
+`mower_comms` sends the ROS 2 mission state to the firmware over xbot.
+The firmware's sound state machine uses that state and its own hardware
+observations to choose announcements.
 
 ### Debugging a silent mower
 
@@ -96,9 +96,8 @@ Sound: input emergency_latched: 0 -> 1
 Sound: announced 'lift_triggered' (alert=EMERGENCY hl=DOCKING charging=0 blade=0, queued)
 ```
 
-So `grep 'Sound:'` in the ROS log tells the whole story of an announcement: what the
-firmware saw, when it changed and what it played. `Sound: input …` lines appear only on a
-change, so a steady robot is silent in the log.
+These lines come from the firmware log. Check `openmower doctor` for the
+ROS 2 supervisor's synchronization status and any unavailable clips.
 
 ## Engine and voices
 
@@ -136,11 +135,12 @@ tts:
 
 
 The text goes to the selected engine; the returned audio is converted to 16 kHz mono,
-normalised and encoded by ffmpeg. Nothing runs locally.
+normalised and encoded locally by ffmpeg.
 
 The API key never belongs in these files: it comes from `--api-key`,
 `--api-key-file`, `$ELEVENLABS_API_KEY` / `$CARTESIA_API_KEY` or
-`/data/sounds/.elevenlabs.key` / `/data/sounds/.cartesia.key`, one chain per engine
+`/var/lib/openmower/data/sounds/.elevenlabs.key` or
+`/var/lib/openmower/data/sounds/.cartesia.key`
 (see `utils/soundctl/README.md`).
 
 Because a hosted model can change, the render fingerprint is a *request*
@@ -162,54 +162,30 @@ machine below rolls them.
 
 ## Runtime
 
-- Image: this directory at `/opt/open_mower_ros/sounds/`
-  (`COPY --link ./ /opt/open_mower_ros`), the engines at
-  `/opt/open_mower_ros/tts/`, ffmpeg for loudnorm/encoding.
-- Writable overlay: `/data/sounds` (`--sounds-dir` / `$OPENMOWER_SOUNDS_DIR`).
-  A file is looked up in `<overlay>/<lang>`, `<sound_path>/<lang>`, `<overlay>`,
-  `<sound_path>` — a customised file wins over the shipped one. Renders land in
-  `<overlay>/<lang>/`; delete the `.json` sidecar (or edit the text) to re-render.
-  A *render* whose sidecar no longer matches the YAML (leftover of an older
-  definition) is skipped in favour of the next copy, so a stale overlay render
-  never mutes the announcement the image ships — the log names it as
-  `ignoring a stale render`.
-  The fallback only covers *unchanged* definitions: if an own YAML changes a text,
-  the voice or a tts setting, the shipped render belongs to a different identity and
-  is not played (it would say the old text). Such a file stays silent until
-  `soundctl tts` rendered it into the overlay — so a missing/failing key only costs
-  the announcements that were actually edited, not all of them.
-- The overlay is **not persistent on a stock robot**: the compose file mounts
-  `/data/ros`, `/data/recordings` and `/data/params` individually, so `/data/sounds`
-  lives in the container and starts empty after `openmower restart`. Playing the
-  shipped sounds does not need it (they are read from the image); customising does.
-  The one-time mount is described in the header of `sounds_en.yaml` /
-  `sounds_de.yaml`.
-- Startup (and every low-level connect) runs `sound_sync` from `mower_comms_v2`:
-  1. `soundctl tts` — renders missing/stale announcements (a no-op when the
-     image already carries the CI renders);
-  2. `soundctl sync` — validates the definition, uploads missing/changed MP3s via
-     the FileService to `/sounds/<file>`, deletes orphaned files from `/sounds/`,
-     pushes the `sounds:` map (heatshrink) to the SoundService and optionally sets
-     the master volume (`--volume`; without it the firmware value stays).
-  Both run with `--log-time=false --no-color --log-prefix '[soundctl tts|sync] '`:
-  the ROS log already stamps every line, so the CLI's own date/time would be a
-  duplicate, and the prefix keeps a line attributable in the node's log. Colour is
-  off on a pipe anyway (see the soundctl README) — `--no-color` only makes sure an
-  escape sequence can never reach the log.
-- Boards without an amplifier: the SoundService (SID 13) never starts, the sync
-  stops after the probe (`--sound-check-timeout`, 10 s) without uploading. The
-  FileService (SID 12) is always there.
-- Discovery: an xbot service advertises every 1 s while it is unclaimed and younger
-  than 60 s, afterwards every 10 s — hence `sync --wait` defaults to 30 s, and that
-  window starts after the sound probe. If a sync reports `FileService not
-  reachable`, run `soundctl discover --wait 25s` in the container: SID 12 listed →
-  retry; empty list → the LL is not up (or not on this interface).
+- The image ships the definitions in package share at
+  `/opt/openmower/install/openmower_bringup/share/openmower_bringup/config/sounds`,
+  the assets at `/opt/openmower/install/openmower_bringup/share/openmower_bringup/sounds`, and the
+  sound IDs in the package share's `firmware` directory. Colcon installs all
+  three under the active prefix for a local build.
+- The sound overlay is `<data_dir>/sounds`, under the persistent data volume at
+  `/var/lib/openmower/data/sounds` in the image. For each file, soundctl searches
+  `<overlay>/<lang>`, `<sound_path>/<lang>`, `<overlay>`, and `<sound_path>` in order.
+  A text render needs a sidecar matching the definition and the MP3. If a render
+  is stale, soundctl checks the next location.
+- With sound enabled, bringup supervises `soundctl sync` for the active V2
+  hardware session. It uploads definitions and available recordings over the
+  firmware FileService and SoundService. If an announcement is missing, the
+  board retains its existing clip and the supervisor reports the missing file.
+  Rendering takes place separately from mower startup.
+
+[Configuration and troubleshooting](../ros2/src/openmower_bringup/SOUNDS.md)
 
 ## Where the renders live
 
-CI renders the `tts:` variants (`.github/workflows/render-sounds.yaml`, called by
-the image build) and keeps them in the container registry, one package per
-repository:
+The Render sounds workflow caches generated clips in a container registry
+package scoped to the repository. It can run independently or as a reusable
+workflow. The normal ROS 2 release build packages whatever audio is present in
+`sounds/` at colcon install time.
 
 ```
 ghcr.io/<owner>/<repo>/tts-sounds:<tag>
@@ -259,8 +235,8 @@ What a run never does:
   an error, and the next run continues from what this one stored. Raise it for
   a deliberate full re-render.
 - Ship stored renders it did not render itself (no key - e.g. a fork PR - or a
-  skipped language) unless they match the definitions exactly; such a language
-  ships without announcements and the robot renders them with its own key.
+  skipped language) unless they match the definitions exactly. A language with
+  stale restored audio has no files in that run's artifact.
 
 Why a registry and not `actions/cache`: the cache is evicted after 7 days
 unused and by LRU above 10 GB per repository - which the image build's Docker
@@ -273,7 +249,7 @@ read it; only workflows of this repository can write it. Old stands are pruned
 by `prune-sound-store.yaml` (manual, dry run by default; the rules are at the
 top of that file). Base tags are never deleted.
 
-The languages are the `src/open_mower/params/sounds_<lang>.yaml` files; the tag
+The languages are the `ros2/src/openmower_bringup/config/sounds/sounds_<lang>.yaml` files; the tag
 naming rules live in `.github/scripts/sound-store.sh`.
 
 ## Tooling

@@ -8,7 +8,7 @@ import (
 func TestConfigBlob(t *testing.T) {
 	cfg := &Config{
 		Version:   1,
-		SoundPath: "/opt/open_mower_ros/sounds",
+		SoundPath: "/fixture/sounds",
 		Sounds: map[string]SoundDef{
 			"boot_complete": {Type: "mp3", Volume: 100, File: "en_hi.mp3", PauseAfterMs: 600},
 			"warning": {Type: "sequence", Volume: 80, Waveform: "saw",
@@ -73,7 +73,7 @@ func TestConfigBlob(t *testing.T) {
 func TestBlobCarriesTheDefaultPick(t *testing.T) {
 	cfg := &Config{
 		Version:   1,
-		SoundPath: "/opt/open_mower_ros/sounds",
+		SoundPath: "/fixture/sounds",
 		Sounds: map[string]SoundDef{
 			"boot_complete": {Type: "mp3", Volume: 90, Variants: []Variant{{TTS: "one"}, {TTS: "two"}}},
 			"ros_connected": {Type: "mp3", Volume: 90, Pick: PickRotate,

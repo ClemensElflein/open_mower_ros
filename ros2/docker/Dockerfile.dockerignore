@@ -6,12 +6,12 @@
 !services/sound_service.json
 !sounds/
 !sounds/**
-!src/
-!src/open_mower/
-!src/open_mower/params/
-!src/open_mower/params/sounds_*.yaml
 !ros2/
 !ros2/src/
+!ros2/src/openmower_bringup/
+!ros2/src/openmower_bringup/config/
+!ros2/src/openmower_bringup/config/sounds/
+!ros2/src/openmower_bringup/config/sounds/sounds_*.yaml
 !ros2/src/openmower_diagnostics/
 !ros2/src/openmower_diagnostics/low_codec/
 !ros2/src/openmower_diagnostics/low_codec/Cargo.*

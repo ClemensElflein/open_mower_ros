@@ -84,13 +84,13 @@ func upToDate(mp3 string, id fwsync.TTSIdentity) bool {
 }
 
 // ensureWritableDir creates the output directory of a render. The hint matters:
-// on the mower the renders belong in the writable overlay (/data/sounds, a mount
+// on the mower the renders belong in the writable overlay (/var/lib/openmower/data/sounds, a mount
 // of the data partition) while sound_path is the read-only image, so a missing
 // mount shows up as a permission error on a /opt/... path.
 func ensureWritableDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w (the renders need a writable sound overlay: mount "+
-			"/data/sounds on the mower, or pass --sounds-dir)", dir, err)
+			"/var/lib/openmower/data/sounds on the mower, or pass --sounds-dir)", dir, err)
 	}
 	return nil
 }

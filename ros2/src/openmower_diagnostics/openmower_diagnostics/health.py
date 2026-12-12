@@ -117,7 +117,7 @@ def sound_health(root, config, now):
     if profile != 'v2':
         return None
     sound = config
-    for key in ('parameters', 'll', 'services', 'sound'):
+    for key in ('firmware', 'services', 'sound'):
         sound = sound.get(key, {}) if isinstance(sound, dict) else {}
     if not isinstance(sound, dict) or sound.get('enabled') is not True:
         return None
@@ -137,11 +137,10 @@ def sound_health(root, config, now):
 
 def _paths(config):
     hardware = config.get('hardware', {})
-    ll = config.get('parameters', {}).get('ll', {})
-    services = ll.get('services', {})
+    services = config.get('firmware', {}).get('services', {})
     drive = services.get('diff_drive', {})
     overrides = hardware.get('bridge', {})
-    return {'mainboard': overrides.get('board_port', ll.get('ll_serial_port')),
+    return {'mainboard': overrides.get('board_port'),
             'left ESC': overrides.get('left.port', drive.get('left_xesc', {}).get('serial_port')),
             'right ESC': overrides.get('right.port', drive.get('right_xesc', {}).get('serial_port')),
             'blade ESC': overrides.get('blade.port', drive.get('mower_xesc', {}).get('serial_port'))}

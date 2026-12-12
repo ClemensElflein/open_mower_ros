@@ -4,19 +4,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 find_package(Boost REQUIRED)
-set(legacy "${CMAKE_CURRENT_SOURCE_DIR}/../src")
-set(xesc "${legacy}/lib/xesc_ros")
 
 add_library(openmower_v1_serial STATIC
   src/config.cpp src/serial.cpp src/hardware.cpp src/gps.cpp
-  "${xesc}/vesc_driver/src/vesc_packet.cpp"
-  "${xesc}/vesc_driver/src/vesc_packet_factory.cpp")
+  protocol/vesc/vesc_packet.cpp
+  protocol/vesc/vesc_packet_factory.cpp)
 target_include_directories(openmower_v1_serial PUBLIC src)
-target_include_directories(openmower_v1_serial SYSTEM PUBLIC
-  "${legacy}/mower_comms_v1/src"
-  "${xesc}/vesc_driver/include"
-  "${xesc}/xesc_2040_driver/include"
-  "${xesc}/xesc_yfr4_driver/include")
+target_include_directories(openmower_v1_serial SYSTEM PUBLIC protocol/include)
 target_link_libraries(openmower_v1_serial PUBLIC Boost::headers)
 
 option(OPENMOWER_BUILD_XBOT "Build the shipping xbot bridge and firmware emulator" ON)
@@ -36,6 +30,8 @@ if(OPENMOWER_BUILD_XBOT)
   add_executable(openmower-v1-bridge src/main.cpp)
   target_link_libraries(openmower-v1-bridge PRIVATE openmower_v1_services)
   install(TARGETS openmower-v1-bridge RUNTIME DESTINATION bin)
+  install(FILES protocol/LICENSE-APACHE-2.0 protocol/LICENSE-COBS protocol/LICENSE-VESC
+    DESTINATION share/openmower-v1-bridge)
 endif()
 
 if(BUILD_TESTING)

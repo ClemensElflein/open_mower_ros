@@ -47,7 +47,6 @@ cryptography = "*"
 pybind11 = "*"
 matplotlib-base = "*"
 git = "*"
-rosbags = "==0.11.11"
 
 [activation.env]
 RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"

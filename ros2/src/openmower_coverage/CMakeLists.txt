@@ -21,7 +21,7 @@ if(OPENMOWER_BUILD_FIELDS2COVER)
   install(PROGRAMS scripts/fields2cover_provider DESTINATION lib/${PROJECT_NAME})
 endif()
 ament_python_install_package(${PROJECT_NAME})
-install(PROGRAMS scripts/coverage_server scripts/example_provider scripts/legacy_provider DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/coverage_server scripts/example_provider DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)

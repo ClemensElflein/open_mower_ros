@@ -12,7 +12,7 @@ cd "$work_dir"
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 if [[ "$mode" != test ]]; then
     cmake_options=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10)
-    for name in XBOT_FRAMEWORK_DIR OPENMOWER_SERVICES_DIR OPENMOWER_SLIC3R_SOURCE_DIR OPENMOWER_NTRIP_SOURCE_DIR OPENMOWER_BUILD_FIELDS2COVER; do
+    for name in XBOT_FRAMEWORK_DIR OPENMOWER_SERVICES_DIR OPENMOWER_SLIC3R_SOURCE_DIR OPENMOWER_BUILD_FIELDS2COVER; do
         if [[ -n "${!name:-}" ]]; then cmake_options+=("-D$name=${!name}"); fi
     done
     if [[ -n "${XBOT_FETCHCONTENT_CACHE:-}" ]]; then
@@ -30,7 +30,7 @@ if [[ "$mode" != test ]]; then
             echo "Requested source revision differs from the checked-out revision." >&2
             exit 2
         fi
-        if [[ -n "$(git -C "$repo_dir" status --porcelain -- ros2 native services src sounds utils/soundctl)" ]]; then
+        if [[ -n "$(git -C "$repo_dir" status --porcelain -- ros2 native services third_party sounds utils/soundctl)" ]]; then
             revision="$revision-dirty"
         fi
     else
@@ -72,7 +72,7 @@ colcon test-result --verbose > "$results/colcon.txt" || result=$?
 cat "$results/colcon.txt"
 # Each graph gets an independent DDS domain, including discovery after teardown.
 scenario_domain=30
-providers=(slic3r example legacy)
+providers=(slic3r example)
 if [[ "${OPENMOWER_BUILD_FIELDS2COVER:-OFF}" == ON ]]; then providers+=(fields2cover); fi
 for provider in "${providers[@]}"; do
     export ROS_DOMAIN_ID=$((++scenario_domain))
@@ -107,7 +107,7 @@ for firmware in v2 v1; do
     export GZ_PARTITION="openmower-starter-$firmware-$$"
     export ROS_DOMAIN_ID=$((++scenario_domain))
     python3 "$repo_dir/ros2/src/openmower_simulation/test/starter_yard.py" \
-      --firmware "$firmware" --source-map "$repo_dir/ros2/test/maps/ros1-starter/map.json" \
+      --firmware "$firmware" --source-map "$repo_dir/ros2/test/maps/starter-garden/map.json" \
       --artifacts "$work_dir/artifacts/starter-yard/$firmware" || map_result=1
 done
 # Both dock starts are required. The separate lawn test cannot replace either result.
@@ -115,12 +115,12 @@ export GZ_PARTITION="openmower-starter-mowing-$$"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
   --backend gazebo \
-  --map "$repo_dir/ros2/test/maps/ros1-starter/map.json" --artifacts "$work_dir/artifacts/gazebo-maps" || map_result=1
+  --map "$repo_dir/ros2/test/maps/starter-garden/map.json" --artifacts "$work_dir/artifacts/gazebo-maps" || map_result=1
 for plant in fast gazebo; do
     export GZ_PARTITION="openmower-lawn-$plant-$$"
     export ROS_DOMAIN_ID=$((++scenario_domain))
     RMW_IMPLEMENTATION=rmw_cyclonedds_cpp python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
-      --backend "$plant" --use-fixture-start --map "$repo_dir/ros2/test/maps/ros1-starter/map.json" \
+      --backend "$plant" --use-fixture-start --map "$repo_dir/ros2/test/maps/starter-garden/map.json" \
       --artifacts "$work_dir/artifacts/lawn-tests/$plant" || map_result=1
 done
 for firmware in v2 v1; do

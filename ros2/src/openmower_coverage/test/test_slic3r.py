@@ -29,7 +29,7 @@ def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
         validate_path(samples(sample_line(path)), Polygon(OUTLINE, [HOLE]), settings.clearance, 1, settings)
 
 
-def test_legacy_outline_range_keeps_the_footprint_inside_the_authorized_boundary():
+def test_outline_range_keeps_the_footprint_inside_the_authorized_boundary():
     settings = replace(SETTINGS, outer_offset=-1.0, outline_count=255, overlap_count=255,
                        skip_fill=True, skip_area=False, skip_holes=False)
     settings.validate()

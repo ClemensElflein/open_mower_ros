@@ -1,4 +1,4 @@
-"""Translate a legacy area preview into a read-only coverage goal."""
+"""Translate app area previews into read-only coverage goals."""
 
 import hashlib
 import math

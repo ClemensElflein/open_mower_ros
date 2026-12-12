@@ -8,7 +8,6 @@ import time
 import urllib.parse
 import urllib.request
 
-import paho.mqtt.client as mqtt
 import pytest
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -143,25 +142,6 @@ class TransitionMower(Mower):
         self.battery.publish(battery)
 
 
-def legacy_mower(port, prefix, stop):
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.connect('127.0.0.1', port)
-    client.loop_start()
-    client.publish(prefix + '/version', '{"version":"legacy-fixture"}', qos=1, retain=True)
-    client.publish(prefix + '/version/json', '{"version":"legacy-fixture"}', qos=1, retain=True)
-    try:
-        while not stop.is_set():
-            client.publish(prefix + '/robot_state/json', json.dumps({
-                'battery_percentage': 0.59, 'gps_percentage': 1, 'current_state': 'IDLE',
-                'current_area': -1, 'current_path': -1, 'emergency': 0, 'rain_detected': 0,
-                'is_charging': 1, 'pose': {'x': 0, 'y': 0},
-            }))
-            stop.wait(0.25)
-    finally:
-        client.disconnect()
-        client.loop_stop()
-
-
 def ros_mower(port, prefix, database, accepted, stop):
     from rclpy.signals import SignalHandlerOptions
 
@@ -189,39 +169,34 @@ def ros_mower(port, prefix, database, accepted, stop):
 
 @pytest.mark.skipif(os.environ.get('OPENMOWER_HA_CONTRACT') != '1',
                     reason='requires a disposable isolated Home Assistant with HACS OpenMower v0.6.3')
-def test_home_assistant_registry_automation_and_mower_state_survive_upgrade(tmp_path):
+def test_home_assistant_registry_automation_and_mower_state_survive_restart(tmp_path):
     client = pytest.importorskip('websockets.sync.client')
     port = int(os.environ.get('OPENMOWER_HA_MQTT_PORT', '11883'))
     api = HomeAssistant(os.environ.get('OPENMOWER_HA_URL', 'http://127.0.0.1:8123'))
     prefix = 'wireyard'
     broker = Broker(tmp_path / 'ha-mqtt.conf', port)
-    legacy_stop = threading.Event()
-    new_stop = threading.Event()
+    stop = threading.Event()
     accepted = []
-    legacy = threading.Thread(target=legacy_mower, args=(port, prefix, legacy_stop), daemon=True)
-    newer = threading.Thread(target=ros_mower,
-                             args=(port, prefix, tmp_path / 'history.sqlite3', accepted, new_stop),
-                             daemon=True)
+    mower_thread = threading.Thread(target=ros_mower,
+                                    args=(port, prefix, tmp_path / 'history.sqlite3', accepted, stop),
+                                    daemon=True)
     try:
-        legacy.start()
+        mower_thread.start()
         api.onboard()
         api.flow('mqtt', {'broker': '127.0.0.1', 'port': port, 'protocol': '3.1.1',
                           'other_settings': {'set_client_cert': False, 'set_ca_cert': 'off'}})
         api.flow('openmower', {'prefix': prefix, 'latitude': 48.0, 'longitude': 11.0})
-        registry = wait(lambda: api.registry(client.connect), 'legacy entity registry')
+        registry = wait(lambda: api.registry(client.connect), 'mower entity registry')
         mower = next(name for name in registry if name.startswith('lawn_mower.'))
-        wait(lambda: api.state(mower)['state'] == 'docked', 'legacy docked state')
+        wait(lambda: api.state(mower)['state'] == 'docked', 'docked state')
         api.request('/api/config/automation/config/wireyard_persisted', {
             'alias': 'Persisted Mower Start',
             'triggers': [{'trigger': 'state', 'entity_id': 'input_boolean.run_openmower', 'to': 'on'}],
             'conditions': [],
             'actions': [{'action': 'lawn_mower.start_mowing', 'target': {'entity_id': mower}}],
         })
-        legacy_stop.set()
-        legacy.join(timeout=3)
-        newer.start()
         api.restart(client)
-        wait(lambda: api.state(mower)['state'] == 'docked', 'upgraded docked state')
+        wait(lambda: api.state(mower)['state'] == 'docked', 'docked state after Home Assistant restart')
         assert api.registry(client.connect) == registry
         for entity, state in {
             'sensor.wireyard_version': 'fixture-ros2', 'sensor.wireyard_battery': '75',
@@ -258,9 +233,7 @@ def test_home_assistant_registry_automation_and_mower_state_survive_upgrade(tmp_
         wait(lambda: api.state(mower)['state'] == 'docked', 'typed return and charging')
         assert accepted == ['StartMowing', 'SkipArea', 'Pause', 'Resume', 'Dock']
     finally:
-        legacy_stop.set()
-        new_stop.set()
-        for worker in (legacy, newer):
-            if worker.ident is not None:
-                worker.join(timeout=3)
+        stop.set()
+        if mower_thread.ident is not None:
+            mower_thread.join(timeout=3)
         broker.stop()

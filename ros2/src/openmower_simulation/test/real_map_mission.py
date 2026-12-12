@@ -179,7 +179,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
     if scenario.backend == "gazebo":
         navigator = scenario.node.create_client(NavigateToPose.Impl.GetResultService, "navigate_to_pose/_action/get_result")
     recorder, _ = scenario.launch_graph(source, data, simulation_yard="starter")
-    tool_width = yaml.safe_load(source.read_text())["parameters"]["mower_logic"]["tool_width"]
+    tool_width = yaml.safe_load(source.read_text())["nodes"]["mission"]["cut_width"]
     scenario.wait(lambda: scenario.hardware and scenario.hardware.online and scenario.pose
                   and scenario.hardware.dock_contact == from_dock and scenario.hardware.charging == from_dock
                   and matches_pose(scenario, start), f"chassis pose and charging status at the {location}", 30)

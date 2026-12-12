@@ -44,7 +44,7 @@ def test_low_requires_independent_operators_keys_and_approved_task(monkeypatch, 
 
 def test_low_uses_only_new_typed_observations_and_allowlisted_bins(tmp_path):
     cfg = tmp_path / 'mower_params.yaml'
-    cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     start = WINDOW * 20000
     now = [start + 3]
     recorded = []
@@ -74,7 +74,7 @@ def test_low_uses_only_new_typed_observations_and_allowlisted_bins(tmp_path):
 
 def test_low_consent_and_same_report_across_restart(monkeypatch, tmp_path):
     cfg = tmp_path / 'mower_params.yaml'
-    cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\n')
+    cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     profile = {**local_profile(), 'revision': 'ab' * 32}
     root_codec = tmp_path / 'test-codec'
     root_codec.touch()

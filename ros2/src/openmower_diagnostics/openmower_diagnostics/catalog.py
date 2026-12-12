@@ -158,10 +158,6 @@ _register("JOB_AREA_UNAVAILABLE", "operator",
           "The mission could not confirm the saved job area. The skip did not change job progress.", "job progress",
           "Check that the map service is running and the saved area is still active. Restore the matching map if needed.",
           "The saved job area is confirmed, or the operator explicitly restarts a valid area.")
-_register("LEGACY_PLAN_UNVERIFIED", "operator",
-          "The restored job is paused because its previous path cannot be verified.", "resuming a saved job",
-          "Review the restored map, then choose Restart area to generate and verify a new path.",
-          "The mission accepts the area restart and verifies the new path.")
 _register("MAP_EDIT_NOT_ALLOWED", "waiting", "The requested map change is unavailable while the mission is active.",
           "map editing", "Pause the mission and wait for it to stop before trying the map change again.",
           "The mower is ready, docked or in recording mode and allows the map change.")

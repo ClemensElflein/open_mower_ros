@@ -11,7 +11,7 @@ import (
 // precision - otherwise "stability: 0.504" changed the request while the fingerprint still
 // said 0.50 and the old render was kept as up to date.
 func TestRenderJobsRoundVoiceSettingsToTheKeyPrecision(t *testing.T) {
-	doc := "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n" +
+	doc := "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n" +
 		"  engine: elevenlabs\n" +
 		"  bitrate: 32k\n" +
@@ -45,7 +45,7 @@ func TestRenderJobsRoundVoiceSettingsToTheKeyPrecision(t *testing.T) {
 // storeKeyDoc builds a minimal definition; only the parts that reach the render identity
 // are parameterised, because those are the ones the key has to follow.
 func storeKeyDoc(text, voice, bitrate string) string {
-	return "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n" +
+	return "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n" +
 		"  engine: elevenlabs\n" +
 		"  bitrate: " + bitrate + "\n" +
@@ -145,12 +145,12 @@ func TestStoreKeyIgnoresNonRenderFields(t *testing.T) {
 
 // TestStoreKeyCountsVariants: adding a variant adds a file to the stand.
 func TestStoreKeyCountsVariants(t *testing.T) {
-	one := loadFixture(t, "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n"+
+	one := loadFixture(t, "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n"+
 		"tts:\n  engine: elevenlabs\n  bitrate: 32k\n  loudnorm: true\n"+
 		"  elevenlabs:\n    model: eleven_v4\n    voice: abc123\n"+
 		"sounds:\n  boot_complete:\n    type: mp3\n    volume: 90\n    variants:\n      - \"Ein Text\"\n")
 
-	two := loadFixture(t, "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n"+
+	two := loadFixture(t, "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n"+
 		"tts:\n  engine: elevenlabs\n  bitrate: 32k\n  loudnorm: true\n"+
 		"  elevenlabs:\n    model: eleven_v4\n    voice: abc123\n"+
 		"sounds:\n  boot_complete:\n    type: mp3\n    volume: 90\n    variants:\n      - \"Ein Text\"\n      - \"Noch einer\"\n")

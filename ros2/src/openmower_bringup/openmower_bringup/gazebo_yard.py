@@ -111,7 +111,6 @@ def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
     if map_path.exists():
         document, revision = MapStore(map_path).read()
     else:
-        # Keep a legacy bag available for explicit import while the map server reports it.
         document, revision = EMPTY_MAP, revision_of(EMPTY_MAP)
     xml = template.read_bytes()
     sdf = ET.fromstring(xml)
@@ -128,7 +127,7 @@ def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
     directory = run_dir.resolve() / f"gazebo-yard-{revision.hexdigest()[:12]}"
 
     world.remove(world.find("model[@name='flower_bed']"))
-    # Use the map server's handling of inactive features, holes and malformed legacy polygons.
+    # Match the map server's treatment of inactive features and polygon holes.
     driving, obstacles = active_shapes(document, [])
     mowing, _ = active_shapes({"areas": [area for area in document["areas"] if is_mowing_area(area)]}, [])
     occupied = unary_union(obstacles)

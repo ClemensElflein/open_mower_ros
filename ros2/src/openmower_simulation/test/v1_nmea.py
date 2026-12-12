@@ -101,7 +101,7 @@ def verify_serial(node, work):
 def verify_bridge(node, work, bridge):
     share = Path(get_package_share_directory("openmower_bringup"))
     cfg = yaml.safe_load((share / "config" / "simulation.yaml").read_text())
-    cfg["parameters"].setdefault("ll", {}).setdefault("services", {}).setdefault("gps", {})["protocol"] = "NMEA"
+    cfg["firmware"].setdefault("services", {}).setdefault("gps", {})["protocol"] = "NMEA"
     config = work / "simulation.yaml"
     config.write_text(yaml.safe_dump(cfg))
     fixes, course, headings, velocity, localization = [], [], [], [], []

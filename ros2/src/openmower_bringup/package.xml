@@ -2,7 +2,7 @@
 <package format="3">
   <name>openmower_bringup</name>
   <version>0.1.0</version>
-  <description>OpenMower startup, YAML migration and private backups.</description>
+  <description>OpenMower startup, installation settings and private backups.</description>
   <maintainer email="info@openmower.de">OpenMower maintainers</maintainer>
   <license>GPL-3.0-or-later</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

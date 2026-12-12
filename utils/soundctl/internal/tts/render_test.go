@@ -15,7 +15,7 @@ import (
 
 // TestEnsureWritableDirPinsTheMountHint: a render into a path that cannot be
 // created must say *what* is missing (the overlay mount), not just the errno —
-// that message is the first thing a user sees when /data/sounds is not mounted.
+// that message is the first thing a user sees when /var/lib/openmower/data/sounds is not mounted.
 func TestEnsureWritableDirPinsTheMountHint(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
@@ -28,7 +28,7 @@ func TestEnsureWritableDirPinsTheMountHint(t *testing.T) {
 	if err == nil {
 		t.Fatal("ensureWritableDir succeeded below a regular file")
 	}
-	for _, want := range []string{"create ", "/data/sounds", "--sounds-dir"} {
+	for _, want := range []string{"create ", "/var/lib/openmower/data/sounds", "--sounds-dir"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
@@ -115,7 +115,7 @@ func TestRenderTextWithEngine(t *testing.T) {
 // TestPendingIgnoresStaleOverlayCopy pins the --check side of the overlay fallback:
 // a stale copy in the overlay must not report the render as pending while the image
 // ships a matching one. That is the mower case that kept every German announcement
-// silent - an ElevenLabs render in /data/sounds under a Cartesia definition.
+// silent - an ElevenLabs render in /var/lib/openmower/data/sounds under a Cartesia definition.
 func TestPendingIgnoresStaleOverlayCopy(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "sounds_en.yaml")

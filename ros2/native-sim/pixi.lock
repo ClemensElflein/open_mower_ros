@@ -16,7 +16,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/alsa-lib-1.2.16.1-h7cc23a3_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/ampl-asl-1.0.0-h5888daf_2.conda
       - conda: https://prefix.dev/conda-forge/linux-64/aom-3.15.3-pl5321h57e6904_0.conda
-      - conda: https://prefix.dev/conda-forge/linux-64/apsw-3.54.1.0-py314h89acca1_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/asio-1.28.2-h59595ed_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/assimp-6.0.6-ha0daef8_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/ast-serialize-0.13.1-py311hf77984d_0.conda
@@ -386,7 +385,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/rav1e-0.8.1-hbab41bb_2.conda
       - conda: https://prefix.dev/conda-forge/linux-64/readline-8.3-h45f7bd0_2.conda
       - conda: https://prefix.dev/conda-forge/linux-64/rhash-1.4.6-hb03c661_2.conda
-      - conda: https://prefix.dev/conda-forge/linux-64/ruamel.yaml.clib-0.2.15-py314hfe1a184_6.conda
       - conda: https://prefix.dev/conda-forge/linux-64/ruby-4.0.10-h462e025_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/s2n-1.7.15-hd0c8d78_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/sdformat-16.1.0-h7022645_3.conda
@@ -454,14 +452,12 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/zeromq-4.3.5-h901266b_12.conda
       - conda: https://prefix.dev/conda-forge/linux-64/zlib-1.3.2-hc0fcb76_4.conda
       - conda: https://prefix.dev/conda-forge/linux-64/zlib-ng-2.3.3-hce19668_1.conda
-      - conda: https://prefix.dev/conda-forge/linux-64/zstandard-0.25.0-py314hfe1a184_6.conda
       - conda: https://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
       - conda: https://prefix.dev/conda-forge/linux-64/zziplib-0.13.69-he45264a_2.conda
       - conda: https://prefix.dev/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/adwaita-icon-theme-51.0-unix_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/annotated-types-0.8.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/argcomplete-3.8.0-pyh5ded981_0.conda
-      - conda: https://prefix.dev/conda-forge/noarch/backports.zstd-1.8.1-py314h723298c_1.conda
       - conda: https://prefix.dev/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/catkin_pkg-1.1.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/certifi-2026.11.20-pyhd8ed1ab_0.conda
@@ -544,10 +540,8 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/python-gil-3.14.11-h4df99d1_100.conda
       - conda: https://prefix.dev/conda-forge/noarch/python-tzdata-2026.6-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/python_abi-3.14-9_cp314.conda
-      - conda: https://prefix.dev/conda-forge/noarch/rosbags-0.11.11-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/rosdistro-1.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/rospkg-1.6.3-pyh5ded981_0.conda
-      - conda: https://prefix.dev/conda-forge/noarch/ruamel.yaml-0.19.1-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/setuptools-79.0.1-pyhff2d567_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/snowballstemmer-3.2.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
@@ -985,20 +979,6 @@ packages:
     - aom >=3.15.3,<3.16.0a0
   size: 3270581
   timestamp: 1793484193258
-- conda: https://prefix.dev/conda-forge/linux-64/apsw-3.54.1.0-py314h89acca1_0.conda
-  sha256: 7c536e9c391874aac62865739a8a4525ee330a3bd506352ef729d45c2258fcdc
-  md5: a3c55a52deb5eeb9a1c1d2edf5acdcc2
-  depends:
-  - __glibc >=2.17,<3.0.a0
-  - libgcc >=15
-  - libsqlite 3.54.1
-  - libsqlite >=3.54.1,<4.0a0
-  - python >=3.14,<3.15.0a0
-  - python_abi 3.14.* *_cp314
-  license: any-OSI
-  run_exports: {}
-  size: 1437870
-  timestamp: 1792407318016
 - conda: https://prefix.dev/conda-forge/linux-64/asio-1.28.2-h59595ed_0.conda
   sha256: a05bfb07f72425d2c6661185f8a9743330f577bbcbdd386166999b76f203078b
   md5: 1948500f710def40dcd3b0e96665324e
@@ -7225,19 +7205,6 @@ packages:
     - rhash >=1.4.6,<2.0a0
   size: 194994
   timestamp: 1786731436520
-- conda: https://prefix.dev/conda-forge/linux-64/ruamel.yaml.clib-0.2.15-py314hfe1a184_6.conda
-  sha256: e367990b1fcc6fc807eff4a04546252512efc7cddb526bfe2c03be6d2f7af821
-  md5: dc109d48d5af23018b3ce96ff8deeb21
-  depends:
-  - python
-  - __glibc >=2.17,<3.0.a0
-  - libgcc >=15
-  - python_abi 3.14.* *_cp314
-  license: MIT
-  license_family: MIT
-  run_exports: {}
-  size: 159897
-  timestamp: 1794835344387
 - conda: https://prefix.dev/conda-forge/linux-64/ruby-4.0.10-h462e025_1.conda
   sha256: 2d19fbf241c9be1d17ad187efb6f00170cb676b148cbcafc06b3fe5087c0320e
   md5: c039852d94a44dd23cabc8861cbffdb9
@@ -8279,22 +8246,6 @@ packages:
     - zlib-ng >=2.3.3,<2.4.0a0
   size: 123959
   timestamp: 1786736890973
-- conda: https://prefix.dev/conda-forge/linux-64/zstandard-0.25.0-py314hfe1a184_6.conda
-  sha256: b8e26d3980298ce744379434c31f1c6a8aae33a574fc754ff04ca3c3e7131d08
-  md5: 2f62f5857ad839cfe8d8e95e45fda336
-  depends:
-  - python
-  - cffi >=1.11
-  - zstd >=1.5.7,<1.5.8.0a0
-  - libgcc >=15
-  - __glibc >=2.17,<3.0.a0
-  - zstd >=1.5.7,<1.6.0a0
-  - python_abi 3.14.* *_cp314
-  license: BSD-3-Clause
-  license_family: BSD
-  run_exports: {}
-  size: 472862
-  timestamp: 1795775656097
 - conda: https://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
   sha256: 47d682b9f6d6ec9eb1a6e6c3e75ea6273e899e78fb7fc59f81d39745009fbc60
   md5: aa459086047c0e5e27023ab19f8cb86a
@@ -8364,16 +8315,6 @@ packages:
   run_exports: {}
   size: 48707
   timestamp: 1795347309195
-- conda: https://prefix.dev/conda-forge/noarch/backports.zstd-1.8.1-py314h723298c_1.conda
-  noarch: generic
-  sha256: 1dbcaba3d9588d956465ce69430a1bd441b23c45b5cc236f1e688218b0f9d46b
-  md5: e84f97aa078fad0c8dfb3c95ea4cb15b
-  depends:
-  - python >=3.14
-  license: Python-2.0
-  run_exports: {}
-  size: 7660
-  timestamp: 1795767220028
 - conda: https://prefix.dev/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
   sha256: 8c104262bf331b14478e36c6cedd63b558d4b7ff96f218742a91878353edeed1
   md5: 05f63e1cbcb57e737619f989a2b8c8b3
@@ -9308,23 +9249,6 @@ packages:
   run_exports: {}
   size: 6791
   timestamp: 1788302824440
-- conda: https://prefix.dev/conda-forge/noarch/rosbags-0.11.11-pyhd8ed1ab_0.conda
-  sha256: ed31daacae4eb8f029da3ffd40d14db145339d8038b4086342b94bd3e8a22613
-  md5: 4624920cf5269f44df444e8d962c6954
-  depends:
-  - apsw
-  - backports.zstd
-  - lz4
-  - numpy
-  - python >=3.11
-  - ruamel.yaml
-  - typing-extensions
-  - zstandard
-  license: Apache-2.0
-  license_family: APACHE
-  run_exports: {}
-  size: 97287
-  timestamp: 1795831661162
 - conda: https://prefix.dev/conda-forge/noarch/rosdistro-1.1.0-pyhd8ed1ab_0.conda
   sha256: 288f72133d92ee6bd37331e5adac5fd06bb7cf430fe1c2cfc15e4afcd0aa36a7
   md5: 2e59d23b0bf4371f6d03a490c8507e0d
@@ -9353,18 +9277,6 @@ packages:
   run_exports: {}
   size: 32914
   timestamp: 1789833266234
-- conda: https://prefix.dev/conda-forge/noarch/ruamel.yaml-0.19.1-pyhcf101f3_0.conda
-  sha256: b48bebe297a63ae60f52e50be328262e880702db4d9b4e86731473ada459c2a1
-  md5: 06ad944772941d5dae1e0d09848d8e49
-  depends:
-  - python >=3.10
-  - ruamel.yaml.clib >=0.2.15
-  - python
-  license: MIT
-  license_family: MIT
-  run_exports: {}
-  size: 98448
-  timestamp: 1767538149184
 - conda: https://prefix.dev/conda-forge/noarch/setuptools-79.0.1-pyhff2d567_0.conda
   sha256: 5ebc4bb71fbdc8048b08848519150c8d44b8eb18445711d3258c9d402ba87a2c
   md5: fa6669cc21abd4b7b6c5393b7bc71914

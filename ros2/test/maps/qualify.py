@@ -39,7 +39,6 @@ from openmower_bringup.configuration import read_yaml
 from openmower_bringup.runtime import runtime
 from openmower_coverage.node import CoverageServer, polygon_message
 from openmower_map.geometry import active_shapes
-from openmower_map.import_bag import import_map
 from openmower_map.node import MapServer
 from openmower_map.storage import parse_json, revision_of, ring_points, selected_dock, validate_document, xy
 
@@ -357,8 +356,6 @@ def qualify_map(path, field, report, paths, raster_plot):
     with tempfile.TemporaryDirectory(prefix='openmower-map-') as temporary:
         copy = Path(temporary) / 'map.json'
         copy.write_bytes(raw)
-        if import_map(copy.parent) != revision:
-            raise ValueError('Imported map revision differs from the saved geometry')
         settings = stock_settings(copy.parent)
         report['map_revision'] = revision
         report['stock_coverage_settings'] = settings

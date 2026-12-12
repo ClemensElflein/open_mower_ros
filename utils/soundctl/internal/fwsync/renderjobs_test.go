@@ -12,7 +12,7 @@ import (
 // identity would keep a stale MP3 for ever, because the sidecar fingerprint would
 // still match.
 func TestRenderJobsBuildsTheFullIdentity(t *testing.T) {
-	doc := "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n" +
+	doc := "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n" +
 		"  engine: elevenlabs\n" +
 		"  bitrate: 48k\n" +
@@ -71,7 +71,7 @@ func TestRenderJobsBuildsTheFullIdentity(t *testing.T) {
 // stability/style/boost, so they stay zero - which also keeps them out of the
 // render identity, so switching engines does not look like a settings change.
 func TestRenderJobsCartesiaLeavesElevenLabsKnobsEmpty(t *testing.T) {
-	doc := "version: 1\nlanguage: de\nsound_path: /opt/open_mower_ros/sounds\n" +
+	doc := "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n  engine: cartesia\n  cartesia:\n    model: sonic-3.6\n    voice: car-voice\n" +
 		"sounds:\n  boot_complete:\n    type: mp3\n    volume: 80\n    variants:\n      - \"Hallo\"\n"
 	cfg := loadFixture(t, doc)

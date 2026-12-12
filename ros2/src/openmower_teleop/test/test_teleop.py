@@ -33,8 +33,8 @@ class Wiring(Node):
         self.share_mission = False
         self.share_hardware = False
         self.publish_position = True
-        self.executor = SingleThreadedExecutor()
-        self.executor.add_node(self)
+        self.test_executor = SingleThreadedExecutor()
+        self.test_executor.add_node(self)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(MissionState, 'mission/state', self.set_state, latched)
         self.create_subscription(MissionState, 'mission/transitions', self.events.append, 50)
@@ -102,7 +102,7 @@ class Wiring(Node):
             if emit is not None and time.monotonic() >= next_publish:
                 emit()
                 next_publish = time.monotonic() + 0.035
-            self.executor.spin_once(timeout_sec=0.01)
+            self.test_executor.spin_once(timeout_sec=0.01)
         assert predicate(), (name, self.state, self.permits[-1:])
 
     def start_recording(self):
@@ -168,10 +168,11 @@ class Wiring(Node):
         # Require a fresh pose after moving, so a recording edge can't sample the
         # previous fixture pose before the mission receives the new one.
         self.publish_position = False
-        self.wait(lambda: 'SampleRecording' not in self.state.allowed_commands, 'previous pose expired', emit)
+        stale = 'SampleRecording=POSITION_NOT_READY'
+        self.wait(lambda: stale in self.state.command_rejections, 'previous pose expired', emit)
         self.position = point
         self.publish_position = True
-        self.wait(lambda: 'SampleRecording' in self.state.allowed_commands, 'new pose ready', emit)
+        self.wait(lambda: stale not in self.state.command_rejections, 'new pose ready', emit)
 
 
 @contextmanager
@@ -205,7 +206,7 @@ def graph(tmp_path):
             wiring.wait(wiring.map.service_is_ready, 'map service')
             yield wiring, device
     finally:
-        wiring.executor.shutdown()
+        wiring.test_executor.shutdown()
         wiring.destroy_node()
         rclpy.try_shutdown()
 
@@ -217,7 +218,7 @@ def selector_args(device, scope=''):
 @contextmanager
 def ready_selector(mower):
     node = Teleop()
-    mower.executor.add_node(node)
+    mower.test_executor.add_node(node)
     try:
         # Discovery of the Joy subscription alone says nothing about whether
         # the selector has observed the current manual authority epoch.
@@ -227,7 +228,7 @@ def ready_selector(mower):
                   node.control.service_is_ready(), 'selector input, output and command readiness')
         yield node
     finally:
-        mower.executor.remove_node(node)
+        mower.test_executor.remove_node(node)
         node.destroy_node()
 
 

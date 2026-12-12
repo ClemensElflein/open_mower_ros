@@ -1,12 +1,6 @@
-[submodule "src/lib/xbot_driver_gps"]
-	path = src/lib/xbot_driver_gps
-	url = https://github.com/ClemensElflein/xbot_driver_gps.git
-[submodule "src/lib/xbot_framework"]
-	path = src/lib/xbot_framework
+[submodule "xbot_framework"]
+	path = third_party/xbot_framework
 	url = https://github.com/ClemensElflein/xbot_framework.git
 [submodule "services"]
 	path = services
 	url = https://github.com/xtech/definitions-open-mower.git
-[submodule "src/lib/ros_ntrip_client"]
-	path = src/lib/ros_ntrip_client
-	url = https://github.com/olliewalsh/ros_ntrip_client.git

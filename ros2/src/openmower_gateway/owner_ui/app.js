@@ -60,7 +60,7 @@ export function settingsActivation(view, names = Object.keys(view.fields)) {
   const effective = view.effective_values ?? {};
   for (const name of names) {
     const field = view.fields[name];
-    if (!field || field.reason_code === 'NODE_OVERRIDE') continue;
+    if (!field) continue;
     if (!Object.hasOwn(effective, name)) {
       pending.add('unavailable');
     } else if (effective[name] !== view.values[name]) {
@@ -103,8 +103,7 @@ function renderSettings(showSaved) {
     input.disabled = Boolean(field.readOnly);
     label.append(input);
     const note = document.createElement('small');
-    const status = field.reason_code === 'NODE_OVERRIDE' ? 'Controlled by a node override.'
-      : field.reason_code === 'LIVE_SETTINGS_UNAVAILABLE' ? 'Live value unavailable.'
+    const status = field.reason_code === 'LIVE_SETTINGS_UNAVAILABLE' ? 'Live value unavailable.'
       : field.apply_mode === 'restart' ? 'Applies after restart.' : '';
     const difference = live !== undefined && live !== saved ? `Live ${live} · Saved ${saved}` : '';
     note.textContent = [field.description, status, difference].filter(Boolean).join(' ');

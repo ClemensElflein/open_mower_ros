@@ -639,8 +639,8 @@ void MissionNode::recover_goal() {
       action != perimeter_action_ && action != backup_action_ && action != forward_action_ && action != spin_action_)
     return;
   const auto uuid = std::string_view(recovery_action_).substr(separator + 1);
-  // A zero UUID would address every goal. An incomplete legacy journal or a
-  // malformed UUID requires the stopped-server reset procedure.
+  // A zero UUID would address every goal. An invalid goal journal requires
+  // the stopped-server reset procedure.
   const auto hex_offset = [](char digit) { return std::string_view("0123456789abcdef").find(digit); };
   if (uuid.size() != 32 || uuid.find_first_not_of('0') == std::string_view::npos ||
       !std::ranges::all_of(uuid, [&](char digit) { return hex_offset(digit) != std::string_view::npos; }))

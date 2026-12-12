@@ -153,7 +153,6 @@ struct Conditions {
   bool manual_mowing{false};
   bool manual_input{false};
   bool manual_pause{false};
-  bool legacy_recording{false};
   bool recording_collecting{false};
   bool recording_automatic{false};
   bool recording_polygon_ready{false};

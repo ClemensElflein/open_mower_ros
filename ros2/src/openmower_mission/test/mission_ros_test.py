@@ -404,7 +404,7 @@ def stop(process):
 @contextmanager
 def operator_doctor(fixture, directory):
     config = directory / "mower_params.yaml"
-    config.write_text("schema_version: 2\nhardware: {profile: simulation}\n")
+    config.write_text("schema_version: 3\nhardware: {profile: simulation}\n")
     (directory / "map.json").write_text(fixture.get_map(None, GetMap.Response()).map_json)
     package = Path(get_package_prefix("openmower_diagnostics"))
     executable = package / "lib/openmower_diagnostics/diagnostics_node"

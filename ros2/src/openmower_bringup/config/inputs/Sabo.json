@@ -1,0 +1,127 @@
+{
+  "sabo": [
+    {
+      "name": "Wheel lift sensor - front left",
+      "type": "sensor",
+      "id": "lift_fl",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "Wheel lift sensor - front right",
+      "type": "sensor",
+      "id": "lift_fr",
+      "emergency": {
+        "reason": "lift",
+        "delay": 2500
+      }
+    },
+    {
+      "name": "Upper emergency stop button",
+      "type": "sensor",
+      "id": "stop_top",
+      "emergency": {
+        "reason": "stop",
+        "delay": 50
+      }
+    },
+    {
+      "name": "Rear handle stopper",
+      "type": "sensor",
+      "id": "stop_rear",
+      "emergency": {
+        "reason": "stop",
+        "delay": 50
+      }
+    },
+    {
+      "name": "Up button",
+      "type": "button",
+      "id": "up"
+    },
+    {
+      "name": "Down button",
+      "type": "button",
+      "id": "down"
+    },
+    {
+      "name": "Left button",
+      "type": "button",
+      "id": "left"
+    },
+    {
+      "name": "Right button",
+      "type": "button",
+      "id": "right"
+    },
+    {
+      "name": "Ok button",
+      "type": "button",
+      "id": "ok"
+    },
+    {
+      "name": "Play button",
+      "type": "button",
+      "id": "play",
+      "actions": {
+        "idle/short": "StartMowing",
+        "idle/long": "AcknowledgeEmergency",
+        "mowing/short": "Pause",
+        "mowing/long": "AcknowledgeEmergency",
+        "paused/short": "Resume",
+        "paused/long": "AcknowledgeEmergency",
+        "docking/long": "AcknowledgeEmergency",
+        "area_recording/long": "AcknowledgeEmergency"
+      }
+    },
+    {
+      "name": "Select button",
+      "type": "button",
+      "id": "select",
+      "actions": {
+        "mowing/short": "SkipSegment",
+        "paused/short": "SkipSegment",
+        "mowing/long": "SkipArea",
+        "paused/long": "SkipArea"
+      }
+    },
+    {
+      "name": "Menu button",
+      "type": "button",
+      "id": "menu"
+    },
+    {
+      "name": "Back button",
+      "type": "button",
+      "id": "back"
+    },
+    {
+      "name": "Auto button",
+      "type": "button",
+      "id": "auto"
+    },
+    {
+      "name": "Mow button",
+      "type": "button",
+      "id": "mow",
+      "actions": {
+        "idle/short": "StartMowing",
+        "mowing/short": "SkipSegment",
+        "paused/short": "SkipSegment",
+        "mowing/long": "SkipArea",
+        "paused/long": "SkipArea"
+      }
+    },
+    {
+      "name": "Home button",
+      "type": "button",
+      "id": "home",
+      "actions": {
+        "mowing/short": "Dock",
+        "paused/short": "Dock"
+      }
+    }
+  ]
+}

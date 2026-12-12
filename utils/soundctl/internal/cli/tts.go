@@ -350,7 +350,7 @@ func newTTSCmd() *cobra.Command {
 			"Runs once per ROS start inside the container; \"tts --check\" only reports\n" +
 			"what would be rendered (it needs no key), and sync refuses to upload a\n" +
 			"stale render.",
-		Example: "  soundctl tts --config src/open_mower/params/sounds_de.yaml --sounds-dir /data/sounds\n" +
+		Example: "  soundctl tts --config ros2/src/openmower_bringup/config/sounds/sounds_de.yaml --sounds-dir /var/lib/openmower/data/sounds\n" +
 			"  soundctl tts --check",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error { return f.run(cmd) },

@@ -16,7 +16,6 @@ CONTROLS = {
     'sim.gps.set': ('gps_good', 'good', False),
 }
 TWIST = 'sim.twist.set'
-JOY = 'sim.joy_override.set'
 EMERGENCY_LATCH = 1
 EMERGENCY_STOP = 4
 
@@ -45,7 +44,7 @@ class Simulation:
             'sim.displace': gateway.create_client(DisplaceSimulation, 'simulation/displace'),
         })
         self.voltage = gateway.create_client(SetSimulationVoltage, 'simulation/set_battery_voltage')
-        self.methods = (*self.clients, TWIST, JOY)
+        self.methods = (*self.clients, TWIST)
         self.movement_allowed = None
         self.pending = None
         self.movement = gateway.create_subscription(Bool, 'simulation/movement_allowed',
@@ -75,10 +74,10 @@ class Simulation:
             'emergency_active': hw.emergency_active, 'emergency_latch': hw.emergency_latched,
             'emergency_reason': emergency_mask,
             'movement_allowed': self.movement_allowed, 'gps_good': bool(location and location.position_valid),
-            'battery_volts': battery.voltage, 'battery_voltage': battery.voltage,
+            'battery_volts': battery.voltage,
             'battery_percentage': max(0.0, min(1.0, battery.percentage)),
             'charging': hw.charging, 'twist_override': self.gateway.sim_twist is not None,
-            'override_linear': linear, 'override_angular': angular, 'joy_override': False,
+            'override_linear': linear, 'override_angular': angular,
             'available_methods': sorted(available),
         }
 
@@ -96,7 +95,7 @@ class Simulation:
         linear = number(params, 'linear', -1.0, 1.0, 0.0) if enabled else 0.0
         angular = number(params, 'angular', -2.0, 2.0, 0.0) if enabled else 0.0
         now = time.monotonic()
-        if not self.gateway.manual_input(packet, now, linear, angular, simulation=True):
+        if not self.gateway.manual_input(packet, now, linear, angular):
             raise RpcError(-32002, 'Simulator twist requires recording mode and a fresh neutral input',
                            {'reason_code': 'MANUAL_CONTROL_GUARDED'})
         self.report()
@@ -110,11 +109,6 @@ class Simulation:
         self.state()
         if name == TWIST:
             return self.twist(params, packet)
-        if name == JOY:
-            if boolean(params, 'enabled'):
-                raise RpcError(-32002, 'Direct joystick override is unavailable. Use held controls in recording mode.',
-                               {'reason_code': 'MANUAL_CONTROL_GUARDED'})
-            return self.state()
         if self.pending is not None:
             raise RpcError(-32001, 'A simulator change is already in progress')
         client = self.clients[name]
@@ -127,8 +121,8 @@ class Simulation:
             request = DisplaceSimulation.Request(dx=number(params, 'dx', -100, 100, 0.0),
                                                 dy=number(params, 'dy', -100, 100, 0.0),
                                                 dheading=number(params, 'dheading', -math.tau, math.tau, 0.0))
-        elif name == 'sim.battery.set' and ('volts' in params or 'voltage' in params):
-            voltage = number(params, 'volts' if 'volts' in params else 'voltage', 0.0, 80.0)
+        elif name == 'sim.battery.set' and 'volts' in params:
+            voltage = number(params, 'volts', 0.0, 80.0)
             request = SetSimulationVoltage.Request(voltage=voltage)
             client = self.voltage
             ready = lambda state: abs(state['battery_volts'] - voltage) <= 0.12

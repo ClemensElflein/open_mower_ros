@@ -38,7 +38,7 @@ def test_repeated_corpus_qualification_releases_its_ros_actions(tmp_path):
     output = tmp_path / 'results'
     qualifier = Path(__file__).with_name('qualify.py')
     for name in ('first', 'second'):
-        shutil.copytree(qualifier.parent / 'ros1-starter', maps / name)
+        shutil.copytree(qualifier.parent / 'starter-garden', maps / name)
     result = subprocess.run(
         [sys.executable, str(qualifier), '--maps', str(maps), '--artifacts', str(output)],
         env={**os.environ, 'ROS_DOMAIN_ID': '73', 'ROS_AUTOMATIC_DISCOVERY_RANGE': 'LOCALHOST'},
@@ -111,7 +111,7 @@ def test_coverage_floor_rejects_a_shortened_plan_that_passes_clearance():
                                 f'{100.0 * swath.area / lawn.area:.2f}% with a minimum requirement of 45%']
 
 
-def test_goal_inherits_legacy_sentinels_and_uses_the_wire_outline_heading(tmp_path):
+def test_goal_inherits_map_defaults_and_uses_the_wire_outline_heading(tmp_path):
     lawn = area([(0, 0), (2.00000002, 0), (3, 1), (0, 1)],
                 outline_count=-1, outline_overlap_count=-1, outline_offset=None)
     stock = stock_settings(tmp_path)

@@ -1,4 +1,4 @@
-"""Read and atomically edit the legacy vector map."""
+"""Read and atomically edit the OpenMower vector map."""
 
 import copy
 import fcntl
@@ -148,8 +148,6 @@ class MapStore:
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
-            if self.path.with_name('map.bag').is_file():
-                raise ValueError('map.bag exists without map.json; import the legacy map before editing')
             return copy.deepcopy(EMPTY_MAP), None
         document = parse_json(raw)
         validate_document(document)
@@ -185,16 +183,4 @@ class MapStore:
             else:
                 mode = 0o600
             _atomic_write(self.path, encode_map(proposed).encode(), mode)
-        return revision
-
-    def write_import(self, document):
-        """Install a decoded ROS 1 map once and preserve both original file formats."""
-        validate_document(document)
-        revision = revision_of(document)
-        lock_path = self.path.with_name(f'{self.path.name}.lock')
-        with lock_path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if self.path.exists():
-                return self.read()[1]
-            _atomic_write(self.path, encode_map(document).encode())
         return revision

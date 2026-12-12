@@ -98,7 +98,7 @@ def scenario(fixture):
     wait_for_blade_rest(fixture, first, "automatic pause")
 
     fixture.blade_report = "direction_guard"
-    assert fixture.send("StartRecording", "guard-record", "legacy").accepted
+    assert fixture.send("StartRecording", "guard-record", "paused").accepted
     fixture.await_state(lambda value: value.state == "Recording", "recording enabled")
     manual = start_manual_guard(fixture, "guard-manual")
     drive = fixture.enabled_drive_count

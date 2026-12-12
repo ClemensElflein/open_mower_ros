@@ -17,13 +17,6 @@ inline std::string_view panel_context(std::string_view state) {
 }
 
 inline std::string_view panel_action(std::string_view input, std::string_view context) {
-  if (input == "mower_logic:idle/start_mowing") return "StartMowing";
-  if (input == "mower_logic:mowing/pause" || input == "mower_logic:pause" || input == "mower_logic:stop") return "Pause";
-  if (input == "mower_logic:mowing/continue" || input == "mower_logic:continue") return "Resume";
-  if (input == "mower_logic:mowing/abort_mowing" || input == "mower_logic:dock" || input == "mower_logic:home") return "Dock";
-  if (input == "mower_logic:mowing/skip_path") return "SkipSegment";
-  if (input == "mower_logic:mowing/skip_area") return "SkipArea";
-  if (input == "mower_logic/reset_emergency" || input == "mower_logic:reset_emergency") return "AcknowledgeEmergency";
   if (input == "v1/home") {
     if (context == "area_recording") return "DiscardRecording";
     return context == "mowing" || context == "paused" || context == "undocking" ? "Dock" : "";

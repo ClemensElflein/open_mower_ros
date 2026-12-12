@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 from pathlib import Path
@@ -31,7 +30,10 @@ from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
 
 from openmower_gateway_runtime.node import Gateway, LATCHED
-from openmower_gateway_runtime.wire import bson
+
+TELEOP_NEUTRAL = bytes.fromhex('15000000107678000000000010767a000000000000')
+TELEOP_MOVE = bytes.fromhex('1d00000001767800000000000000e03f01767a00000000000000e8bf00')
+TELEOP_FULL = bytes.fromhex('15000000107678000100000010767a00ffffffff00')
 
 
 def available_port():
@@ -81,8 +83,8 @@ class Mqtt:
         self.client.connect('127.0.0.1', port)
         self.client.loop_start()
 
-    def send(self, topic, payload, retain=False):
-        result = self.client.publish(self.prefix + topic, payload, qos=1, retain=retain)
+    def send(self, topic, payload, retain=False, *, qos=1):
+        result = self.client.publish(self.prefix + topic, payload, qos=qos, retain=retain)
         result.wait_for_publish(timeout=1)
         assert result.is_published()
 
@@ -273,7 +275,7 @@ class Mower(Node):
 
 
 @pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
-def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
+def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
     port, owner_port = available_port(), available_port()
     local_broker, owner_broker = Broker(tmp_path / 'local.conf', port), Broker(tmp_path / 'owner.conf', owner_port)
     local, owner = Mqtt(port), Mqtt(owner_port, 'garden/')
@@ -283,7 +285,8 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                      '-p', 'external_mqtt_enabled:=true', '-p', 'external_mqtt_host:=127.0.0.1',
                      '-p', f'external_mqtt_port:={owner_port}', '-p', 'external_mqtt_topic_prefix:=garden',
                      '-p', 'datum_set:=true', '-p', 'datum_lat:=48.0', '-p', 'datum_long:=11.0',
-                     '-p', 'simulation_enabled:=true', '-p', 'heatmap_sensor_ids:=om_v_battery,soil_moisture,missing_sensor'])
+                     '-p', 'simulation_enabled:=true', '-p', 'deadman_seconds:=0.5',
+                     '-p', 'heatmap_sensor_ids:=om_v_battery,soil_moisture,missing_sensor'])
     executor = SingleThreadedExecutor()
     gateway, fixture = Gateway(), Mower()
     fixture.document['docking_stations'] = [
@@ -336,15 +339,8 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
                        for row in json.loads(msg.payload))
 
         message(owner, 'actions/json', has_start)
-        # The classic Flutter parser compares enabled > 0 and sensor flags == 1.
-        enabled_integer = b'\x10enabled\x00\x01\x00\x00\x00'
-        actions = message(local, 'actions/bson', lambda msg: enabled_integer in msg.payload)
-        assert b'\x08enabled\x00' not in actions.payload
         sensor_json = json.loads(message(local, 'sensor_infos/json').payload)
         assert sensor_json[0]['min_value'] == 0 and sensor_json[0]['has_min_max'] is False
-        sensor_infos = message(local, 'sensor_infos/bson').payload
-        for flag in (b'has_min_max', b'has_critical_low', b'has_critical_high'):
-            assert b'\x10' + flag + b'\x00' in sensor_infos
         overlay_pub = fixture.create_publisher(String, 'map/overlay/json', LATCHED)
         points = [{'x': 1.0, 'y': 2.0}, {'x': 2.0, 'y': 3.0}, {'x': 3.0, 'y': 2.0}]
         integer_points = [{axis: int(value) for axis, value in point.items()} for point in reversed(points)]
@@ -357,11 +353,6 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         published = json.loads(overlay.payload)['polygons']
         assert published[0]['is_closed'] is False and published[1]['is_closed'] is True
         assert type(published[1]['line_width']) is int and type(published[1]['poly'][0]['x']) is int
-        legacy = message(local, 'map_overlay/bson', lambda msg: b'is_closed\x00' in msg.payload)
-        assert legacy.payload == bson({'d': {'polygons': [
-            dict(polygons[0], is_closed=0),
-            dict(polygons[1], is_closed=1, line_width=1.0, poly=list(reversed(points))),
-        ]}})
         saved_map = json.loads(message(owner, 'map/json', lambda msg: bool(msg.payload)).payload)
         assert type(saved_map['areas'][0]['outline'][0]['x']) is int
         assert type(saved_map['docking_stations'][0]['position']['y']) is int
@@ -374,33 +365,13 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
             latest = message(late, 'mission/state/json')
             assert latest.retain and json.loads(latest.payload)['mission']['revision'] == 42
             assert message(late, 'map/json').retain
-            version = message(late, 'version')
+            version = message(late, 'version/json')
             assert version.retain and json.loads(version.payload)['version'] == 'ros2'
         finally:
             late.close()
-        assert message(local, 'version').payload == bson({'version': 'ros2'})
+        assert json.loads(message(local, 'version/json').payload)['version'] == 'ros2'
         assert float(message(owner, 'sensors/om_v_battery/data').payload) == 26.0
-        rpm = message(local, 'sensors/om_mow_motor_rpm/bson').payload
-        assert rpm == bson({'d': 100.0})
-        charge = message(local, 'sensors/om_v_charge/bson').payload
-        assert charge == bson({'d': 31.5})
-        if fixture_path := os.environ.get('OPENMOWER_CLASSIC_BSON_FIXTURE'):
-            # Capture only the broker's payloads. Dart loads the original app
-            # parser and decoder in a separate, disposable source checkout.
-            live = message(local, 'robot_state/bson', lambda msg: msg.timestamp > started.timestamp)
-            captured = {
-                'actions/bson': actions.payload,
-                'map_overlay/bson': legacy.payload,
-                'map/bson': message(local, 'map/bson', lambda msg: bool(msg.payload)).payload,
-                'sensor_infos/bson': sensor_infos,
-                'sensors/om_mow_motor_rpm/bson': rpm,
-                'sensors/om_v_charge/bson': charge,
-                'robot_state/bson': live.payload,
-            }
-            output = {topic: base64.b64encode(payload).decode('ascii') for topic, payload in captured.items()}
-            path = Path(fixture_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(output, indent=2) + '\n')
+        assert float(message(local, 'sensors/om_mow_motor_rpm/data').payload) == 100.0
         owner.rpc('mission.command', 'blocked-retain', {'command': 'StartMowing'}, retain=True)
         assert reply(owner, 'blocked-retain')['error']['code'] == -32003
         owner.rpc('mission.command', 'bad-action', {'command': 'AcknowledgeEmergency'})
@@ -422,29 +393,38 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         spin_until(lambda: len(fixture.commands) == 3)
         assert fixture.commands[2].command == 'Dock'
 
-        fixture.state, fixture.allowed, fixture.revision = 'Recording', [], 43
-        message(owner, 'robot_state/json', lambda msg: json.loads(msg.payload)['current_state'] == 'AREA_RECORDING')
-        owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}), retain=True)
-        pump(0.15)
-        assert not fixture.moves
-        owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
-        owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
+        owner.send('teleop', TELEOP_NEUTRAL)
+        owner.send('teleop', TELEOP_MOVE)
         pump(0.1)
         assert not fixture.moves
-        owner.send('teleop', bson({'vx': 0.0, 'vz': 0.0}))
-        spin_until(lambda: fixture.moves)
-        assert fixture.moves[-1].twist.linear.x == 0
-        owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
-        spin_until(lambda: fixture.moves[-1].twist.linear.x == 0.5)
-        assert fixture.moves[-1].twist.angular.z == -0.75
+        fixture.state, fixture.allowed, fixture.revision = 'Recording', [], 43
+        message(owner, 'robot_state/json', lambda msg: json.loads(msg.payload)['current_state'] == 'AREA_RECORDING')
+        owner.send('teleop', TELEOP_NEUTRAL, retain=True)
+        owner.send('/teleop', TELEOP_NEUTRAL)
+        owner.send('teleop', TELEOP_MOVE)
+        pump(0.1)
+        assert not fixture.moves
+        # Capture the same broker frames used to exercise the ROS command path.
+        teleop = []
+        for payload, expected in ((TELEOP_NEUTRAL, (0.0, 0.0)), (TELEOP_MOVE, (0.5, -0.75)),
+                                  (TELEOP_FULL, (0.75, -0.75))):
+            move_count = len(fixture.moves)
+            sent_at = time.monotonic()
+            owner.send('teleop', payload, qos=0)
+            received = message(owner, 'teleop', lambda msg: msg.payload == payload and msg.timestamp >= sent_at)
+            teleop.append({'topic': received.topic, 'hex': received.payload.hex()})
+            spin_until(lambda: any((msg.twist.linear.x, msg.twist.angular.z) == expected
+                                   for msg in fixture.moves[move_count:]))
+            pump(0.06)
         assert fixture.moves[-1].header.frame_id == 'base_link'
-        spin_until(lambda: fixture.moves[-1].twist.linear.x == 0, seconds=0.8)
-        moves_after_stop = len(fixture.moves)
-        for _ in range(3):
-            owner.send('teleop', bson({'vx': 0.5, 'vz': -0.75}))
-        pump(0.2)
-        assert len(fixture.moves) == moves_after_stop
-
+        local.send('teleop', TELEOP_NEUTRAL)
+        owner.rpc('sim.twist.set', 'blocked-handoff', {'enabled': False})
+        assert reply(owner, 'blocked-handoff')['error']['data']['reason_code'] == 'MANUAL_CONTROL_GUARDED'
+        assert gateway.sim_twist is None
+        spin_until(lambda: fixture.moves[-1].twist.linear.x == 0.0)
+        owner.send('teleop', TELEOP_MOVE)
+        pump(0.1)
+        assert fixture.moves[-1].twist.linear.x == 0.0
         local.rpc('mowing.plan', 'preview', {'area_id': 'lawn'})
         plan = reply(local, 'preview')['result']
         assert plan['plan_id'] == 'preview:test'
@@ -470,10 +450,12 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert fixture.sim_requests == [True]
         owner.rpc('sim.battery.set', 'exact-battery', {'volts': 24.5})
         exact = reply(owner, 'exact-battery')['result']
-        assert exact['battery_volts'] == exact['battery_voltage'] == 24.5
+        assert exact['battery_volts'] == 24.5
         if fixture_path := os.environ.get('OPENMOWER_MODERN_JSON_FIXTURE'):
-            Path(fixture_path).write_text(json.dumps({'robot_state': state, 'sim_state': exact,
-                                                       'map': saved_map, 'sensors': sensor_json}) + '\n')
+            path = Path(fixture_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({'robot_state': state, 'sim_state': exact,
+                                        'map': saved_map, 'sensors': sensor_json, 'teleop': teleop}) + '\n')
         owner.rpc('sim.displace', 'displace', {'dx': 1.0, 'dheading': 0.3})
         assert not reply(owner, 'displace')['result']['twist_override']
         owner.rpc('sim.dock.move', 'dock')
@@ -485,9 +467,11 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert not reply(owner, 'neutral-twist')['result']['twist_override']
         owner.rpc('sim.twist.set', 'held-twist', {'linear': 0.2})
         assert reply(owner, 'held-twist')['result']['override_linear'] == 0.2
+        spin_until(lambda: fixture.moves and fixture.moves[-1].twist.linear.x == 0.2)
+        assert fixture.moves[-1].header.frame_id == 'base_link'
         spin_until(lambda: fixture.moves[-1].twist.linear.x == 0.0 and gateway.sim_twist is None)
-        owner.rpc('sim.joy_override.set', 'legacy-joy', {'enabled': True})
-        assert reply(owner, 'legacy-joy')['error']['data']['reason_code'] == 'MANUAL_CONTROL_GUARDED'
+        owner.rpc('sim.twist.set', 'expired-twist', {'linear': 0.2})
+        assert reply(owner, 'expired-twist')['error']['data']['reason_code'] == 'MANUAL_CONTROL_GUARDED'
         for name, value in {'om_v_charge': 31.5, 'om_left_esc_temp': 41, 'om_right_esc_temp': 42,
                             'om_mow_esc_temp': 45, 'om_mow_motor_temp': 50, 'om_mow_motor_current': 1.5}.items():
             assert float(message(local, f'sensors/{name}/data').payload) == value
@@ -570,11 +554,10 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         assert unknown['pose']['pos_accuracy'] >= 0
         fixture.state, fixture.allowed, fixture.revision = 'Ready', ['StartNavigationTest'], 51
         fixture.outing_job_id, fixture.outing_sequence = '', 0
-        test_action = 'mower_logic:idle/start_navigation_test'
-        message(local, 'actions/json', lambda msg: any(row['action_id'] == test_action and row['enabled']
-                                                       for row in json.loads(msg.payload)))
-        local.send('action', test_action)
-        spin_until(lambda: fixture.commands[-1].command == 'StartNavigationTest')
+        spin_until(lambda: gateway.mission.message.revision == 51)
+        local.rpc('mission.command', 'blade-off-test', {'command': 'StartNavigationTest', 'expected_revision': 51})
+        assert reply(local, 'blade-off-test')['result']['accepted']
+        assert fixture.commands[-1].command == 'StartNavigationTest'
         fixture.state, fixture.allowed, fixture.revision = 'Transit', ['Dock', 'Pause'], 52
         fixture.blade_off = True
         test_state = json.loads(message(local, 'robot_state/json', lambda msg: json.loads(msg.payload)[
@@ -620,13 +603,27 @@ def test_leaf_brokers_retain_legacy_contract_and_guard_ros_commands(tmp_path):
         released = reply(owner, 'release-stop')['result']
         assert not released['emergency_active'] and released['emergency_latch'] and released['emergency_reason'] == 1
 
+        pause_action = 'mower_logic:mowing/pause'
+        for revision, state_name in ((53, 'Undocking'), (54, 'DockTransit')):
+            fixture.state, fixture.allowed, fixture.revision = state_name, ['Pause'], revision
+            spin_until(lambda: gateway.mission.message.revision == revision)
+            owner.send('action', pause_action)
+            spin_until(lambda: fixture.commands[-1].expected_revision == revision)
+            assert fixture.commands[-1].command == 'Pause'
+            pump(0.85)
+        fixture.allowed, fixture.revision = [], 55
+        spin_until(lambda: gateway.mission.message.revision == 55)
+        owner.send('action', pause_action)
+        pump(0.1)
+        assert len(fixture.commands) == 6
+
         fixture.timer.cancel()
         lost_at = time.monotonic()
         offline = message(owner, 'robot_state/json', lambda msg: not json.loads(msg.payload)['available'] and msg.timestamp >= lost_at)
         assert json.loads(offline.payload)['current_state'] == 'UNKNOWN'
         owner.rpc('mission.command', 'stale', {'command': 'StartMowing'})
         assert reply(owner, 'stale')['error']['data']['reason_code'] == 'MISSION_UNAVAILABLE'
-        assert len(fixture.commands) == 4
+        assert len(fixture.commands) == 6
     finally:
         gateway.close()
         fixture.action.destroy()
@@ -810,8 +807,8 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
     owner = Mqtt(port, credentials=('owner', 'test-pass'))
     external = Mqtt(external_port, 'observer/')
     config = tmp_path / 'config.yaml'
-    config.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
-                      'parameters: {mower_logic: {outline_count: 1}}\nprivate_value: stay-local\n')
+    config.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
+                      'nodes: {mission: {outline_count: 1}}\nprivate_value: stay-local\n')
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
                      '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
                      '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_port:=0', '-p', f'config_path:={config}',
@@ -891,7 +888,7 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         assert browser('rpc', {'method': 'telemetry.get'}, cookie=cookie)[0] == 401
 
         info = recv(ordinary, 'params/info/json')
-        assert info['values']['/mower_logic/outline_count'] == 1
+        assert info['values']['outline_count'] == 1
         assert 'revision' not in info and 'stay-local' not in json.dumps(info)
         assert not request(external, 'rpc.methods', 'remote-methods')['result'].count('telemetry.get')
         assert request(external, 'telemetry.get', 'remote-telemetry')['error']['code'] == -32601
@@ -904,12 +901,13 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
                        {'level': 'FULL'}, private=True, retained=True)['error']['code'] == -32003
 
         old = request(owner, 'params.get', 'get', private=True)['result']
-        edits = {'params': {'/mower_logic/outline_count': 2}}
-        assert request(ordinary, 'params.set', 'legacy', edits)['result'] == edits['params']
+        edits = {'params': {'outline_count': 2}}
+        assert request(ordinary, 'params.set', 'public-write', edits)['error']['code'] == -32601
+        assert request(owner, 'params.set', 'owner-apply', edits, private=True)['result'] == edits['params']
         assert 'outline_count: 1' in config.read_text()
         assert request(owner, 'params.preview', 'cfg-preview', edits, private=True)['result']['requires_restart'] is False
         assert request(owner, 'params.save', 'bad', {
-            'expected_revision': old['revision'], 'params': {'/mower_logic/enable_mower': True},
+            'expected_revision': old['revision'], 'params': {'enable_mower': True},
         }, private=True)['error']['code'] == -32602
         saved = request(owner, 'params.save', 'save', {**edits, 'expected_revision': old['revision']}, private=True)
         assert saved['result']['saved'] and saved['result']['requires_restart'] is False

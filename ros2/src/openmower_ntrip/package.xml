@@ -3,7 +3,9 @@
   <name>openmower_ntrip</name><version>0.1.0</version>
   <description>ROS 2 binding for the versioned OpenMower RTCM client.</description>
   <maintainer email="info@openmower.de">OpenMower maintainers</maintainer>
-  <license>GPL-3.0-or-later</license><buildtool_depend>ament_cmake</buildtool_depend>
+  <license>GPL-3.0-or-later</license>
+  <license>MIT</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend><depend>std_msgs</depend><depend>openssl</depend>
   <test_depend>ament_cmake_gtest</test_depend>
   <export><build_type>ament_cmake</build_type></export>

@@ -34,17 +34,17 @@ from .rpc import Rpc
 from .sensors import Sensors, blade_rpm, measured_accuracy
 from .settings import FIELDS
 from .simulation import Simulation
-from .transport import Broker, RemoteSocket
+from .transport import Broker
 from .wire import (
-    ACTIONS, ACTION_BY_ID, RpcError, action_enabled, bson, decode, encode,
-    legacy_bson_map, legacy_flag_rows, legacy_float_fields, legacy_map, legacy_polygon_points, legacy_state, teleop,
+    HA_ACTIONS, HA_ACTION_BY_ID, RpcError, app_state, decode, encode, ha_action_enabled, parse_teleop,
 )
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
 FRESH_SECONDS = 1.5
 COMMAND_SECONDS = 1.0
-GPS_ACCURACY = '/mower_logic/max_position_accuracy'
+TELEOP_MIN_PERIOD = 0.04
+GPS_ACCURACY = 'max_position_accuracy'
 DOCKING_REASONS = {
     'DOCK_REQUESTED': 'Return to dock requested', 'RAIN_RETURN': 'Rain detected',
     'MANUAL_MOWING_HOLD': 'Mowing held by the operator', 'CHARGE_OR_COOLING_RETURN': 'Battery low or motor hot',
@@ -82,7 +82,7 @@ class Gateway(Node):
         self.mission = Observation()
         self.outing_session = ''
         self.outing_identity = None
-        gps_field = FIELDS['max_position_accuracy']
+        gps_field = FIELDS[GPS_ACCURACY]
         self.position_accuracy_limit = gps_field.validate(param('position_accuracy_limit', gps_field.default))
         self.hardware = Observation()
         self.location = Observation()
@@ -98,7 +98,7 @@ class Gateway(Node):
             raise ValueError('Manual drive and turn limits must be positive')
         self.manual_ready_at = 0.0
         self.neutral_generation = None
-        self.legacy_edges = {}
+        self.ha_edges = {}
         self.map_document = None
         self.map_revision = ''
         self.map_refresh = 0.0
@@ -140,9 +140,6 @@ class Gateway(Node):
             self.brokers.append(Broker(owner_host, owner_port, owner_prefix, self.enqueue,
                                        local=False, username=owner_user, password=owner_password,
                                        tls=owner_tls, read_only=owner_read_only))
-        socket_host = param('legacy_remote_host', '127.0.0.1')
-        socket_port = param('legacy_remote_port', 9002)
-        self.remote = None
 
         self.manual = self.create_publisher(TwistStamped, 'cmd_vel_manual', qos_profile_sensor_data)
         self.status = self.create_publisher(String, 'gateway/status', LATCHED)
@@ -180,8 +177,6 @@ class Gateway(Node):
         self.create_timer(0.025, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         self.publish_json('version/json', {'version': self.version}, retained=True)
-        self.publish('version', bson({'version': self.version}), retained=True, local_only=True)
-        self.publish('version', encode({'version': self.version}), retained=True, owner_only=True)
         capabilities = {'rpc': 1, 'map:json': 1, 'mqtt:params': 1, 'events': 1, 'position': 1}
         if self.owner.settings:
             capabilities['settings:preview'] = 1
@@ -193,8 +188,6 @@ class Gateway(Node):
         self.publish('capabilities/json', encode(local_capabilities), retained=True, local_only=True)
         self.publish_parameters()
         self.event('BOOTED')
-        if param('legacy_remote_enabled', False):
-            self.remote = RemoteSocket(socket_host, socket_port, self.enqueue)
         for broker in self.brokers:
             broker.start()
         self.owner_ui = None
@@ -211,8 +204,6 @@ class Gateway(Node):
         if self.context.ok():
             self.stop_motion()
         self.event('SHUTDOWN')
-        if self.remote:
-            self.remote.close()
         for broker in self.brokers:
             broker.close()
         if self.owner_ui is not None:
@@ -258,9 +249,6 @@ class Gateway(Node):
     def publish_json(self, topic, value, retained=False):
         self.publish(topic, encode(value), retained)
 
-    def legacy_bson(self, topic, value, retained=False):
-        self.publish(topic + '/bson', bson({'d': value}), retained, local_only=True)
-
     @staticmethod
     def stamp_ns(msg):
         stamp = msg.header.stamp
@@ -299,7 +287,7 @@ class Gateway(Node):
             self.neutral_generation = None
             self.manual_ready_at = self.mission.received
         if prior is not None and prior.session_id != msg.session_id:
-            self.legacy_edges.clear()
+            self.ha_edges.clear()
         identity = (msg.session_id, msg.outing_job_id, msg.outing_sequence)
         if identity != self.outing_identity:
             try:
@@ -409,13 +397,6 @@ class Gateway(Node):
             polygons.append(polygon(self.recording_overlay, 'green'))
         overlay = {'polygons': polygons}
         self.publish_json('map_overlay/json', overlay, retained=True)
-        legacy_polygons = []
-        for row in legacy_flag_rows(polygons, 'is_closed'):
-            polygon_view = legacy_float_fields(row, 'line_width')
-            if 'poly' in row:
-                polygon_view['poly'] = legacy_polygon_points(row['poly'])
-            legacy_polygons.append(polygon_view)
-        self.legacy_bson('map_overlay', {'polygons': legacy_polygons}, retained=True)
 
     def manual_permitted(self, now):
         mission = self.fresh(self.mission, now)
@@ -439,33 +420,36 @@ class Gateway(Node):
 
     def teleoperate(self, packet, now):
         try:
-            speed, turn = teleop(packet.payload)
+            speed, turn = parse_teleop(packet.payload)
         except ValueError:
             return
-        if -1 <= speed <= 1 and -1.6 <= turn <= 1.6:
-            self.manual_input(packet, now, speed, turn)
+        self.manual_input(packet, now, speed, turn)
 
-    def manual_input(self, packet, now, speed, turn, *, simulation=False):
-        if (packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
+    def manual_input(self, packet, now, speed, turn):
+        if (packet.source.read_only or packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
                 or not self.manual_permitted(now) or packet.received < self.manual_ready_at):
             return False
-        source = (packet.source, packet.generation, simulation)
-        if self.motion and self.motion[:3] != source:
+        source = (packet.source, packet.generation, packet.topic)
+        if self.motion and self.motion[0] != source:
             return False
         if speed == turn == 0:
-            self.motion = None
-            self.sim_twist = None
+            if self.motion:
+                self.stop_motion()
+            elif self.neutral_generation != source:
+                self.velocity(0, 0)
             self.neutral_generation = source
-            self.velocity(0, 0)
             return True
         if self.neutral_generation != source:
             # A repeated held input cannot stand in for the operator releasing
             # the joystick after reconnect, expiry or a state transition.
             return False
+        if (packet.topic == 'teleop' and self.motion
+                and packet.received - self.motion[1] < TELEOP_MIN_PERIOD):
+            return False
         ratio = max(1.0, abs(speed) / self.manual_linear_limit, abs(turn) / self.manual_turn_limit)
         speed, turn = speed / ratio, turn / ratio
-        self.motion = (*source, packet.received + self.deadman_seconds)
-        self.sim_twist = (speed, turn) if simulation else None
+        self.motion = (source, packet.received)
+        self.sim_twist = (speed, turn) if packet.topic == 'rpc/request' else None
         self.velocity(speed, turn)
         return True
 
@@ -477,8 +461,7 @@ class Gateway(Node):
     def clear_map(self):
         self.map_document, self.map_revision = None, ''
         self.heatmaps.set_map(None, '')
-        for topic in ('map/json', 'map/bson'):
-            self.publish(topic, b'', retained=True, local_only=topic.endswith('/bson'))
+        self.publish('map/json', b'', retained=True)
 
     def refresh_map(self, now):
         if self.map_reading or now < self.map_refresh:
@@ -496,11 +479,10 @@ class Gateway(Node):
                 return
             try:
                 doc = decode(reply.map_json)
-                shown = legacy_map(doc)
-                if self.datum and 'datum' not in shown:
-                    shown['datum'] = self.datum
+                if not isinstance(doc['areas'], list) or not isinstance(doc['docking_stations'], list):
+                    raise ValueError('Expected vector map lists')
+                shown = {**doc, 'datum': self.datum} if self.datum and 'datum' not in doc else doc
                 self.publish_json('map/json', shown, retained=True)
-                self.legacy_bson('map', legacy_bson_map(shown), retained=True)
                 self.heatmaps.set_map(doc, reply.revision)
                 self.map_document, self.map_revision = doc, reply.revision
             except (ValueError, KeyError, TypeError, RecursionError):
@@ -526,25 +508,25 @@ class Gateway(Node):
                                          check_revision=True, expected_revision=mission.revision)
         self.rpc.call(self.command_client, request, done)
 
-    def legacy_action(self, packet, now):
+    def ha_action(self, packet, now):
         if packet.retained or packet.duplicate or now - packet.received > COMMAND_SECONDS:
             return
         try:
-            action = ACTION_BY_ID.get(packet.payload.decode())
+            action = HA_ACTION_BY_ID.get(packet.payload.decode())
         except UnicodeError:
             return
         mission = self.fresh(self.mission, now)
-        if not action or not action_enabled(action, mission):
+        if not action or not ha_action_enabled(action, mission):
             return
-        previous = self.legacy_edges.get(action.id)
+        previous = self.ha_edges.get(action.id)
         # Picking another point does not change the mission revision.
         repeatable = action.command == 'SampleRecording'
         if previous is not None and (now - previous[0] < (0.25 if repeatable else 0.8)
                                      or (not repeatable and previous[1] == mission.revision)):
             return
-        self.legacy_edges[action.id] = (now, mission.revision)
+        self.ha_edges[action.id] = (now, mission.revision)
         try:
-            self.mission_command(action.command, action.argument, 'mqtt-legacy:' + uuid.uuid4().hex,
+            self.mission_command(action.command, action.argument, 'mqtt-ha:' + uuid.uuid4().hex,
                                  mission.revision, lambda reply, error: None)
         except RpcError:
             pass
@@ -601,7 +583,7 @@ class Gateway(Node):
             availability = hardware.fault_code if hardware and hardware.fault_code else 'HARDWARE_STATUS_STALE'
         else:
             availability = 'ONLINE'
-        state = legacy_state(mission)
+        state = app_state(mission)
         pose_view = self.pose_data(self.pose.message, localization if pose else None)
         estop = self.hardware.message
         telemetry = self.fresh(self.telemetry, now)
@@ -621,7 +603,7 @@ class Gateway(Node):
             if 0 <= mission.segment_index < len(segments):
                 samples = max(1, len(segments[mission.segment_index]['points']) - 1)
                 progress = min(1.0, (mission.segment_index + mission.confirmed_index / samples) / len(segments))
-        legacy = {
+        robot_state = {
             'battery_percentage': min(1.0, max(0.0, percent)), 'battery_known': percent >= 0,
             'gps_percentage': gps_quality, 'current_action_progress': progress,
             'current_state': state, 'current_sub_state': mission.substate if mission else '',
@@ -647,7 +629,7 @@ class Gateway(Node):
                 'current_area': area_index, 'recording_collecting': mission.recording_collecting,
                 'recording_automatic': mission.recording_automatic,
             } if mission else None),
-            'robot_state': legacy, 'map_revision': self.map_revision or None,
+            'robot_state': robot_state, 'map_revision': self.map_revision or None,
             'hardware': {'online': bool(hardware and hardware.online),
                          'reason_code': hardware.fault_code if hardware else 'HARDWARE_STATUS_STALE',
                          'session_id': hardware.session_id if hardware else '',
@@ -661,14 +643,12 @@ class Gateway(Node):
         }
         self.publish('availability', 'online' if online else 'offline', retained=True)
         self.publish_json('mission/state/json', snapshot, retained=True)
-        self.publish_json('robot_state/json', legacy)
+        self.publish_json('robot_state/json', robot_state)
         if self.simulation:
             self.simulation.report()
-        self.legacy_bson('robot_state', legacy_float_fields(legacy, 'gps_percentage'))
         actions = [{'action_id': action.id, 'action_name': action.label,
-                    'enabled': action_enabled(action, mission)} for action in ACTIONS]
+                    'enabled': ha_action_enabled(action, mission)} for action in HA_ACTIONS]
         self.publish('actions/json', encode(actions), retained=True, local_only=True)
-        self.legacy_bson('actions', legacy_flag_rows(actions, 'enabled'), retained=True)
         if len(self.brokers) > 1:
             owner_actions = ([{**action, 'enabled': False} for action in actions]
                              if self.brokers[1].read_only else actions)
@@ -682,8 +662,8 @@ class Gateway(Node):
             self.publish_json('position/json', {**position, 'attributes': attributes})
         self.sensors.report(now, hardware, telemetry, battery, localization,
                             pose_view if fresh_position else None, rpm)
-        changes = {'STATE': {'state': state, 'blade_off_test': bool(legacy['blade_off_test'])}, 'GPS': {'available': gps_qualified},
-                   'EMERGENCY': {'active': bool(legacy['emergency']), 'known': legacy['emergency_known']},
+        changes = {'STATE': {'state': state, 'blade_off_test': bool(robot_state['blade_off_test'])}, 'GPS': {'available': gps_qualified},
+                   'EMERGENCY': {'active': bool(robot_state['emergency']), 'known': robot_state['emergency_known']},
                    'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
                    'mission_reason': mission.reason_code if mission else ''}}
         if mission and mission.area_id and attributes['session_id']:
@@ -713,9 +693,10 @@ class Gateway(Node):
         now = time.monotonic()
         reconnected = [broker for broker in self.brokers if broker.connected and
                        self.broker_generation.get(broker) != broker.generation]
-        if self.motion:
-            source, generation, _, deadline = self.motion
-            if now >= deadline or not source.valid(generation) or not self.manual_permitted(now):
+        if self.neutral_generation:
+            source, generation, _ = self.neutral_generation
+            expired = self.motion and now - self.motion[1] >= self.deadman_seconds
+            if expired or not source.valid(generation) or not self.manual_permitted(now):
                 self.stop_motion()
                 self.neutral_generation = None
         self.rpc.expire(now)
@@ -728,10 +709,10 @@ class Gateway(Node):
                 break
             if not packet.source.valid(packet.generation):
                 continue
-            if packet.topic == 'teleop':
+            if packet.topic == 'action':
+                self.ha_action(packet, now)
+            elif packet.topic == 'teleop':
                 self.teleoperate(packet, now)
-            elif packet.topic == 'action':
-                self.legacy_action(packet, now)
             elif now - packet.received <= COMMAND_SECONDS:
                 self.rpc.request(packet)
         if self.simulation:
