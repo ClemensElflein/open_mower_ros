@@ -14,6 +14,20 @@ def load(model, filename="inputs.yaml"):
 
 
 class YardForceInputs(unittest.TestCase):
+    def test_sa800pro_delayed_buttons(self):
+        panel = load("SA800Pro")["yf_cover_ui"]
+        keys = {key["button_id"]: key.get("actions", {}) for key in panel if key.get("channel") == "button"}
+        self.assertEqual(set(keys), {"LOCK", "PLAY", "HOME", "MON", "TUE", 34})
+        # Enter sends only LOCK. Start and Home send LOCK followed by a short press.
+        for state in ("idle", "mowing", "paused", "docking", "undocking", "area_recording"):
+            self.assertEqual(keys["LOCK"][state + "/long"], "mower_logic/reset_emergency")
+        self.assertNotIn("idle/short", keys["LOCK"])
+        self.assertEqual(keys["PLAY"]["idle/short"], "mower_logic:idle/start_mowing")
+        self.assertEqual(keys["PLAY"]["mowing/short"], "mower_logic:mowing/pause")
+        self.assertEqual(keys["PLAY"]["paused/short"], "mower_logic:mowing/continue")
+        for state in ("mowing", "paused"):
+            self.assertEqual(keys["HOME"][state + "/short"], "mower_logic:mowing/abort_mowing")
+
     def test_play_and_home_require_wired_carrier(self):
         for model in ("500", "SA650", "500_OEM", "500B_OEM", "SA_OEM"):
             with self.subTest(model=model):
