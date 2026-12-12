@@ -14,6 +14,15 @@ def load(model, filename="inputs.yaml"):
 
 
 class YardForceInputs(unittest.TestCase):
+    def test_sa_stock_and_modified_keys_fit_firmware(self):
+        for model in ("SA650", "SA_OEM"):
+            with self.subTest(model=model):
+                inputs = load(model)
+                self.assertLessEqual(sum(map(len, inputs.values())), 30)
+                buttons = [i["button_id"] for i in inputs["yf_cover_ui"] if i.get("channel") == "button"]
+                for key in ("H4", "H6", "H8", "H10", "SETUP", "MON", "TUE", 37, 38, 39):
+                    self.assertEqual(buttons.count(key), 1)
+
     def test_sa800pro_delayed_buttons(self):
         panel = load("SA800Pro")["yf_cover_ui"]
         keys = {key["button_id"]: key.get("actions", {}) for key in panel if key.get("channel") == "button"}

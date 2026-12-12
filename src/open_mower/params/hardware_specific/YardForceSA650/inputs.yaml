@@ -132,8 +132,7 @@ yf_cover_ui:
       delay: 2500
 
   # ---- Button channels ----
-  # button_id values match those sent by the YardForce 500 CoverUI panel firmware.
-  # See old firmware mower_comms.cpp handleLowLevelUIEvent() for reference.
+  # Stock SA panels report the named hour keys. Modified RM-ECOW panels use the aliases below.
 
   - name: CoverUI Home button
     channel: button
@@ -201,3 +200,24 @@ yf_cover_ui:
   - name: CoverUI Setup button
     channel: button
     button_id: "SETUP"
+
+  # Modified RM-ECOW panels use MON/TUE for volume and send the other key IDs unchanged.
+  - name: CoverUI 4H button (volume up)
+    channel: button
+    button_id: MON
+
+  - name: CoverUI 6H button (volume down)
+    channel: button
+    button_id: TUE
+
+  - name: CoverUI 8H button (modified panel)
+    channel: button
+    button_id: 37
+
+  - name: CoverUI 10H button (modified panel)
+    channel: button
+    button_id: 38
+
+  - name: CoverUI Setup button (modified panel)
+    channel: button
+    button_id: 39
