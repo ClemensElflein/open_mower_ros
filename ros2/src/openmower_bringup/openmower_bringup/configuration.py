@@ -128,6 +128,18 @@ def gamepad_settings(config):
     return {"enabled": enabled, "profile": profile, "device": device}
 
 
+def validated_initial_pose(value):
+    try:
+        if (
+            isinstance(value, list) and len(value) == 3
+            and all(type(coordinate) in (float, int) and math.isfinite(coordinate) for coordinate in value)
+        ):
+            return [float(coordinate) for coordinate in value]
+    except OverflowError:
+        pass
+    raise ConfigError("nodes.simulation.initial_pose must contain finite [x, y, yaw] in meters and radians")
+
+
 def validate(config, *, strict_telemetry=True):
     if config.get("schema_version") != 2:
         raise ConfigError("Expected configuration schema_version 2. Run config import for a ROS 1 file.")
@@ -150,6 +162,11 @@ def validate(config, *, strict_telemetry=True):
     overrides = mapping(config.get("nodes", {}), "nodes")
     for node, params in overrides.items():
         mapping(params, node)
+    simulation = overrides.get("simulation", {})
+    if "initial_pose" in simulation:
+        if hardware["profile"] != "simulation":
+            raise ConfigError("nodes.simulation.initial_pose requires the simulation hardware profile")
+        validated_initial_pose(simulation["initial_pose"])
     return config
 
 

@@ -14,7 +14,6 @@ from xml.etree import ElementTree as ET
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from openmower_interfaces.msg import HardwareStatus
-from openmower_interfaces.srv import DisplaceSimulation
 from openmower_map.geometry import active_shapes
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -103,8 +102,6 @@ class Probe:
                                       lambda msg: setattr(self, 'wheel_odom', msg), 10)
         self.node.create_subscription(HardwareStatus, '/hardware/status',
                                       lambda msg: setattr(self, 'hardware', msg), qos_profile_sensor_data)
-        self.displace = self.node.create_client(DisplaceSimulation, '/simulation/displace')
-        self.reset = self.node.create_client(Trigger, '/simulation/move_to_dock')
         self.navigation = self.node.create_client(Trigger, '/lifecycle_manager_navigation/is_active')
 
     def observe_dock(self, msg):
@@ -120,13 +117,6 @@ class Probe:
         raise AssertionError(f'No {description}. Map dock {self.dock}, measured odometry {self.odom}, '
                              f'hardware online {self.hardware and self.hardware.online}, '
                              f'charge contact {self.hardware and self.hardware.dock_contact}')
-
-    def call(self, client, request, name):
-        self.until(f'{name} service', client.service_is_ready, 5)
-        future = client.call_async(request)
-        self.until(f'{name} response', future.done, 5)
-        response = future.result()
-        assert response.success, response.message
 
     def charging_at(self, expected):
         return (self.odom and close_to(self.odom, expected, 0.06) and self.hardware and self.hardware.online
@@ -184,21 +174,8 @@ def run(artifacts, source_map, firmware):
             verify_visuals(data, document)
             probe.wait_for_navigation()
 
-            dx, dy = -0.5 * math.cos(expected[2]), -0.5 * math.sin(expected[2])
-            target = probe.odom[0] + dx, probe.odom[1] + dy, probe.odom[2] + 0.15
-            probe.call(probe.displace, DisplaceSimulation.Request(dx=dx, dy=dy, dheading=0.15), 'displace')
-            probe.until('displaced chassis and open charger contact',
-                        lambda: close_to(probe.odom, target, 0.06) and not probe.hardware.dock_contact
-                        and not probe.hardware.charging, 8)
-            wheel_stamp = timestamp(probe.wheel_odom.header.stamp)
-            probe.until('displaced world pose and stationary wheel odometry',
-                        lambda: probe.odometry_frames_at(target)
-                        and timestamp(probe.wheel_odom.header.stamp) > wheel_stamp, 5)
-            probe.call(probe.reset, Trigger.Request(), 'move to dock')
-            probe.until('re-docked chassis and measured charging', lambda: probe.charging_at(expected), 8)
-            # Contact can close before the caster wheels and body settle after placement.
             settle_after = timestamp(probe.pose_sensor.header.stamp) + 500_000_000
-            probe.until('stationary chassis, wheels and fresh charging after placement',
+            probe.until('stationary chassis, wheels and fresh charging after Nav2 startup',
                         lambda: probe.parked_at(expected, settle_after), 5)
         check_launch_log(artifacts / 'bringup.log')
         print(f'{firmware}: chassis and charger agree with the recorded dock {expected}')

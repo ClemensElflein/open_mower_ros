@@ -5,6 +5,27 @@ using openmower::sim::Clock;
 using openmower::sim::Plant;
 using namespace std::chrono_literals;
 
+TEST(Plant, FastPlantInitialPosePreservesDockContact) {
+  Plant plant(false, {-2.0, 3.0, 0.5}, {4.0, 5.0, -0.75});
+  const auto now = Clock::now();
+  plant.step(.02, now);
+  const auto initial = plant.snapshot();
+  EXPECT_DOUBLE_EQ(initial.x, 4.0);
+  EXPECT_DOUBLE_EQ(initial.y, 5.0);
+  EXPECT_DOUBLE_EQ(initial.yaw, -0.75);
+  EXPECT_FALSE(initial.contact);
+  EXPECT_FALSE(initial.charging);
+
+  plant.place(plant.dock());
+  plant.step(.02, now + 20ms);
+  const auto docked = plant.snapshot();
+  EXPECT_DOUBLE_EQ(docked.x, -2.0);
+  EXPECT_DOUBLE_EQ(docked.y, 3.0);
+  EXPECT_DOUBLE_EQ(docked.yaw, 0.5);
+  EXPECT_TRUE(docked.contact);
+  EXPECT_TRUE(docked.charging);
+}
+
 TEST(Plant, FeedbackRequiresMotionAndSpindownIsObservable) {
   Plant plant(false, 0, 0, 0);
   plant.heartbeat(0, 0);

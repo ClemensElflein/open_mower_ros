@@ -7,8 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -27,14 +25,14 @@ from shapely.ops import unary_union
 import yaml
 
 from mission_path_report import field_geometry
-from mission_roundtrip import Scenario, child_pid, prepare, saved_progress, stamp_ns
+from mission_roundtrip import Scenario, prepare, saved_progress, stamp_ns
+from openmower_bringup.configuration import validated_initial_pose
 from openmower_bringup.runtime import runtime
-from openmower_interfaces.srv import DisplaceSimulation
 from openmower_map.geometry import active_shapes
 from openmower_map.storage import parse_json, revision_of, ring_points, selected_dock, validate_document
 from report_mission import BOUNDED_OUTCOME, write_mission_report
 from ros_process import check_launch_log
-from swept_footprint import verify_physical_travel
+from swept_footprint import verify_physical_travel, verify_stationary_start
 
 
 def dock_geometry(field, footprint, approach_distance):
@@ -52,7 +50,7 @@ def dock_geometry(field, footprint, approach_distance):
     return position, Point(approach["x"], approach["y"]), body, sweep
 
 
-def select_area(field, profile):
+def select_area(field, profile, initial_pose=None):
     notes = []
     driving, obstacles = active_shapes(field, notes)
     exclusions = unary_union(obstacles)
@@ -81,28 +79,38 @@ def select_area(field, profile):
         previews.append({"area_id": area["id"], "name": properties.get("name"),
                          "connected_to_approach": reachable, "clear_interior_m2": inset.area,
                          "usable_clear_components": len(parts)})
-        if parts:
-            choices.append((berth_clear and reachable, inset.geom_type != "Polygon", lawn.area,
-                            area, lawn, max(parts, key=lambda piece: piece.area)))
+        if parts and (initial_pose is None or any(part.covers(Point(*initial_pose[:2])) for part in parts)):
+            choices.append((reachable, inset.geom_type != "Polygon", lawn.area, area, lawn))
     if not choices:
+        if initial_pose is not None:
+            raise ValueError("The fixture start is outside the clear interior of an active mowing area")
         raise ValueError("The map has no active lawn with a connected clear interior for the stock mower")
-    from_dock, _, _, area, lawn, inset = min(choices, key=lambda value: (not value[0], *value[1:3], value[3]["id"]))
-    region = inset.minimum_rotated_rectangle
-    corners = list(region.exterior.coords)
-    first, second = max(zip(corners, corners[1:]), key=lambda edge: math.dist(*edge))
-    position = inset.representative_point()
-    stage = position.x, position.y, math.atan2(second[1] - first[1], second[0] - first[0])
+    reachable, _, _, area, lawn = min(choices, key=lambda value: (not value[0], *value[1:3], value[3]["id"]))
     preview = {
         "kind": "conservative geometric preview",
         "recorded_dock_pose": dock,
         "dock_body_overhang_m2": dock_body.difference(drivable).area,
         "dock_approach_sweep_clear": berth_clear,
         "planning_clearance_radius_m": clearance,
-        "selected_dock_route_qualified": from_dock,
+        "selected_dock_route_qualified": berth_clear and reachable,
+        "selected_area_connected_to_approach": reachable,
         "areas": previews,
         "map_diagnostics": notes,
     }
-    return area, lawn, stage, drivable, exclusions, preview
+    return area, lawn, drivable, exclusions, preview
+
+
+def dock_blocker(preview):
+    if preview["selected_dock_route_qualified"]:
+        return None
+    reasons = ["Mowing blocked at the recorded dock."]
+    if preview["dock_body_overhang_m2"] > 0:
+        reasons.append(f"{preview['dock_body_overhang_m2']:.3f} m² of the docked chassis lies outside the drivable map.")
+    elif not preview["dock_approach_sweep_clear"]:
+        reasons.append("The chassis would leave the drivable map along the dock approach.")
+    if not preview["selected_area_connected_to_approach"]:
+        reasons.append(f"No path reaches the lawn at {preview['planning_clearance_radius_m']:.3f} m clearance.")
+    return " ".join([*reasons, "Check the saved dock and access areas."])
 
 
 def save_view(work, lawn, travel=()):
@@ -110,29 +118,6 @@ def save_view(work, lawn, travel=()):
     x0, y0, x1, y1 = focus.bounds
     bounds = [x0 - 0.6, y0 - 0.6, x1 + 0.6, y1 + 0.6]
     (work / "coverage-view.json").write_text(json.dumps(bounds) + "\n")
-
-
-def place_before_authorization(scenario, bringup, stage):
-    x, y, yaw, _ = scenario.physical_trace[-1]
-    client = scenario.node.create_client(DisplaceSimulation, "simulation/displace")
-    scenario.wait(client.service_is_ready, "fixture placement service")
-    request = DisplaceSimulation.Request(dx=stage[0] - x, dy=stage[1] - y, dheading=stage[2] - yaw)
-    reply = client.call_async(request)
-    scenario.wait(reply.done, "fixture placement reply")
-    assert reply.result().success, reply.result().message
-    scenario.node.destroy_client(client)
-    scenario.wait(lambda: not scenario.hardware.dock_contact and matches_pose(scenario, stage),
-                  "stationary truth at the in-field fixture start")
-    # The reference estimator intentionally rejects a teleport after it has a
-    # dock fix. Restart it before authorization to acquire the staged UBX pose.
-    reference = child_pid(bringup.pid, "reference_node")
-    os.kill(reference, signal.SIGTERM)
-    scenario.wait(
-        lambda: scenario.pose and scenario.localization and scenario.localization.position_valid
-        and scenario.localization.heading_valid and scenario.state and scenario.state.state == "Ready"
-        and math.dist((scenario.pose.pose.pose.position.x, scenario.pose.pose.pose.position.y), stage[:2]) < 0.06,
-        "fresh reference localization at the staged start", 15,
-    )
 
 
 def wait_for_footprint(scenario, pose, chassis_footprint, location):
@@ -197,31 +182,48 @@ def follow_mower(work):
         print(f"Could not follow the mower in Gazebo. {error}. See {log_path}.", file=sys.stderr)
 
 
-def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, *, gui=False):
-    area, lawn, stage, drivable, exclusions, dock_preview = selection
-    from_dock = dock_preview["selected_dock_route_qualified"]
+def watch_docked_mower(scenario, dock):
+    def viewer_closed():
+        if scenario.physical_trace:
+            verify_stationary_start(scenario.physical_trace, dock)
+            scenario.physical_trace.clear()
+        assert scenario.motion_permits == 0, "Motion was authorized while the dock route was blocked"
+        return scenario.viewer.poll() is not None
+
+    try:
+        scenario.wait(viewer_closed, "Gazebo window to close", math.inf)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # The clearance check has finished. Ctrl+C is a normal way to close this view.
+        pass
+
+
+def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, *, gui, initial_pose):
+    area, lawn, drivable, exclusions, dock_preview = selection
     dock = dock_preview["recorded_dock_pose"]
-    if gui:
-        print("Opening Gazebo and checking charging contact at the saved dock.", flush=True)
-    source, data = prepare(scenario.work, "v2", source_map=map_path,
-                           simulation=dict(zip(("dock_x", "dock_y", "dock_yaw"), dock)),
+    from_dock = initial_pose is None
+    start = dock if from_dock else initial_pose
+    location = "recorded dock" if from_dock else "configured lawn pose"
+    blocked = dock_blocker(dock_preview) if from_dock else None
+    simulation = dict(zip(("dock_x", "dock_y", "dock_yaw"), dock))
+    if not from_dock:
+        simulation["initial_pose"] = initial_pose
+    print(f"Starting at the {location}.", flush=True)
+    source, data = prepare(scenario.work, "v2", source_map=map_path, simulation=simulation,
                            plant_backend=scenario.backend)
     assert hashlib.sha256((data / "map.json").read_bytes()).hexdigest() == source_sha, (
         "Map source changed before the driving test")
-    # Discover the endpoints with the rest of the graph, before moving the fixture.
-    if not from_dock:
-        scenario.global_footprint = None
-        footprint_sub = scenario.node.create_subscription(
-            PolygonStamped, "global_costmap/published_footprint",
-            lambda value: scenario.observe("global_footprint", value), qos_profile_sensor_data,
-        )
-    if scenario.backend == "gazebo":
+    scenario.global_footprint = None
+    footprint_sub = scenario.node.create_subscription(
+        PolygonStamped, "global_costmap/published_footprint",
+        lambda value: scenario.observe("global_footprint", value), qos_profile_sensor_data,
+    )
+    if not blocked and scenario.backend == "gazebo":
         navigator = scenario.node.create_client(NavigateToPose.Impl.GetResultService, "navigate_to_pose/_action/get_result")
-    recorder, bringup = scenario.launch_graph(source, data, simulation_yard="starter")
+    recorder, _ = scenario.launch_graph(source, data, simulation_yard="starter")
     tool_width = yaml.safe_load(source.read_text())["parameters"]["mower_logic"]["tool_width"]
-    scenario.wait(lambda: scenario.hardware and scenario.hardware.online and scenario.hardware.dock_contact
-                  and scenario.hardware.charging and scenario.pose and matches_pose(scenario, dock),
-                  "observed recorded dock pose, contact and charge", 30)
+    scenario.wait(lambda: scenario.hardware and scenario.hardware.online and scenario.pose
+                  and scenario.hardware.dock_contact == from_dock and scenario.hardware.charging == from_dock
+                  and matches_pose(scenario, start), f"chassis pose and charging status at the {location}", 30)
     if gui:
         # Connect only after physics is live. Stop the viewer's process group
         # before the server disappears, even when launch runs without a terminal.
@@ -230,46 +232,56 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
         "Bringup changed the saved map")
     scenario.wait_for_navigation()
     scenario.check_navigation_clock()
-    scenario.wait(lambda: scenario.state and scenario.state.state in ("Docked", "Emergency"),
-                  "mission status at the recorded dock")
+    expected_state = "Docked" if from_dock else "Ready"
+    scenario.wait(lambda: scenario.state and scenario.state.state in (expected_state, "Emergency"),
+                  f"mission status at the {location}")
     if scenario.state.state == "Emergency":
         assert scenario.state.reason_code == "HARDWARE_STATUS_UNKNOWN", scenario.state.reason_code
         scenario.wait(lambda: scenario.hardware.emergency_known and not scenario.hardware.emergency_active
                       and "AcknowledgeEmergency" in scenario.state.allowed_commands and scenario.actuators_stopped(),
                       "fresh cleared startup hardware status with no motion")
         scenario.send("AcknowledgeEmergency", "startup-ack")
-        scenario.wait(lambda: scenario.state.state == "Docked" and not scenario.hardware.emergency_latched,
-                      "recorded dock after startup hardware acknowledgement")
+        scenario.wait(lambda: scenario.state.state == expected_state and not scenario.hardware.emergency_latched,
+                      f"{location} after startup hardware acknowledgement")
+    footprint = json.loads(profile["navigation"]["footprint"])
+    wait_for_footprint(scenario, start, footprint, location)
+    scenario.node.destroy_subscription(footprint_sub)
+    if not blocked:
+        if gui:
+            follow_mower(scenario.work)
+        if scenario.backend == "gazebo":
+            check_navigator_response(scenario, navigator)
+        scenario.wait(lambda: scenario.localization and scenario.localization.position_valid
+                      and scenario.localization.heading_valid, f"valid localization at the {location}")
+    scenario.wait(scenario.actuators_stopped, "stationary ground truth before mowing authorization")
+    verify_stationary_start(scenario.physical_trace, start)
+    assert scenario.motion_permits == 0, "Motion was authorized during startup"
     metrics = {
         "source_map": map_path.parent.name,
         "map_sha256": source_sha,
         "selected_area_id": area["id"],
         "selected_area_name": area["properties"].get("name"),
-        "recorded_dock_pose_verified": True,
+        "recorded_dock_pose_verified": from_dock,
         "dock_route": dock_preview,
-        "start": "recorded dock" if from_dock else "stationary in-field placement before authorization",
+        "start": location,
+        "initial_pose": start,
         "test_scope": "bounded cutting passes and return to recorded dock" if from_dock else "bounded in-field cutting passes",
         "verified_cut_segments": [],
         "selected_mowable_area_m2": lawn.area,
     }
-    write_metrics(scenario.work, metrics)
-    footprint = json.loads(profile["navigation"]["footprint"])
-    if not from_dock:
-        wait_for_footprint(scenario, dock, footprint, "recorded dock")
+    if blocked:
+        metrics.update(test_scope="dock clearance and standstill", drive_blocked=blocked,
+                       physical_standstill_verified=True)
+        write_metrics(scenario.work, metrics)
         if gui:
-            print("No clear route from the dock. Placing the stopped mower on the lawn before starting. "
-                  "This run ends on the lawn.", flush=True)
-        place_before_authorization(scenario, bringup, stage)
-        wait_for_footprint(scenario, stage, footprint, "staged start")
-        scenario.node.destroy_subscription(footprint_sub)
-        assert scenario.motion_permits == 0, "Motion was authorized before the in-field setup ended"
-        metrics["in_field_start_pose"] = stage
-    if gui:
-        follow_mower(scenario.work)
-    if scenario.backend == "gazebo":
-        check_navigator_response(scenario, navigator)
-    scenario.wait(lambda: scenario.actuators_stopped(), "stationary ground truth before mowing authorization")
-    scenario.physical_trace.clear()
+            scenario.stop(recorder)
+            # Show the current clearance result while the window is open.
+            publish_attempt(scenario.work.parent, scenario.work)
+            print(f"{blocked} The mower stays docked. Close Gazebo or press Ctrl+C to exit.", flush=True)
+            watch_docked_mower(scenario, dock)
+        raise RuntimeError(blocked)
+    write_metrics(scenario.work, metrics)
+    scenario.physical_trace[:] = scenario.physical_trace[-1:]
     scenario.send("StartMowing", "start", area["id"])
     scenario.wait(lambda: scenario.state.job_id and scenario.state.area_id == area["id"],
                   "authorized mowing job on the selected area")
@@ -366,7 +378,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
     scenario.stop(recorder)
 
 
-def run_case(map_path, work, backend, *, gui=False):
+def run_case(map_path, work, backend, *, gui=False, use_fixture_start=False):
     raw = map_path.read_bytes()
     field = parse_json(raw)
     validate_document(field)
@@ -375,10 +387,13 @@ def run_case(map_path, work, backend, *, gui=False):
     expectations = map_path.with_name("expectations.json")
     minimum_area = 0.0
     pass_goal = None
+    initial_pose = None
     if expectations.is_file():
         pinned = parse_json(expectations.read_bytes())
         if pinned.get("sha256") != source_sha:
             raise ValueError(f"{expectations.name} is pinned to different map bytes")
+        if use_fixture_start and "drive_start_pose" in pinned:
+            initial_pose = validated_initial_pose(pinned["drive_start_pose"])
         minimum_area = pinned.get("minimum_driven_cut_area_m2", 0.0)
         if type(minimum_area) not in (int, float) or not math.isfinite(minimum_area) or minimum_area < 0:
             raise ValueError("Invalid minimum_driven_cut_area_m2")
@@ -386,17 +401,21 @@ def run_case(map_path, work, backend, *, gui=False):
             pass_goal = pinned["gazebo_cut_passes"]
             if type(pass_goal) is not int or pass_goal < 1:
                 raise ValueError("Invalid gazebo_cut_passes")
+    if use_fixture_start and initial_pose is None:
+        raise ValueError(f"The lawn test requires drive_start_pose in {expectations}")
     stock = Path(get_package_share_directory("openmower_bringup")) / "config" / "simulation.yaml"
     profile = runtime(yaml.safe_load(stock.read_text()), work / "data", plant_backend=backend)
-    selection = select_area(field, profile)
-    area, lawn, *_ = selection
-    save_view(work, lawn)
+    selection = select_area(field, profile, initial_pose)
+    area, lawn, _, _, preview = selection
+    start = preview["recorded_dock_pose"] if initial_pose is None else initial_pose
+    save_view(work, lawn, [(*start, False)])
     plant = "Gazebo Jetty" if backend == "gazebo" else "fast"
     label = f"{map_path.parent.name} · {area['properties'].get('name') or area['id']} · V2 {plant}"
     scenario = Scenario(work, "v2", "openmower-v1-bridge", backend)
     completed = False
     try:
-        drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, gui=gui)
+        drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal,
+              gui=gui, initial_pose=initial_pose)
         completed = True
     finally:
         for child in reversed(scenario.children.copy()):
@@ -439,10 +458,14 @@ def main():
     maps.add_argument("--map", type=Path, help="Run a single saved map.json")
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
-    parser.add_argument("--gui", action="store_true", help="Open Gazebo while the mowing passes run")
+    parser.add_argument("--gui", action="store_true", help="Open Gazebo and keep a blocked mower visible at its dock")
+    parser.add_argument("--use-fixture-start", action="store_true",
+                        help="Run a separate lawn test at the single map's pinned drive_start_pose")
     args = parser.parse_args()
     if args.gui and args.backend != "gazebo":
         parser.error("--gui requires --backend gazebo")
+    if args.use_fixture_start and not args.map:
+        parser.error("--use-fixture-start requires one explicit --map")
     if args.gui:
         os.environ.setdefault("GZ_IP", "127.0.0.1")
     candidates = [args.map] if args.map else sorted(args.maps.glob("*/map.json"))
@@ -456,9 +479,9 @@ def main():
             case = args.artifacts.resolve() / path.parent.name / "driven"
             case.mkdir(parents=True, exist_ok=True)
             work = Path(tempfile.mkdtemp(prefix="run-", dir=case))
-            print(f"Driving {path.parent.name}. Artifacts in {work}", flush=True)
+            print(f"Testing {path.parent.name}. Artifacts in {work}", flush=True)
             try:
-                run_case(path, work, args.backend, gui=args.gui)
+                run_case(path, work, args.backend, gui=args.gui, use_fixture_start=args.use_fixture_start)
             except (KeyboardInterrupt, ExternalShutdownException):
                 print(f"Stopped the simulation. Partial results are in {work}.", file=sys.stderr)
                 raise SystemExit(130) from None
@@ -471,7 +494,7 @@ def main():
             finally:
                 publish_attempt(case, work)
             if args.gui and (case / "mowing-path.png").exists():
-                print(f"View the measured path in {case / 'mowing-path.png'}", flush=True)
+                print(f"View the run report in {case / 'mowing-path.png'}", flush=True)
     finally:
         rclpy.try_shutdown()
     if failures:

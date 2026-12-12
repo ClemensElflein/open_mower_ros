@@ -110,12 +110,19 @@ for firmware in v2 v1; do
       --firmware "$firmware" --source-map "$repo_dir/ros2/test/maps/ros1-starter/map.json" \
       --artifacts "$work_dir/artifacts/starter-yard/$firmware" || map_result=1
 done
-# Run the recorded mowing mission with the same DDS implementation as the desktop demo.
+# Both dock starts are required. The separate lawn test cannot replace either result.
 export GZ_PARTITION="openmower-starter-mowing-$$"
 export ROS_DOMAIN_ID=$((++scenario_domain))
 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
   --backend gazebo \
   --map "$repo_dir/ros2/test/maps/ros1-starter/map.json" --artifacts "$work_dir/artifacts/gazebo-maps" || map_result=1
+for plant in fast gazebo; do
+    export GZ_PARTITION="openmower-lawn-$plant-$$"
+    export ROS_DOMAIN_ID=$((++scenario_domain))
+    RMW_IMPLEMENTATION=rmw_cyclonedds_cpp python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
+      --backend "$plant" --use-fixture-start --map "$repo_dir/ros2/test/maps/ros1-starter/map.json" \
+      --artifacts "$work_dir/artifacts/lawn-tests/$plant" || map_result=1
+done
 for firmware in v2 v1; do
     export GZ_PARTITION="openmower-mission-$firmware-$$"
     export ROS_DOMAIN_ID=$((++scenario_domain))

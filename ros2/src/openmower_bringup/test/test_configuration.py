@@ -208,6 +208,27 @@ def test_gnss_protocol_selection(tmp_path, protocol, nmea):
         assert runtime(cfg, tmp_path)["mower_comms"]["gps_nmea"] is nmea
 
 
+def test_simulation_initial_pose_reaches_runtime_as_doubles(tmp_path):
+    from openmower_bringup.runtime import runtime
+
+    cfg = read_yaml(REPO / "ros2/src/openmower_bringup/config/simulation.yaml")
+    assert "initial_pose" not in runtime(cfg, tmp_path)["simulation"]
+    cfg["nodes"]["simulation"] = {"initial_pose": [2, -3.25, 0]}
+    pose = runtime(cfg, tmp_path)["simulation"]["initial_pose"]
+    assert pose == [2.0, -3.25, 0.0]
+    assert all(type(value) is float for value in pose)
+
+
+@pytest.mark.parametrize("pose", [None, [1, 2], [1, 2, 3, 4], [True, 2, 3], [1, "2", 3], [1, 2, float("inf")]])
+def test_invalid_simulation_initial_pose_is_rejected(pose):
+    from openmower_bringup.configuration import validate
+
+    cfg = read_yaml(REPO / "ros2/src/openmower_bringup/config/simulation.yaml")
+    cfg["nodes"]["simulation"] = {"initial_pose": pose}
+    with pytest.raises(ConfigError, match=r"nodes\.simulation\.initial_pose"):
+        validate(cfg)
+
+
 def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
     from openmower_bringup.runtime import runtime
 

@@ -31,10 +31,12 @@ struct Placement {
 class Plant {
  public:
   explicit Plant(bool external, double x, double y, double yaw)
-      : external_(external), dock_x_(x), dock_y_(y), dock_yaw_(yaw) {
-    sample_.x = x;
-    sample_.y = y;
-    sample_.yaw = yaw;
+      : Plant(external, {x, y, yaw}, {x, y, yaw}) {}
+  Plant(bool external, const Placement& dock, const Placement& initial_pose)
+      : external_(external), dock_(dock) {
+    sample_.x = initial_pose.x;
+    sample_.y = initial_pose.y;
+    sample_.yaw = initial_pose.yaw;
   }
   void heartbeat(uint16_t add, uint16_t clear) {
     std::lock_guard lock(mutex_);
@@ -93,7 +95,7 @@ class Plant {
     sample_.battery = volts;
     return true;
   }
-  Placement dock() const { return {dock_x_, dock_y_, dock_yaw_}; }
+  Placement dock() const { return dock_; }
   bool external() const { return external_; }
   void place(const Placement& target) {
     std::lock_guard lock(mutex_);
@@ -169,8 +171,8 @@ class Plant {
         sample_.y += sample_.wheel_vx * dt * std::sin(sample_.yaw + sample_.wheel_wz * dt / 2);
         sample_.yaw = std::remainder(sample_.yaw + sample_.wheel_wz * dt, 2 * std::acos(-1.));
       }
-      sample_.contact = std::hypot(sample_.x - dock_x_, sample_.y - dock_y_) < 0.09 &&
-                        std::abs(std::remainder(sample_.yaw - dock_yaw_, 2 * std::acos(-1.))) < 0.22;
+      sample_.contact = std::hypot(sample_.x - dock_.x, sample_.y - dock_.y) < 0.09 &&
+                        std::abs(std::remainder(sample_.yaw - dock_.yaw, 2 * std::acos(-1.))) < 0.22;
     } else
       sample_.contact = sample_.live && contact_ && contact_sample_.matches(physics_clock_, now);
     sample_.charging = charger_ && sample_.contact;
@@ -213,7 +215,7 @@ class Plant {
   bool external_, stop_{}, charger_{true}, stalled_{}, stuck_{}, contact_{};
   double blade_duty_{};
   bool waiting_for_clock_after_reset_{};
-  double dock_x_, dock_y_, dock_yaw_;
+  const Placement dock_;
   uint16_t latched_{};
   Observation sample_{};
   Target requested_{};

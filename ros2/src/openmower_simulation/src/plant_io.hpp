@@ -8,6 +8,8 @@
 
 namespace openmower::sim {
 
+Plant plant_from_parameters(rclcpp::Node& node);
+
 // Both firmware emulators connect to the same physical observations and operator controls.
 class PlantIO {
  public:

@@ -86,12 +86,11 @@ def _place_dock(world, dock, simulation):
         cosine, sine = math.cos(yaw), math.sin(yaw)
         _set_text(model, "pose", _coordinates(x + dx * cosine - dy * sine, y + dx * sine + dy * cosine,
                                               z, roll, pitch, yaw + plate_yaw))
-    _set_text(world.find("model[@name='mower']"), "pose", _coordinates(x, y, 0, 0, 0, yaw))
     return {"dock_x": x, "dock_y": y, "dock_yaw": yaw}
 
 
 def _configure_camera(world, x, y):
-    # Frame the dock and nearby lawn while retaining Gazebo's standard controls.
+    # Frame the mower and nearby lawn while retaining Gazebo's standard controls.
     gui = ET.SubElement(world, "gui")
     view = ET.SubElement(gui, "plugin", filename="MinimalScene", name="3D View")
     layout = ET.SubElement(view, "gz-gui")
@@ -108,7 +107,7 @@ def _configure_camera(world, x, y):
 
 
 def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
-    """Return the generated world path and its matching firmware reset pose."""
+    """Return the generated world path and its dock pose."""
     if map_path.exists():
         document, revision = MapStore(map_path).read()
     else:
@@ -117,9 +116,16 @@ def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
     xml = template.read_bytes()
     sdf = ET.fromstring(xml)
     world = sdf.find("world")
-    dock = _place_dock(world, selected_dock(document), simulation or {})
-    revision = sha256(xml + revision.encode() + repr(dock).encode()).hexdigest()
-    directory = run_dir.resolve() / f"gazebo-yard-{revision[:12]}"
+    simulation = simulation or {}
+    dock = _place_dock(world, selected_dock(document), simulation)
+    dock_x, dock_y = dock["dock_x"], dock["dock_y"]
+    initial_pose = simulation.get("initial_pose")
+    x, y, yaw = (dock_x, dock_y, dock["dock_yaw"]) if initial_pose is None else initial_pose
+    _set_text(world.find("model[@name='mower']"), "pose", _coordinates(x, y, 0, 0, 0, yaw))
+    revision = sha256(xml + revision.encode() + repr(dock).encode())
+    if initial_pose is not None:
+        revision.update(repr((x, y, yaw)).encode())
+    directory = run_dir.resolve() / f"gazebo-yard-{revision.hexdigest()[:12]}"
 
     world.remove(world.find("model[@name='flower_bed']"))
     # Use the map server's handling of inactive features, holes and malformed legacy polygons.
@@ -132,8 +138,7 @@ def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
     _add_mesh(world, directory, "access_areas", access, "0.61 0.54 0.39 1", 0.006)
     _add_mesh(world, directory, "map_obstacles", occupied, "0.45 0.25 0.15 1", 0.25, solid=True)
 
-    x, y = dock["dock_x"], dock["dock_y"]
-    xmin, ymin, xmax, ymax = GeometryCollection([lawn, access, occupied, Point(x, y)]).bounds
+    xmin, ymin, xmax, ymax = GeometryCollection([lawn, access, occupied, Point(dock_x, dock_y), Point(x, y)]).bounds
     ground = world.find("model[@name='ground']")
     _set_text(ground, "pose", _coordinates((xmin + xmax) / 2, (ymin + ymax) / 2, 0, 0, 0, 0))
     for size in ground.findall("link/*/geometry/plane/size"):

@@ -409,8 +409,7 @@ class SerialFirmware {
  public:
   explicit SerialFirmware(rclcpp::Node& node)
       : node_(node),
-        plant_(node.declare_parameter("plant_backend", std::string{"fast"}) == "gazebo", node.declare_parameter("dock_x", 0.0), node.declare_parameter("dock_y", 0.0),
-               node.declare_parameter("dock_yaw", 0.0)),
+        plant_(openmower::sim::plant_from_parameters(node)),
         io_(node, plant_),
         receiver_(node.declare_parameter("datum_lat", 50.0), node.declare_parameter("datum_long", 9.0),
                   node.declare_parameter("gps_nmea", false)),

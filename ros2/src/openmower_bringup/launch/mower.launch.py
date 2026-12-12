@@ -17,6 +17,7 @@ from launch.logging import get_logger
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+import yaml
 
 from openmower_bringup.configuration import (
     ConfigError,
@@ -110,6 +111,10 @@ def start(context):
         return IncludeLaunchDescription(src, launch_arguments=args.items())
 
     if simulated:
+        simulation = params["simulation"]
+        initial_pose = simulation.get("initial_pose")
+        if initial_pose is not None and plant_backend == "gazebo" and not map_derived_yard:
+            raise ConfigError("nodes.simulation.initial_pose requires a map-derived yard with Gazebo")
         map_path = Path(params["map"]["path"]).expanduser().resolve()
         seed = "ros1-starter-map.json" if map_derived_yard else "simulation-map.json"
         if not map_path.exists() and not (data / "map.bag").exists() and not map_path.with_name("map.bag").exists():
@@ -119,12 +124,14 @@ def start(context):
             from openmower_bringup.gazebo_yard import prepare_gazebo_yard
 
             template = share("openmower_simulation") / "worlds/mower_yard.sdf"
-            world, dock = prepare_gazebo_yard(map_path, template, data / "run", params["simulation"])
-            params["simulation"].update(dock)
+            world, dock = prepare_gazebo_yard(map_path, template, data / "run", simulation)
+            simulation.update(dock)
             plant_args.update(gazebo_world=str(world), **{key: str(value) for key, value in dock.items()})
         elif plant_backend == "fast":
-            plant_args.update({key: str(value) for key, value in params["simulation"].items()
+            plant_args.update({key: str(value) for key, value in simulation.items()
                                if key in ("dock_x", "dock_y", "dock_yaw")})
+            if initial_pose is not None:
+                plant_args["initial_pose"] = yaml.safe_dump(initial_pose, default_flow_style=True).strip()
 
         if simulated_firmware == "v1":
             from openmower_bringup.v1_simulation import v1_simulation_actions

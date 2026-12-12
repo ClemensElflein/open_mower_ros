@@ -306,7 +306,10 @@ def runtime(config, data_dir, *, plant_backend="fast"):
         )
     if simulated:
         result["mower_comms"].update(bind_ip="127.0.0.1", peer_ip="127.0.0.1")
-        result["simulation"]["bind_ip"] = "127.0.0.1"
+        simulation = result["simulation"]
+        simulation["bind_ip"] = "127.0.0.1"
+        if "initial_pose" in simulation:
+            simulation["initial_pose"] = [float(value) for value in simulation["initial_pose"]]
         firmware = hardware.get("simulation_firmware", "v2")
         if firmware == "v1":
             from .v1_simulation import apply_v1_profile

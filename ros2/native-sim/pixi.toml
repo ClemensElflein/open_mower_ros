@@ -58,6 +58,7 @@ GZ_PARTITION = "openmower_native_simulation"
 
 [tasks]
 build = { cmd = ["bash", "build.sh"], description = "Build the native mower simulator and its ROS 2 workspace." }
-demo = { cmd = ["bash", "run.sh", "demo"], description = "Watch a measured mowing run on the recorded starter map." }
+demo = { cmd = ["bash", "run.sh", "demo"], description = "Start at the recorded dock and check the route to the lawn." }
+lawn-test = { cmd = ["bash", "run.sh", "lawn-test"], description = "Watch the separate four-pass CI test starting on the lawn." }
 sim = { cmd = ["bash", "run.sh", "sim"], description = "Open the saved Gazebo yard with manual mission controls." }
 state = { cmd = ["bash", "run.sh", "state"], description = "Show current mission state and allowed commands." }

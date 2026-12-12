@@ -46,3 +46,25 @@ def test_world_shows_mowing_access_and_obstacle_topology(tmp_path):
         mesh = link.findtext("visual/geometry/mesh/uri")
         assert top_of_mesh(Path(mesh)).equals(shape), model
         assert link.findtext("collision/geometry/mesh/uri") == (mesh if model == "map_obstacles" else None)
+
+
+def test_world_initial_pose_preserves_recorded_dock_and_centers_camera(tmp_path):
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps({
+        "areas": [],
+        "docking_stations": [{"id": "dock", "position": {"x": -1, "y": 2}, "heading": 0.4}],
+    }))
+    template = Path(__file__).resolve().parents[2] / "openmower_simulation/worlds/mower_yard.sdf"
+    default_path, dock = prepare_gazebo_yard(map_path, template, tmp_path / "run")
+    lawn_path, lawn_dock = prepare_gazebo_yard(
+        map_path, template, tmp_path / "run", {"initial_pose": [4.5, 6.0, -0.5]},
+    )
+    assert default_path != lawn_path
+    assert dock == lawn_dock == {"dock_x": -1.0, "dock_y": 2.0, "dock_yaw": 0.4}
+
+    default = ET.parse(default_path).getroot().find("world")
+    lawn = ET.parse(lawn_path).getroot().find("world")
+    assert default.findtext("model[@name='dock']/pose") == lawn.findtext("model[@name='dock']/pose")
+    assert [float(v) for v in default.findtext("model[@name='mower']/pose").split()] == [-1, 2, 0, 0, 0, 0.4]
+    assert [float(v) for v in lawn.findtext("model[@name='mower']/pose").split()] == [4.5, 6, 0, 0, 0, -0.5]
+    assert [float(v) for v in lawn.findtext("gui/plugin/camera_pose").split()[:3]] == [7.5, 3, 4]

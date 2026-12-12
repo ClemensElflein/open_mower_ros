@@ -209,12 +209,8 @@ class Gps : public GpsServiceBase {
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<rclcpp::Node>("simulated_firmware");
-  const auto backend = node->declare_parameter("plant_backend", std::string{"fast"});
-  if (backend != "fast" && backend != "gazebo") throw std::invalid_argument("plant_backend must be fast or gazebo");
-  const bool external = backend == "gazebo";
   const auto bind = node->declare_parameter("bind_ip", std::string{"127.0.0.1"});
-  Plant plant(external, node->declare_parameter("dock_x", 0.), node->declare_parameter("dock_y", 0.),
-              node->declare_parameter("dock_yaw", 0.));
+  auto plant = openmower::sim::plant_from_parameters(*node);
   const int wire_id = node->declare_parameter("wire_node_id", 13517);
   if (wire_id < 1 || wire_id > 65535) throw std::invalid_argument("wire_node_id must be in [1,65535]");
   xbot::service::system::initSystem(static_cast<uint32_t>(wire_id));

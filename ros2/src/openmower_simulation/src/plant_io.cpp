@@ -10,8 +10,10 @@
 #include <ros_gz_interfaces/srv/set_entity_pose.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <stdexcept>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <vector>
 
 namespace openmower::sim {
 namespace {
@@ -29,6 +31,22 @@ int64_t stamp(const builtin_interfaces::msg::Time& value) {
   return rclcpp::Time(value).nanoseconds();
 }
 }  // namespace
+
+Plant plant_from_parameters(rclcpp::Node& node) {
+  const auto backend = node.declare_parameter("plant_backend", std::string{"fast"});
+  if (backend != "fast" && backend != "gazebo") throw std::invalid_argument("plant_backend must be fast or gazebo");
+  const Placement dock{
+      node.declare_parameter("dock_x", 0.), node.declare_parameter("dock_y", 0.), node.declare_parameter("dock_yaw", 0.)};
+  const auto pose = node.declare_parameter("initial_pose", std::vector<double>{});
+  if (!pose.empty() && (pose.size() != 3 ||
+                        !std::all_of(pose.begin(), pose.end(), [](double value) { return std::isfinite(value); }))) {
+    throw std::invalid_argument("initial_pose must contain finite [x, y, yaw] in meters and radians");
+  }
+  const bool external = backend == "gazebo";
+  // Gazebo owns its starting pose through the world SDF and supplies live observations.
+  const Placement initial = external || pose.empty() ? dock : Placement{pose[0], pose[1], pose[2]};
+  return Plant(external, dock, initial);
+}
 
 class PlantIO::Impl {
  public:

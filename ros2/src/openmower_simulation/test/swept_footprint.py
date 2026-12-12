@@ -6,6 +6,20 @@ from shapely.geometry import LineString, MultiPoint, Point, Polygon
 from shapely.ops import unary_union
 
 
+def verify_stationary_start(trace, expected):
+    """Check every observed pose and blade state before mowing authorization."""
+    assert trace, "No physical pose history before mowing authorization"
+    for index, (x, y, yaw, spinning) in enumerate(trace):
+        assert math.dist((x, y), expected[:2]) < 0.04, (
+            f"Startup sample {index} left the initial position {expected[:2]} at ({x:.3f}, {y:.3f})"
+        )
+        yaw_error = yaw - expected[2]
+        assert math.isfinite(yaw_error) and abs(math.remainder(yaw_error, math.tau)) < 0.08, (
+            f"Startup sample {index} left the initial heading {expected[2]:.3f} rad at {yaw:.3f} rad"
+        )
+        assert not spinning, f"Startup sample {index} had a spinning blade before mowing authorization"
+
+
 def verify_travel(samples, field, footprint, blade_radius):
     def region(kind):
         return unary_union(

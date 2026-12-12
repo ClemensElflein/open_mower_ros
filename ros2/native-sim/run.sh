@@ -14,9 +14,13 @@ if [[ $1 != state && -z $DISPLAY && -z $WAYLAND_DISPLAY ]]; then
 fi
 
 case "$1" in
-    demo)
+    demo|lawn-test)
+        start_args=()
+        if [[ $1 == lawn-test ]]; then
+            start_args+=(--use-fixture-start)
+        fi
         exec python ../src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
-            --map ../test/maps/ros1-starter/map.json --artifacts "$PWD/artifacts"
+            --map ../test/maps/ros1-starter/map.json --artifacts "$PWD/artifacts/$1" "${start_args[@]}"
         ;;
     sim)
         exec ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=true \
@@ -26,7 +30,7 @@ case "$1" in
         exec ros2 topic echo --once --qos-durability transient_local /mission/state
         ;;
     *)
-        echo "Choose demo, sim or state." >&2
+        echo "Choose demo, lawn-test, sim or state." >&2
         exit 2
         ;;
 esac
