@@ -4,7 +4,9 @@
 #include <ros/console.h>
 #include <std_msgs/String.h>
 
+#include <algorithm>
 #include <optional>
+#include <utility>
 #include <xbot-service-interface/HeatshrinkEncode.hpp>
 
 static void fy_error_handler(struct fy_diag* diag, void* user, const char* buf, size_t len) {
@@ -60,23 +62,29 @@ static std::optional<json> LoadConfig(std::string config_file) {
 bool InputServiceInterface::OnConfigurationRequested(uint16_t service_id) {
   json config = LoadConfig(config_file_).value_or(json::object());
 
-  // Build an index to access the config for a specific input more easily.
-  size_t next_idx = 0;
+  // Filter optional wiring before assigning indices. The firmware numbers the inputs it receives in order.
+  json config_for_firmware = json::object();
   inputs_.clear();
-  for (auto& drivers : config.items()) {
-    for (auto input : drivers.value()) {
-      input["_idx"] = next_idx++;
-      input["_driver"] = drivers.key();
-      inputs_.push_back(input);
-    }
-  }
+  for (auto& driver : config.items()) {
+    auto& firmware_inputs = config_for_firmware[driver.key()];
+    firmware_inputs = json::array();
+    for (auto& input : driver.value()) {
+      auto group = input.find("optional_group");
+      if (group != input.end()) {
+        if (!group->is_string()) continue;
+        const auto& name = group->get_ref<const std::string&>();
+        if (std::find(enabled_groups_.begin(), enabled_groups_.end(), name) == enabled_groups_.end()) continue;
+        input.erase(group);
+      }
 
-  // We don't want and need to send the names and actions to the firmware, so create a copy and remove.
-  json config_for_firmware(config);
-  for (auto& drivers : config_for_firmware.items()) {
-    for (auto& input : drivers.value()) {
+      json metadata = input;
+      metadata["_idx"] = inputs_.size();
+      metadata["_driver"] = driver.key();
+      inputs_.push_back(std::move(metadata));
+
       input.erase("name");
       input.erase("actions");
+      firmware_inputs.push_back(std::move(input));
     }
   }
   std::string config_for_firmware_str = config_for_firmware.dump(2);

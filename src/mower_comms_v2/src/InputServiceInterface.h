@@ -5,6 +5,7 @@
 #include <ros/ros.h>
 
 #include <InputServiceInterfaceBase.hpp>
+#include <vector>
 
 using json = nlohmann::ordered_json;
 
@@ -18,6 +19,7 @@ class InputServiceInterface : public InputServiceInterfaceBase {
         collision_multiple_delay_(param_nh.param("services/input/collision_multiple_delay", -1)),
         action_pub_(action_pub),
         current_context_("idle") {
+    param_nh.getParam("services/input/enabled_groups", enabled_groups_);
     ros::NodeHandle nh;
     high_level_status_sub_ =
         nh.subscribe("mower_logic/current_state", 1, &InputServiceInterface::highLevelStatusReceived, this);
@@ -32,6 +34,7 @@ class InputServiceInterface : public InputServiceInterfaceBase {
   std::string config_file_;
   int lift_multiple_delay_;
   int collision_multiple_delay_;
+  std::vector<std::string> enabled_groups_;
   std::vector<json> inputs_;
   ros::Publisher action_pub_;
   ros::Subscriber high_level_status_sub_;

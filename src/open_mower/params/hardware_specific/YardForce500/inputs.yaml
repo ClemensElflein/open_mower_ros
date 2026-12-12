@@ -28,6 +28,7 @@ gpio:
       delay: 10
 
   - name: CoverUI Play/Start button
+    optional_group: cover_ui_gpio
     line: GPIO8
     active: low
     actions:
@@ -42,6 +43,7 @@ gpio:
       area_recording/long: "mower_logic/reset_emergency"
 
   - name: CoverUI Home button
+    optional_group: cover_ui_gpio
     line: GPIO9
     active: low
     actions:
