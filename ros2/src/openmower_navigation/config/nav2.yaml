@@ -67,10 +67,10 @@ controller_server:
       lookahead_dist: 0.17
       use_rotate_to_heading: false
       allow_reversing: true
-      use_collision_detection: true
-      max_allowed_time_to_collision_up_to_carrot: 1.0
-      use_cost_regulated_linear_velocity_scaling: true
-      inflation_cost_scaling_factor: 4.0
+      # Only direct undocking and final approach use this controller.
+      # The station can be outside the map. Transit still uses FollowPath.
+      use_collision_detection: false
+      use_cost_regulated_linear_velocity_scaling: false
 
 local_costmap:
   local_costmap:

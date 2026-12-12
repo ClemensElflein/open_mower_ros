@@ -18,9 +18,9 @@ echo '2cc953162d7e5d2023d2063743c7c7a1a1f3230d603e25203943246309803479  pixi.tar
 ./pixi run --locked demo
 ```
 
-**Inspect the recorded dock.** The demo starts at the saved dock, checks charging and verifies standstill. It reports a blocked route on this map and keeps the mower docked. Close Gazebo or press Ctrl+C to exit. The failed drive returns status 1. See `artifacts/demo/ros1-starter/driven/measured-clearance.json` for the geometry checks. [Gazebo at the dock](docs/gazebo-dock.png)
+**Watch a dock start.** The demo verifies charging and standstill at the saved dock. It asks the mission to undock, drive to *Liegefläche*, mow four passes and return to charge. A failed drive exits with status 1. Open `artifacts/demo/ros1-starter/driven/mowing-path.png` to see the drive. The same directory contains `measured-clearance.json` and the logs under `run-*/`. [Gazebo at the dock](docs/gazebo-dock.png) · [Measured round trip](docs/ros1-starter-dock-run.png)
 
-The ROS 2 starter map repairs four crossings in two access outlines. All six mowing areas, four access areas, eight obstacles and the original dock now load. At the saved dock, 0.148 m² of the Gazebo chassis extends beyond the drivable boundary. The approach and lawn are also disconnected at the simulation's 0.609 m clearance. The demo sends no mowing command when the route is blocked. [Dock and access detail](docs/ros1-starter-clearance.png)
+The dock may sit outside the drive area. The mower follows the direct exit and final approach with the blade off, using local odometry. These legs ignore the map. Nav2 uses the chassis footprint and costmap for the trip between the approach point and the lawn. The 60.9 cm mowing inset consists of 47.9 cm from the rear axle to the farthest corner plus 13 cm for tracking error. [Dock and access detail](docs/ros1-starter-clearance.png)
 
 **Watch the separate mowing test.** Run `./pixi run --locked lawn-test`. The CI scenario starts directly on *Liegefläche* from the first physics frame. Gazebo follows four planned passes and closes after verified standstill. Open `artifacts/lawn-test/ros1-starter/driven/mowing-path.png` for the measured path. The same directory contains coverage and clearance reports and a `run-*` directory for each recording. The compact test yard exercises full dock departures and returns.
 

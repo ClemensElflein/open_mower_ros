@@ -28,10 +28,11 @@ from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from openmower_interfaces.action import PlanCoverage
 from openmower_interfaces.msg import HardwareStatus
 from openmower_interfaces.srv import GetMap, SaveMap
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from rcl_interfaces.srv import GetParameters
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 from transit_progress import verify_transit_progress
 
@@ -201,6 +202,17 @@ def assert_costmaps(node, namespace, footprint, padding, inflation):
         assert rolling_window.bool_value == rolling, path
         assert math.isclose(radius.double_value, inflation[index]), (path, radius)
     print(f'Verified {namespace or "/"} costmap footprints, padding, frames and plugins', flush=True)
+
+
+def assert_controller_costmap_policy(node):
+    settings = ('use_collision_detection', 'use_cost_regulated_linear_velocity_scaling')
+    expected = {f'{controller}.{setting}': enabled
+                for controller, enabled in (('FollowPath', True), ('DockPath', False))
+                for setting in settings}
+    params = node.call(GetParameters, 'controller_server/get_parameters',
+                       GetParameters.Request(names=list(expected)))
+    for (name, enabled), value in zip(expected.items(), params.values, strict=True):
+        assert value.type == ParameterType.PARAMETER_BOOL and value.bool_value == enabled, (name, value)
 
 
 @contextmanager
@@ -484,6 +496,7 @@ def smoke(node, provider, coverage_only=False):
             client.destroy()
     print(f'Discovered all {len(NAVIGATION_ACTIONS)} Nav2 action servers', flush=True)
     assert_costmaps(node, '', STOCK_FOOTPRINT, (0.01, 0.01), (0.55, 0.60))
+    assert_controller_costmap_policy(node)
     verify_outline_and_recovery(node)
     verify_transit_progress(node)
 

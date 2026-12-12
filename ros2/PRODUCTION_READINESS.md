@@ -64,11 +64,18 @@ In an additional four-group concurrent run, one V2 mower stayed docked after its
 
 ### Saved garden map
 
-The ROS 1 starter garden contains six mowing areas, four access areas, eight obstacles and one dock. The ROS 2 copy follows the recorded perimeter at four crossings in *Zur Liegewiese* and *Zum Plateau*. All 18 areas load without raster warnings. Both dock starts still fail. The fast model overhangs mapped drivable ground by 0.093 m² and the Gazebo chassis by 0.148 m². From the approach point, *Liegefläche* is connected at the fast model's 0.502 m clearance. The Gazebo model's 0.609 m clearance leaves a gap. [Clearance comparison](docs/ros1-starter-clearance.png)
+The ROS 1 starter garden contains six mowing areas, four access areas, eight obstacles and one dock. The ROS 2 copy follows the recorded perimeter at four crossings in *Zur Liegewiese* and *Zum Plateau*. All 18 areas load without raster warnings. At the station the fast chassis extends 0.093 m² outside the mapped drive area and the Gazebo chassis extends 0.148 m² outside. This is allowed during direct, blade-off docking and undocking. The direct controller uses local odometry and ignores mapped obstacles. The physical suitability of each installation still requires field verification. [Dock and access detail](docs/ros1-starter-clearance.png)
 
-The stock Slic3r planner produced 215 cutting segments across the six areas. Their combined planned swath covers 70.19 m² of the 149.58 m² mapped mowing surface, counting overlaps once. With the stock clearance and 0.22 m deck, approximately 70.38 m² lies within geometric blade reach. The dock demo reports the blocked approach while the mower remains docked. Separate V2 mowing tests initialize the fast simulator and Gazebo on the lawn before startup. These runs give no evidence of a usable route from the saved dock. The physical suitability of this berth and garden for a particular mower remains a field measurement. [Map, qualification commands and artifacts](test/maps/README.md)
+The stock Slic3r planner produced 215 cutting segments across the six areas. Their combined planned swath covers 70.19 m² of the 149.58 m² mapped mowing surface, counting overlaps once. With the stock clearance and 0.22 m deck, approximately 70.38 m² lies within geometric blade reach. The mowing inset includes the farthest chassis corner and a 13 cm tracking allowance. It measures 50.2 cm on the fast model and 60.9 cm from the rear axle in Gazebo. Nav2 uses the configured footprint and costmap for ordinary transit, including the trip to the dock approach point. [Map, qualification commands and artifacts](test/maps/README.md)
 
-On the repaired *Liegefläche* fixture, the [fast simulator](docs/ros1-starter-drive.png) drove 5.34 m at cutting RPM and verified three of five fill passes. Its measured swath overlapped 1.162 m² of the 1.209 m² planned for those passes (96.2%). The [Gazebo lawn test](docs/ros1-starter-gazebo.png) verified four passes and 1.072 m² of the 1.122 m² planned swath (95.6%). Both stopped on the lawn. The dock-start failures remain open and fail CI.
+Both local V2 runs drove from the recorded station through the access area to *Liegefläche* and returned to confirmed charging. The test pauses the job after the selected passes and leaves the rest of the property unfinished. The gap below measures the closest approach of the swept chassis to the drive boundary during map-based travel.
+
+| Dock-start run | Verified passes | Measured overlap with planned passes | Minimum gap |
+|---|---:|---:|---:|
+| [Gazebo demo](docs/ros1-starter-dock-run.png) | 4 | 1.072 of 1.122 m² (95.5%) | 21.3 cm |
+| Fast simulator | 3 | 1.162 of 1.209 m² (96.1%) | 22.4 cm |
+
+Separate tests start and stop on *Liegefläche*. The [fast simulator](docs/ros1-starter-drive.png) drove 5.34 m at cutting RPM and verified three of five fill passes. Its measured swath overlapped 1.162 m² of the 1.209 m² planned for those passes (96.2%). The [Gazebo lawn test](docs/ros1-starter-gazebo.png) verified four passes and 1.072 m² of the 1.122 m² planned swath (95.6%).
 
 ### Mission and wire checks
 

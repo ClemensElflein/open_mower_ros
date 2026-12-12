@@ -34,7 +34,7 @@ from openmower_interfaces.msg import (
 from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
 from report_mission import write_mission_report
 from ros_process import interrupt_process, start_process
-from swept_footprint import verify_outlines, verify_travel
+from swept_footprint import blind_dock_sample, verify_outlines, verify_travel
 
 
 MEASURED_GNSS_HEADING = "/localization/comparison/gnss_heading"
@@ -235,6 +235,7 @@ class Scenario:
         self.motion = None
         self.motion_permits = 0
         self.physical_trace = []
+        self.blind_dock_samples = []
         self.truth_stamp_ns = 0
         self.broker_connected = False
         snapshots = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -304,6 +305,7 @@ class Scenario:
             self.hardware and self.hardware.blade_feedback_valid and abs(self.hardware.blade_rpm) > 1
         )
         self.physical_trace.append((p.position.x, p.position.y, angle, spinning))
+        self.blind_dock_samples.append(blind_dock_sample(self.state, self.hardware, self.truth_stamp_ns))
 
     def measured_rest(self):
         return (

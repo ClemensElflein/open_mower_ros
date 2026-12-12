@@ -59,7 +59,11 @@ The default footprint models the simulation chassis. Supply the measured polygon
 
 Nav2's servers and lifecycle manager share one process and use separate executors. The startup gate waits for a map, fresh odometry and the base transform, then requests lifecycle startup once. Use `autostart:=false` for externally managed lifecycle transitions. On normal termination, the host requests lifecycle shutdown before releasing the executors.
 
-`FollowPath` is the regular controller ID. `DockPath` allows slow reverse motion for the mission's direct docking and undocking paths. The `cut_goal_checker` goal checker uses a 2.5 cm XY tolerance. Transit uses `general_goal_checker`. The docking plugin uses fresh contact and charging observations as separate signals. The default profile waits for feedback that charging has stopped before native Nav2 undocking. The direct mission path handles model-specific undocking geometry. Hardware calibration and stopping tolerances still need commissioning for each model.
+`FollowPath` checks the costmap during transit and mowing, including the return to the dock approach point. Transit uses `general_goal_checker`. Cutting uses `cut_goal_checker`. See [the Nav2 profile](config/nav2.yaml) for the goal tolerances.
+
+The station may lie outside the mapped drive area. The mission uses `DockPath` for the slow, direct legs in `Undocking` and `DockApproach`. These legs use local odometry with the blade off. The controller ignores map boundaries and mapped obstacles, so keep the entire physical path clear. Place the handoff point where the full mower fits on mapped ground. Docking still requires fresh contact and confirmed charging.
+
+The separate Nav2 docking plugin uses fresh contact and charging observations as separate signals. The default profile waits for feedback that charging has stopped before native Nav2 undocking. Hardware calibration and stopping tolerances still need commissioning for each model.
 
 The transit behavior tree selects Nav2's `PoseProgressChecker`. A measured turn in place can advance a transit goal, including the approach to a paused job's last confirmed sample. The cutting controller keeps its translation-based progress checker. The mission grants mowing credit only for confirmed path samples with usable blade feedback.
 
