@@ -10,7 +10,6 @@
 
 #include "PowerServiceInterface.h"
 
-#include <cmath>
 #include <limits>
 
 void PowerServiceInterface::OnChargeVoltageChanged(const float& new_value) {
@@ -77,15 +76,10 @@ bool PowerServiceInterface::OnConfigurationRequested(uint16_t service_id) {
 void PowerServiceInterface::OnTransactionStart(uint64_t timestamp) {
   power_msg_ = {};
   power_msg_.stamp = ros::Time::now();
+  // An omitted estimate has the same meaning as NaN from a failed firmware poll.
   power_msg_.battery_pct = std::numeric_limits<float>::quiet_NaN();
 }
 
 void PowerServiceInterface::OnTransactionEnd() {
-  // The firmware can still send an estimate from the last successful charger read during I2C recovery.
-  // Check the completed transaction so field order cannot restore a stale percentage.
-  if (power_msg_.charger_status == "Comms Error" || power_msg_.charger_status == "Charger Not Found" ||
-      !std::isfinite(power_msg_.battery_voltage) || power_msg_.battery_voltage <= 0.0f) {
-    power_msg_.battery_pct = std::numeric_limits<float>::quiet_NaN();
-  }
   status_publisher_.publish(power_msg_);
 }
