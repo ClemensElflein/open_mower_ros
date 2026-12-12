@@ -22,11 +22,13 @@ from openmower_diagnostics.receiver import RETENTION_SECONDS, Vault
 from openmower_diagnostics.run import RunCapture
 from openmower_diagnostics.sender import Outbox
 
+#: Synthetic private marker that must never appear in a shared report.
 SECRET = 'SYNTHETIC_53.1234_Place_serial_key_job'
 
 
 @pytest.fixture
 def installation(tmp_path):
+    """Create separate configuration and data paths for one test mower."""
     config = tmp_path / 'mower_params.yaml'
     config.write_text('schema_version: 3\nhardware: {profile: v1}\nfirmware:\n  secret: ' + SECRET + '\n')
     data = tmp_path / 'data'
@@ -36,9 +38,11 @@ def installation(tmp_path):
 
 @pytest.fixture
 def mower_map():
+    """Create a georeferenced test yard with identifiable private fields."""
     origin_x, origin_y = 456789.0, 5432100.0
 
     def point(dx, dy):
+        """Offset a vertex from the test origin and attach altitude."""
         return {'x': origin_x + dx, 'y': origin_y + dy, 'altitude': 11843.2, 'label': SECRET}
 
     return {'areas': [{'id': SECRET, 'properties': {'type': 'mow', 'name': SECRET},
@@ -50,6 +54,7 @@ def mower_map():
 
 @pytest.fixture
 def report(mower_map):
+    """Produce a full report from synthetic map, plan and motion data."""
     start = 1731223903.1343
     return make_report(
         mower_map, [{'kind': 'cut', 'points': [[456791, 5432103], [456797, 5432103]], 'id': SECRET}],
@@ -64,6 +69,7 @@ def report(mower_map):
 
 
 def test_native_fault_with_ros_and_broker_down(installation, monkeypatch, capsys):
+    """Check local fault reporting and support export without ROS or MQTT."""
     config, data = installation
     (data / 'run').mkdir()
     import time
@@ -91,6 +97,7 @@ def test_native_fault_with_ros_and_broker_down(installation, monkeypatch, capsys
 
 
 def test_prerequisite_faults_and_recovery(installation, mower_map, monkeypatch):
+    """Distinguish missing prerequisites from stale observations after recovery."""
     cfg, data = installation
     (data / 'map.json').write_bytes(json_bytes(mower_map))
     monkeypatch.setattr('openmower_diagnostics.health._remaining_storage', lambda _: True)
@@ -123,6 +130,7 @@ def test_prerequisite_faults_and_recovery(installation, mower_map, monkeypatch):
 
 
 def test_catalog_is_actionable():
+    """Require a diagnosis and a corrective action for each known fault."""
     for key, entry in FAULTS.items():
         assert key.isupper()
         assert entry.severity in {'waiting', 'operator', 'emergency'}
@@ -142,12 +150,14 @@ def test_catalog_is_actionable():
     'HEADING_MOTION_STALE', 'HEADING_MOTION_UNAVAILABLE', 'HEADING_MOTION_DISAGREEMENT', 'HEADING_CONFIDENCE_EXHAUSTED',
 ])
 def test_reported_faults_have_local_help_without_widening_telemetry(code):
+    """Keep operator guidance independent of the outbound code allowlist."""
     assert safe_code(code) == code
     assert FAULTS[code] != FAULTS['COMPONENT_ERROR']
     assert code not in LOG_CODES and code not in FAULT_CODES
 
 
 def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
+    """Exclude normal state changes and private fault text from support data."""
     config, data = installation
     config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
@@ -181,6 +191,7 @@ def test_normal_mission_transitions_and_unknown_code(installation, mower_map):
 ])
 def test_navigation_diagnosis_rechecks_retained_pause_reason(
         installation, mower_map, navigation_ready, start_allowed, rejections, first_failure):
+    """Recheck Nav2 before treating a saved pause reason as a current fault."""
     config, data = installation
     config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
@@ -206,6 +217,7 @@ def test_navigation_diagnosis_rechecks_retained_pause_reason(
 
 @pytest.mark.parametrize('token', NAVIGATION_OBSERVATIONS)
 def test_navigation_observation_discards_service_name(token):
+    """Extract only known readiness observations from service diagnostics."""
     detail = f'Nav2 reports a readiness observation (/{SECRET}/is_active). [nav2:{token}]'
     assert navigation_observation(detail) == token
     assert navigation_observation(f'{detail} trailing text') is None
@@ -219,6 +231,7 @@ def test_navigation_observation_discards_service_name(token):
 ])
 def test_navigation_observation_is_allowlisted_on_doctor_reread(
         installation, mower_map, observation, state, code, rejections):
+    """Validate the saved observation again when the operator reads it."""
     config, data = installation
     config.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     (data / 'map.json').write_bytes(json_bytes(mower_map))
@@ -240,6 +253,7 @@ def test_navigation_observation_is_allowlisted_on_doctor_reread(
 
 
 def test_report_geo_free_geometry_and_receiver_rejection(report):
+    """Preserve relative geometry and reject identifying fields at the receiver."""
     encoded = json_bytes(report)
     for private in (SECRET.encode(), b'53.1234', b'456789', b'5432100', b'1731223903', b'11843.2'):
         assert private not in encoded
@@ -267,6 +281,7 @@ def test_report_geo_free_geometry_and_receiver_rejection(report):
 
 
 def test_run_uses_fresh_job_map_and_actual_plan(tmp_path, mower_map):
+    """Build reports from the active job map and the plan the mower accepted."""
     path = tmp_path / 'map.json'
     path.write_bytes(json_bytes(mower_map))
     canonical = json.dumps(mower_map, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
@@ -302,12 +317,14 @@ def test_run_uses_fresh_job_map_and_actual_plan(tmp_path, mower_map):
 
 
 def _qualify(monkeypatch):
+    """Supply a test deployment for consent and transport checks."""
     monkeypatch.setattr('openmower_diagnostics.privacy.deployment',
                         lambda: {'revision': 'ab' * 32, 'receiver': 'https://receiver.example/report',
                                  'relay': 'https://relay.example/deliver'})
 
 
 def test_none_invalid_and_low_create_no_outbound_state(installation, monkeypatch):
+    """Prevent unapproved configurations from leaving outbound state on disk."""
     config, data = installation
     monkeypatch.setattr('openmower_diagnostics.privacy.deployment',
                         lambda: pytest.fail('NONE/LOW read the project deployment'))
@@ -326,6 +343,7 @@ def test_none_invalid_and_low_create_no_outbound_state(installation, monkeypatch
 
 
 def test_preview_downgrade_and_restore(installation, mower_map, report, monkeypatch):
+    """Check preview confirmation, consent changes and restoration after restart."""
     config, data = installation
     (data / 'map.json').write_bytes(json_bytes(mower_map))
     _qualify(monkeypatch)
@@ -354,6 +372,7 @@ def test_preview_downgrade_and_restore(installation, mower_map, report, monkeypa
 
 
 def test_retry_limit_persists_across_restart_and_optout(installation, report, monkeypatch):
+    """Keep the send budget across process restarts and consent changes."""
     config, data = installation
     _qualify(monkeypatch)
     p = Privacy(config, data)
@@ -363,6 +382,7 @@ def test_retry_limit_persists_across_restart_and_optout(installation, report, mo
     calls = []
 
     def fail(data, revision):
+        """Record each report and consent revision before simulating a connection failure."""
         calls.append((decode_report(data)['report_id'], revision))
         raise ConnectionError('unreachable')
 
@@ -381,6 +401,7 @@ def test_retry_limit_persists_across_restart_and_optout(installation, report, mo
 
 
 def test_receiver_retention_and_deduplication(report, tmp_path):
+    """Check that duplicate reports share one record and expired reports disappear."""
     import time
     vault = Vault(tmp_path)
     raw = json_bytes(report)
@@ -397,6 +418,7 @@ def test_receiver_retention_and_deduplication(report, tmp_path):
 
 
 def test_v2_sound_health_is_local_and_profile_scoped(tmp_path):
+    """Keep sound faults local to installations that use V2 audio."""
     config = tmp_path / "mower.yaml"
     data = tmp_path / "data"
     run = data / "run"

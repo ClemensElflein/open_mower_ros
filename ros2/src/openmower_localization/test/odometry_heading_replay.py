@@ -18,13 +18,18 @@ from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool
 
 
+#: GNSS displacement in meters required to establish yaw.
 HEADING_BASELINE = 0.25
+#: Seconds between receiver fixes.
 FIX_PERIOD = 0.10
+#: Seconds between expected estimator status updates.
 STATUS_PERIOD = 0.10
+#: Seconds between simulated motion samples.
 MOTION_PERIOD = 0.020
 
 
 def main():
+    """Exercise heading confidence during turns, stale inputs and sensor disagreement."""
     rclpy.init()
     namespace = "/odometry_heading_replay"
     node = rclpy.create_node("replay", namespace=namespace)
@@ -55,12 +60,14 @@ def main():
     yaw = 0.6
 
     def orientation(pose):
+        """Encode the simulated yaw as a planar pose quaternion."""
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
 
     def emit(duration, *, speed=0.0, gyro=0.0, wheel=0.0, turn=0.0, contact=False, charging=None,
              dock_variance=None, fix=True, absolute=False, repeated_fix=None,
              repeated_wheel=None, repeated_gyro=None, complete=None, wheel_delay=0.012, previous_wheel=None,
              wheel_through=None):
+        """Integrate test motion and return status updates for this interval."""
         nonlocal x, y, yaw, fix_position
         start = node.get_clock().now()
         last = time.monotonic()
@@ -121,21 +128,25 @@ def main():
         return status[first:]
 
     def check_yaw():
+        """Compare the latest quaternion with the simulated yaw across angle wrap."""
         q = poses[-1].pose.pose.orientation
         assert abs(math.remainder(2 * math.atan2(q.z, q.w) - yaw, 2 * math.pi)) < 0.10
 
     def recovery_duration(speed):
+        """Allow time to travel the baseline and receive the confirming fixes."""
         # A straight baseline starts after the 150 ms motion qualification.
         # Allow receiver epochs for both endpoints and one best-effort delivery gap,
         # then a status publication and the following independently stamped pose.
         return 0.15 + HEADING_BASELINE / abs(speed) + 3 * FIX_PERIOD + STATUS_PERIOD + 2 * MOTION_PERIOD
 
     def recover_heading(speed, error):
+        """Drive a signed baseline and verify the recovered heading against ground truth."""
         start = x, y
         first = len(status)
         first_anchor = len(anchors)
 
         def confirmed():
+            """Wait for a new heading anchor and pose after enough displacement."""
             if len(status) == first or not status[-1].heading_valid:
                 return False
             assert math.dist(start, fix_position) >= HEADING_BASELINE, "Heading recovered before sufficient GNSS travel"

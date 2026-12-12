@@ -11,190 +11,132 @@
 namespace xbot {
     namespace positioning {
 
-/**
- * @brief System state vector-type for a 3DOF planar robot
- *
- * This is a system state for a very simple planar robot that
- * is characterized by its (x,y)-Position and angular orientation.
- *
- * @param T Numeric scalar type
- */
+        /// Planar pose in the map frame, forward speed and yaw rate.
         template<typename T>
         class State : public Kalman::Vector<T, 5> {
         public:
+            /// Provide Eigen construction and assignment for the five state components.
             KALMAN_VECTOR(State, T,
             5)
 
-            //! X-position
+            /// Index of the map X coordinate.
             static constexpr size_t X = 0;
-            //! Y-Position
+            /// Index of the map Y coordinate.
             static constexpr size_t Y = 1;
-            //! Orientation
+            /// Index of the estimated yaw.
             static constexpr size_t THETA = 2;
-            //! Speed in x dir
+            /// Index of the body-frame forward speed.
             static constexpr size_t VX = 3;
-            //! Speed angular
+            /// Index of the yaw rate.
             static constexpr size_t VR = 4;
 
 
+            /// Read map X in metres.
             T x_pos() const { return (*this)[X]; }
 
+            /// Read map Y in metres.
             T y_pos() const { return (*this)[Y]; }
 
+            /// Read unwrapped yaw in radians.
             T theta() const { return (*this)[THETA]; }
+            /// Read forward speed in metres per second.
             T vx() const { return (*this)[VX]; }
+            /// Read yaw rate in radians per second.
             T vr() const { return (*this)[VR]; }
 
+            /// Access the estimated map X coordinate.
             T &x_pos() { return (*this)[X]; }
 
+            /// Access the estimated map Y coordinate.
             T &y_pos() { return (*this)[Y]; }
 
+            /// Access the estimated unwrapped yaw.
             T &theta() { return (*this)[THETA]; }
+            /// Access the estimated forward speed.
             T &vx() { return (*this)[VX]; }
+            /// Access the estimated yaw rate.
             T &vr() { return (*this)[VR]; }
 
         };
 
-/**
- * @brief System control-input vector-type for a 3DOF planar robot
- *
- * This is the system control-input of a very simple planar robot that
- * can control the velocity in its current direction as well as the
- * change in direction.
- *
- * @param T Numeric scalar type
- */
+        /// Body-frame motion inputs held constant over one prediction interval.
         template<typename T>
         class Control : public Kalman::Vector<T, 2> {
         public:
+            /// Provide Eigen construction and assignment for the two motion inputs.
             KALMAN_VECTOR(Control, T,
             2)
 
-            //! Velocity
+            /// Index of the forward speed input.
             static constexpr size_t V = 0;
-            //! Angular Rate (Orientation-change)
+            /// Index of the yaw rate input.
             static constexpr size_t DTHETA = 1;
 
+            /// Read forward speed in metres per second.
             T v() const { return (*this)[V]; }
 
+            /// Read yaw rate in radians per second.
             T dtheta() const { return (*this)[DTHETA]; }
 
+            /// Set or adjust the forward speed used for prediction.
             T &v() { return (*this)[V]; }
 
+            /// Set or adjust the yaw rate used for prediction.
             T &dtheta() { return (*this)[DTHETA]; }
         };
 
-/**
- * @brief System model for a simple planar 3DOF robot
- *
- * This is the system model defining how our robot moves from one
- * time-step to the next, i.e. how the system state evolves over time.
- *
- * @param T Numeric scalar type
- * @param CovarianceBase Class template to determine the covariance representation
- *                       (as covariance matrix (StandardBase) or as lower-triangular
- *                       coveriace square root (SquareRootBase))
- */
+        /// Planar motion model that updates heading before integrating translation.
         template<typename T, template<class> class CovarianceBase = Kalman::StandardBase>
         class SystemModel : public Kalman::LinearizedSystemModel<State<T>, Control<T>, CovarianceBase> {
         public:
-            //! State type shortcut definition
             typedef xbot::positioning::State <T> S;
 
-            //! Control type shortcut definition
             typedef xbot::positioning::Control <T> C;
 
+            /// Set the prediction interval in seconds.
             void setDt(double dt) {
                 this->dt = dt;
             }
 
-            /**
-             * @brief Definition of (non-linear) state transition function
-             *
-             * This function defines how the system state is propagated through time,
-             * i.e. it defines in which state \f$\hat{x}_{k+1}\f$ is system is expected to
-             * be in time-step \f$k+1\f$ given the current state \f$x_k\f$ in step \f$k\f$ and
-             * the system control input \f$u\f$.
-             *
-             * @param [in] x The system state in current time-step
-             * @param [in] u The control vector input
-             * @returns The (predicted) system state in the next time-step
-             */
+            /// Propagate pose with the supplied rates while retaining both estimated velocity states.
             S f(const S &x, const C &u) const {
-                //! Predicted state vector after transition
                 S x_;
 
-                // New orientation given by old orientation plus orientation change
                 auto newOrientation = x.theta() + u.dtheta() * dt;
-                // Re-scale orientation to [-pi/2 to +pi/2]
 
                 x_.theta() = newOrientation;
 
-                // New x-position given by old x-position plus change in x-direction
-                // Change in x-direction is given by the cosine of the (new) orientation
-                // times the velocity
                 x_.x() = x.x() + std::cos(newOrientation) * u.v() * dt;
                 x_.y() = x.y() + std::sin(newOrientation) * u.v() * dt;
 
                 x_.vx() = x.vx();
                 x_.vr() = x.vr();
-//                x_.vx() = u.v();
-//                x_.vr() = u.dtheta();
-
-
-                // Return transitioned state vector
                 return x_;
             }
 
         protected:
             double dt = 0;
-            /**
-             * @brief Update jacobian matrices for the system state transition function using current state
-             *
-             * This will re-compute the (state-dependent) elements of the jacobian matrices
-             * to linearize the non-linear state transition function \f$f(x,u)\f$ around the
-             * current state \f$x\f$.
-             *
-             * @note This is only needed when implementing a LinearizedSystemModel,
-             *       for usage with an ExtendedKalmanFilter or SquareRootExtendedKalmanFilter.
-             *       When using a fully non-linear filter such as the UnscentedKalmanFilter
-             *       or its square-root form then this is not needed.
-             *
-             * @param x The current system state around which to linearize
-             * @param u The current system control input
-             */
+            /// Linearize translation at the predicted heading and apply additive state noise.
             void updateJacobians(const S &x, const C &u) {
-                // F = df/dx (Jacobian of state transition w.r.t. the state)
                 this->F.setZero();
 
-                // partial derivative of x.x() w.r.t. x.x()
                 this->F(S::X, S::X) = 1;
-                // partial derivative of x.x() w.r.t. x.theta()
                 this->F(S::X, S::THETA) = -std::sin(x.theta() + u.dtheta() * dt) * u.v() * dt;
 
-                // partial derivative of x.y() w.r.t. x.y()
                 this->F(S::Y, S::Y) = 1;
-                // partial derivative of x.y() w.r.t. x.theta()
                 this->F(S::Y, S::THETA) = std::cos(x.theta() + u.dtheta() * dt) * u.v() * dt;
 
-                // partial derivative of x.theta() w.r.t. x.theta()
                 this->F(S::THETA, S::THETA) = 1;
 
-                // partial derivative of x.theta() w.r.t. x.theta()
                 this->F(S::VX, S::VX) = 1;
-                // partial derivative of x.theta() w.r.t. x.theta()
                 this->F(S::VR, S::VR) = 1;
 
 
-                // W = df/dw (Jacobian of state transition w.r.t. the noise)
                 this->W.setIdentity();
-                // TODO: more sophisticated noise modelling
-                //       i.e. The noise affects the the direction in which we move as
-                //       well as the velocity (i.e. the distance we move)
             }
         };
 
-    } // namespace Robot
+    } // namespace positioning
 }
 
 #endif //SRC_SYSTEMMODEL_HPP

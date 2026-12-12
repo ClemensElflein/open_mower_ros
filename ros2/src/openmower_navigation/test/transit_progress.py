@@ -9,10 +9,12 @@ from rclpy.action import ActionClient
 
 
 def verify_transit_progress(plant):
+    """Distinguish slow measured rotation from a stalled navigation goal."""
     client = ActionClient(plant, NavigateToPose, 'navigate_to_pose')
     start_x, start_y, start_yaw = plant.x, plant.y, plant.yaw
 
     def navigate(x, yaw):
+        """Return the goal result, elapsed time and measured trajectory."""
         pose = plant.pose(x, start_y)
         pose.pose.orientation.z = math.sin(yaw / 2)
         pose.pose.orientation.w = math.cos(yaw / 2)
@@ -20,6 +22,7 @@ def verify_transit_progress(plant):
         measured = []
 
         def record(_):
+            """Sample the plant pose when navigation feedback arrives."""
             measured.append((time.monotonic() - before, plant.x, plant.y, plant.yaw))
 
         goal = plant.wait(client.send_goal_async(NavigateToPose.Goal(pose=pose), feedback_callback=record))

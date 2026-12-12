@@ -8,15 +8,13 @@ import (
 	"time"
 )
 
-// validUnison and maxNotes mirror the firmware contract (the synth only supports
-// odd voice counts, the note parser stops after maxNotes entries). Everything
-// else — sound ids, types and waveforms — comes from the shared definition.
+// validUnison lists the odd voice counts supported by the firmware synthesizer.
 var validUnison = map[int]bool{1: true, 3: true, 5: true, 7: true}
 
+// maxNotes is the firmware parser's capacity for one note sequence.
 const maxNotes = 8
 
-// maxTTSText bounds a tts text: a long paragraph would take minutes to render on
-// the mower and is never a "sound" anyway.
+// maxTTSText limits a single spoken announcement in Unicode code points.
 const maxTTSText = 500
 
 // Validate checks the parsed config against the firmware contract and returns
@@ -54,8 +52,7 @@ func (c *Config) Validate(ids *SoundIDs) []string {
 // TTSConfig.Unknown and is reported by validateTTSBlock.
 var ttsKeys = []string{"engine", "bitrate", "loudnorm", "elevenlabs", "cartesia"}
 
-// removedTTSKeys explains the keys of engines this tool no longer renders with, so
-// a definition from an older checkout gets a fix instead of a bare "unknown key".
+// removedTTSKeys maps recognized but unsupported YAML fields to specific correction hints.
 var removedTTSKeys = map[string]string{
 	"supertonic": "the sherpa-onnx offline engine was removed — only the cloud engines (" +
 		TTSEngineElevenLabs + ", " + TTSEngineCartesia + ") remain",
@@ -65,10 +62,8 @@ var removedTTSKeys = map[string]string{
 	"sid":   "use tts.elevenlabs.voice",
 }
 
-// validateTTSBlock names every key of the tts block this tool does not know.
-// yaml.v3 drops unknown keys silently, so without this check a leftover block
-// from an older definition would change nothing and the texts would quietly be
-// voiced by whichever engine the file names now.
+// validateTTSBlock reports unknown speech settings in stable order so YAML typos cannot
+// silently select unintended defaults.
 func (c *Config) validateTTSBlock() []string {
 	keys := make([]string, 0, len(c.TTS.Unknown))
 	for key := range c.TTS.Unknown {

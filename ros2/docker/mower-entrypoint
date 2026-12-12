@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -eo pipefail
 source /opt/openmower/install/setup.bash
+## Writable simulator profile shared by launch and sim-doctor.
 sim_config="${OPENMOWER_SIM_CONFIG_DIR:-$HOME/.local/share/openmower/simulation-config}/mower_params.yaml"
+## Persistent map and job data for the virtual mower.
 sim_data="${OPENMOWER_SIM_DATA_DIR:-$HOME/.local/share/openmower/simulation}"
 case "${1:-mower}" in
   mower)
     if [[ $# -gt 0 ]]; then shift; fi
+    ## Installation profile supplied by the physical mower host.
     config="${OPENMOWER_CONFIG:-/etc/openmower/mower_params.yaml}"
     if [[ ! -r "$config" ]]; then
       echo "Cannot read $config. Mount your mower settings there, or use 'simulate' to run a virtual mower." >&2
@@ -29,6 +32,7 @@ import sys
 from ament_index_python.packages import get_package_share_directory
 from openmower_bringup.configuration import ConfigError, read_yaml, validate, write_config
 
+#: Writable profile to validate before launching the simulator.
 path = Path(sys.argv[1])
 try:
     if not path.exists():

@@ -15,6 +15,7 @@ fi
 
 case "$1" in
     demo|lawn-test)
+        ## Only the lawn test overrides the recorded dock as the starting pose.
         start_args=()
         if [[ $1 == lawn-test ]]; then
             start_args+=(--use-fixture-start)

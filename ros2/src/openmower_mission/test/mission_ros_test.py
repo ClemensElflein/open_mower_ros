@@ -33,6 +33,7 @@ from std_srvs.srv import Trigger
 
 
 def until(predicate, description, timeout=15):
+    """Poll until the predicate returns a value or the named check times out."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if result := predicate():
@@ -42,11 +43,14 @@ def until(predicate, description, timeout=15):
 
 
 class Fixture(Node):
+    """Simulate the mission controller's ROS peers and expose observations to each scenario."""
+
     dock = -0.5
     approach = -0.9
     samples = [-0.25, 0.0, 0.25, 0.5]
 
     def __init__(self):
+        """Connect the mission to simulated hardware, navigation, map and coverage services."""
         super().__init__("mission_ros_test")
         self.x = self.dock
         self.y = 0.0
@@ -135,10 +139,12 @@ class Fixture(Node):
         self.finish_plant = threading.Event()
 
     def run_plant(self):
+        """Update the plant on a separate timer until the fixture shuts down."""
         while not self.finish_plant.wait(.025):
             self.plant()
 
     def receive_cancel_event(self, message):
+        """Correlate cancellation requests and replies by client and sequence number."""
         key = (bytes(message.info.client_gid), message.info.sequence_number)
         if message.request:
             self.cancel_requests[key] = bytes(message.request[0].goal_info.goal_id.uuid).hex()
@@ -147,14 +153,17 @@ class Fixture(Node):
             self.cancel_responses.append((uuid, message.response[0].return_code))
 
     def receive_goal_status(self, message):
+        """Track the latest action status for each goal UUID."""
         for status in message.status_list:
             self.goal_states[bytes(status.goal_info.goal_id.uuid).hex()] = status.status
 
     def cancel_goal(self, goal):
+        """Record which goal the mission requested to cancel."""
         self.cancelled_uuids.append(bytes(goal.goal_id.uuid).hex())
         return CancelResponse.ACCEPT
 
     def follow_goal(self, goal):
+        """Control when the path server accepts an incoming goal."""
         if self.block_follow and goal.controller_id == self.block_follow_controller:
             self.follow_request_arrived.set()
             if not self.allow_follow.wait(timeout=22):
@@ -163,27 +172,34 @@ class Fixture(Node):
 
     @property
     def output(self):
+        """Return the most recently received actuator permit."""
         return self._permit[0]
 
     def receive(self, message):
+        """Timestamp each permit and count every drive and blade authorization."""
         self._permit = (message, time.monotonic())
         self.enabled_blade_count += message.enable_blade
         self.enabled_drive_count += message.enable_drive
 
     def nav_ready(self, _, response):
+        """Report the fixture's lifecycle state to the navigation readiness check."""
         response.success = self.navigation_active
         return response
 
     def set_gnss(self, message):
+        """Track receiver enable requests from the mission."""
         self.gnss_enabled = message.data
 
     def receive_state(self, message):
+        """Store the newest mission snapshot for asynchronous checks."""
         self.state = message
 
     def message_stamp(self):
+        """Return an observation stamp in the fixture's clock domain."""
         return self.get_clock().now().to_msg()
 
     def pose(self, x, stamp=None):
+        """Build a stamped fixture pose at the requested longitudinal position."""
         msg = PoseStamped()
         msg.header.stamp = stamp if stamp is not None else self.message_stamp()
         msg.header.frame_id = "map"
@@ -193,6 +209,7 @@ class Fixture(Node):
         return msg
 
     def plant(self):
+        """Advance motion from fresh permits and publish synchronized sensor observations."""
         output, received = self._permit
         current = time.monotonic()
         active = current - received < 0.2 and not self.emergency_active and not self.emergency_latched
@@ -237,6 +254,7 @@ class Fixture(Node):
             self.velocity(self.manual_request, manual=True)
 
     def blade_evidence(self, hardware, output, active):
+        """Correlate measured blade status with the active permit and request ID."""
         if not active or not hardware.blade_feedback_valid or output.session_id != hardware.session_id:
             return
         hardware.blade_request_id = output.blade_request_id
@@ -250,9 +268,11 @@ class Fixture(Node):
             hardware.blade_request_state = HardwareStatus.BLADE_REST_CONFIRMED
 
     def measured_blade_rpm(self, output, active):
+        """Return signed rotor speed only for an active, powered request."""
         return (-950.0 if output.reverse_blade else 950.0) if active and output.enable_blade else 0.0
 
     def get_map(self, _request, reply):
+        """Provide the fixture lawn and dock with a known map revision."""
         reply.success = True
         if self.saved_map is not None:
             reply.revision, reply.map_json = self.saved_map
@@ -267,6 +287,7 @@ class Fixture(Node):
         return reply
 
     def save_map(self, request, reply):
+        """Record a map update only when its base revision matches."""
         reply.success = request.expected_revision == "fixture-map-v1" and self.saved_map is None
         if reply.success:
             reply.revision = "fixture-map-v2"
@@ -276,6 +297,7 @@ class Fixture(Node):
         return reply
 
     def acknowledge(self, request, reply):
+        """Model hardware acknowledgement against the current board session."""
         session_id, online = self.hardware_link
         reply.accepted = request.session_id == session_id and online and not self.emergency_active
         if reply.accepted:
@@ -283,6 +305,7 @@ class Fixture(Node):
         return reply
 
     def coverage(self, goal):
+        """Generate a deterministic path with known samples for progress checks."""
         request = goal.request
         assert request.area_id == "lawn" and request.map_revision == "fixture-map-v1" and not request.preview_only
         segment = CoverageSegment(id="path-0", kind=CoverageSegment.CUT, direction=CoverageSegment.FORWARD)
@@ -294,9 +317,11 @@ class Fixture(Node):
                                    segments=[segment])
 
     def navigate(self, goal):
+        """Drive the fixture toward the requested navigation target."""
         return self.drive(goal, [goal.request.pose.pose.position.x], NavigateToPose)
 
     def follow(self, goal):
+        """Execute the requested sample sequence and track cutting and cancellation behavior."""
         if goal.request.controller_id == "fixture_unrelated":
             self.release_unrelated.wait(timeout=30)
             if goal.is_cancel_requested:
@@ -315,9 +340,11 @@ class Fixture(Node):
         return self.drive(goal, samples, FollowPath)
 
     def tracking_pose(self):
+        """Return the controller observation used to confirm progress."""
         return self.pose(self.x)
 
     def drive(self, goal, samples, action):
+        """Follow successive positions while checking cancellation and a wall-clock deadline."""
         end = time.monotonic() + 10.0
         target = samples[-1]
         while time.monotonic() < end:
@@ -353,6 +380,7 @@ class Fixture(Node):
         return action.Result(error_msg="fixture drive timed out")
 
     def velocity(self, speed, manual=False):
+        """Publish a stamped speed on the selected manual or navigation topic."""
         cmd = TwistStamped()
         cmd.header.frame_id = "base_link"
         cmd.header.stamp = self.message_stamp()
@@ -360,17 +388,20 @@ class Fixture(Node):
         (self.manual_pub if manual else self.velocity_pub).publish(cmd)
 
     def send(self, command, request_id, argument=""):
+        """Submit one identified mission command and wait for its response."""
         request = MissionCommand.Request(command=command, request_id=request_id, argument=argument)
         future = self.command_client.call_async(request)
         until(future.done, command)
         return future.result()
 
     def start_manual_mowing(self, request_id):
+        """Wait for manual mowing authorization and return the accepted response."""
         # The deadman and sensor data are rechecked when the command is processed.
         # A previous allowed snapshot can race an ordinary freshness timeout.
         attempt = 0
 
         def request_when_ready():
+            """Retry with a fresh identifier when manual mowing becomes available."""
             nonlocal attempt
             if "StartManualMowing" not in self.state.allowed_commands:
                 return None
@@ -386,6 +417,7 @@ class Fixture(Node):
         return until(request_when_ready, "manual mowing confirmed by fresh interlocks", timeout=5)
 
     def await_state(self, predicate, description, timeout=15):
+        """Wait for a matching mission snapshot and report state details on timeout."""
         try:
             return until(lambda: predicate(state := self.state) and state, description, timeout)
         except AssertionError as error:
@@ -395,6 +427,7 @@ class Fixture(Node):
 
 
 def stop(process):
+    """Terminate the mission process and bound the wait for exit."""
     if process.poll() is not None:
         raise AssertionError(f"mission exited unexpectedly with status {process.returncode}")
     process.terminate()
@@ -403,6 +436,7 @@ def stop(process):
 
 @contextmanager
 def operator_doctor(fixture, directory):
+    """Expose live operator diagnostics against the fixture's private configuration."""
     config = directory / "mower_params.yaml"
     config.write_text("schema_version: 3\nhardware: {profile: simulation}\n")
     (directory / "map.json").write_text(fixture.get_map(None, GetMap.Response()).map_json)
@@ -413,6 +447,7 @@ def operator_doctor(fixture, directory):
                                  "-p", f"data_dir:={directory}"])
 
     def read_state(state, nav_ready, observation=None):
+        """Return diagnostic status only when it matches the expected mission observation."""
         status = json.loads(subprocess.check_output(doctor, timeout=5))
         mission = status["observations"].get("mission", {})
         if (status["state"] == state and status["mainboard_ready"] and mission.get("navigation_ready") is nav_ready
@@ -429,6 +464,7 @@ def operator_doctor(fixture, directory):
 
 
 def check_dock_diagnostics(fixture, directory):
+    """Compare the docked mission snapshot with the operator's readiness report."""
     with operator_doctor(fixture, directory) as read_state:
         blocked = until(lambda: read_state("Docked", False, "inactive_reply"),
                         "doctor reporting an inactive navigation reply while docked", timeout=6)
@@ -444,6 +480,7 @@ def check_dock_diagnostics(fixture, directory):
 
 
 def check_paused_diagnostics(fixture, directory):
+    """Check the operator diagnosis for a paused job."""
     with operator_doctor(fixture, directory) as read_state:
         assert fixture.send("StartNavigationTest", "navigation-interruption-test").accepted
         fixture.await_state(lambda value: value.state == "NavigationTest" and fixture.output.enable_drive,
@@ -476,12 +513,14 @@ def check_paused_diagnostics(fixture, directory):
 
 
 def navigation_readiness_scenario(fixture, executable, chart, directory):
+    """Distinguish missing, inactive and stale lifecycle responses during startup."""
     service_name = "/test_navigation/lifecycle/is_active"
     allow_reply = threading.Event()
     received_request = threading.Event()
     last_active_reply = 0.0
 
     def reply(_, response):
+        """Return the controlled lifecycle response and track the last active reply."""
         nonlocal last_active_reply
         received_request.set()
         if allow_reply.wait(timeout=8) and fixture.navigation_active:
@@ -490,6 +529,7 @@ def navigation_readiness_scenario(fixture, executable, chart, directory):
         return response
 
     def await_detail(phrase):
+        """Wait for the expected navigation readiness explanation in mission state."""
         return fixture.await_state(lambda value: value.state == "Docked" and not value.navigation_ready
                                    and phrase in value.detail and f"({service_name})" in value.detail,
                                    phrase, timeout=5)
@@ -533,6 +573,7 @@ def navigation_readiness_scenario(fixture, executable, chart, directory):
 
 
 def scenario(fixture, executable, chart, directory):
+    """Check mission commands, cut progress, stops and recovery across a restart."""
     checkpoint = str(directory / "job.checkpoint")
     command = [executable, "--ros-args", "-p", f"checkpoint_path:={checkpoint}", "-p", f"chart_path:={chart}",
                "-p", "publish_yasmin_viewer:=false", "-p", "dock_settle_seconds:=0.20", "-p", "enable_mower:=true",
@@ -793,6 +834,7 @@ def scenario(fixture, executable, chart, directory):
 
 
 def main():
+    """Run the ROS mission scenarios with separate checkpoints and fixture cleanup."""
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
     parser.add_argument("chart", type=Path)

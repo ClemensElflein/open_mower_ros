@@ -6,10 +6,8 @@ import (
 	"testing"
 )
 
-// TestRenderJobsRoundVoiceSettingsToTheKeyPrecision pins the fix for a real staleness bug:
-// Key() formats the voice settings with two decimals, so the request has to carry the same
-// precision - otherwise "stability: 0.504" changed the request while the fingerprint still
-// said 0.50 and the old render was kept as up to date.
+// TestRenderJobsRoundVoiceSettingsToTheKeyPrecision checks that request values and cache
+// keys share the same two-decimal precision.
 func TestRenderJobsRoundVoiceSettingsToTheKeyPrecision(t *testing.T) {
 	doc := "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n" +
@@ -42,8 +40,7 @@ func TestRenderJobsRoundVoiceSettingsToTheKeyPrecision(t *testing.T) {
 	}
 }
 
-// storeKeyDoc builds a minimal definition; only the parts that reach the render identity
-// are parameterised, because those are the ones the key has to follow.
+// storeKeyDoc builds a fixture with configurable render inputs and a shared recording.
 func storeKeyDoc(text, voice, bitrate string) string {
 	return "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n" +
 		"tts:\n" +
@@ -71,10 +68,8 @@ func storeKeyDoc(text, voice, bitrate string) string {
 		"      - {file: zz_ping.mp3}\n"
 }
 
-// TestStoreKeyIsDeterministic: the CI computes the key in one job and pushes under it in
-// another run, so the same definition must always give the same "<language>-<12 hex>" tag.
-// (A deliberate format change is harmless: old content tags miss once and the CI falls back
-// to the branch and base tags - so no golden value is pinned here.)
+// TestStoreKeyIsDeterministic checks that independent loads yield the same language-prefixed
+// registry tag with a twelve-digit hexadecimal suffix.
 func TestStoreKeyIsDeterministic(t *testing.T) {
 	cfg := loadFixture(t, storeKeyDoc("Ein Text", "abc123", "32k"))
 	first := cfg.StoreKey()
@@ -86,9 +81,7 @@ func TestStoreKeyIsDeterministic(t *testing.T) {
 	}
 }
 
-// TestStoreKeyCarriesTheLanguage: the tag names sounds/<language>.tgz, so the language has
-// to be part of the name - otherwise two definitions that differ only in language would
-// collide and restore the wrong files.
+// TestStoreKeyCarriesTheLanguage keeps language-specific archives distinct.
 func TestStoreKeyCarriesTheLanguage(t *testing.T) {
 	de := loadFixture(t, storeKeyDoc("Ein Text", "abc123", "32k")).StoreKey()
 	fr := loadFixture(t, strings.Replace(storeKeyDoc("Ein Text", "abc123", "32k"),
@@ -101,11 +94,8 @@ func TestStoreKeyCarriesTheLanguage(t *testing.T) {
 	}
 }
 
-// TestStoreKeyFollowsTheRenderRelevantFields is the contract behind the registry tags:
-// every field that changes the audio must change the key, so that a new stand is stored
-// under a new name and the old one stays reachable.
-// Every field that does NOT change the audio must leave it alone, so that an unrelated
-// edit does not fork the stand.
+// TestStoreKeyFollowsTheRenderRelevantFields checks that text, voice and bitrate changes
+// each produce a distinct registry tag.
 func TestStoreKeyFollowsTheRenderRelevantFields(t *testing.T) {
 	base := loadFixture(t, storeKeyDoc("Ein Text", "abc123", "32k")).StoreKey()
 
@@ -124,10 +114,8 @@ func TestStoreKeyFollowsTheRenderRelevantFields(t *testing.T) {
 	}
 }
 
-// TestStoreKeyIgnoresNonRenderFields: a field that does not reach the audio must not fork
-// the stand. Otherwise a volume or pick edit would create a new tag, force a full download
-// and make the old tag look like a different render - the key is meant to name what was
-// actually rendered, nothing else.
+// TestStoreKeyIgnoresNonRenderFields checks that playback volume and selection policy leave
+// the render cache reusable.
 func TestStoreKeyIgnoresNonRenderFields(t *testing.T) {
 	doc := storeKeyDoc("Ein Text", "abc123", "32k")
 	base := loadFixture(t, doc).StoreKey()
@@ -143,7 +131,7 @@ func TestStoreKeyIgnoresNonRenderFields(t *testing.T) {
 	}
 }
 
-// TestStoreKeyCountsVariants: adding a variant adds a file to the stand.
+// TestStoreKeyCountsVariants checks that adding a rendered file changes the tag.
 func TestStoreKeyCountsVariants(t *testing.T) {
 	one := loadFixture(t, "version: 1\nlanguage: de\nsound_path: /fixture/sounds\n"+
 		"tts:\n  engine: elevenlabs\n  bitrate: 32k\n  loudnorm: true\n"+
@@ -160,10 +148,8 @@ func TestStoreKeyCountsVariants(t *testing.T) {
 	}
 }
 
-// TestStoreKeyFollowsTheFileNames: the stand is a set of files, so the same texts under
-// different names are a different stand. Swapping two variants keeps every identity but
-// moves the texts to the other file - the key has to change, or the "exact" content tag
-// would hand back files whose sidecars all mismatch.
+// TestStoreKeyFollowsTheFileNames checks that reassigning speech to different filenames
+// changes the tag even when the set of texts is unchanged.
 func TestStoreKeyFollowsTheFileNames(t *testing.T) {
 	doc := storeKeyDoc("Ein Text", "abc123", "32k")
 	swapped := strings.Replace(doc,

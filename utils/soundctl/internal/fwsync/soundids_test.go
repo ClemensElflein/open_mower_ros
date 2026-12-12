@@ -6,6 +6,7 @@ import (
 	"testing"
 )
 
+// TestLoadSoundIDsFromSharedDefinition checks the shared names and persisted numeric IDs.
 func TestLoadSoundIDsFromSharedDefinition(t *testing.T) {
 	// Locate the shared definition relative to this package directory
 	// (utils/soundctl/internal/fwsync -> repo root -> services/).

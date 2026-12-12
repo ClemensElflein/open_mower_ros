@@ -34,14 +34,20 @@ using openmower::v1::CobsFrames;
 using openmower::v1::encode_packet;
 using namespace std::chrono_literals;
 
+/// Wall-clock interval between emulated serial device updates.
 constexpr auto step_period = 20ms;
+/// Maximum age of wheel and blade duty commands before substituting zero.
 constexpr auto command_timeout = 500ms;
+/// Plant latch mask mapped to the V1 mainboard emergency latch.
 constexpr uint16_t simulated_latch = 1u;
+/// Plant stop input mapped to the V1 board stop bit.
 constexpr uint16_t simulated_stop = 1u << 2;
+/// Plant heartbeat timeout that also triggers the board latch report.
 constexpr uint16_t simulated_timeout = 1u << 6;
 
 class Tty {
  public:
+  /// Create a raw pseudoterminal pair with a nonblocking firmware endpoint.
   Tty() {
     if (::openpty(&master_, &slave_, nullptr, nullptr, nullptr) < 0) fail("openpty");
     try {
@@ -62,22 +68,28 @@ class Tty {
     }
   }
 
+  /// Reserve both PTY descriptors for a single owner.
   Tty(const Tty&) = delete;
+  /// Prevent reassignment of the simulated device's descriptors.
   Tty& operator=(const Tty&) = delete;
+  /// Close both ends of the emulated UART.
   ~Tty() {
     close();
   }
 
+  /// Return the slave device path for the native bridge.
   const std::string& path() const {
     return path_;
   }
 
+  /// Borrow pending bridge bytes until the next nonblocking read.
   Bytes read() {
     const auto count = ::read(master_, input_.data(), input_.size());
     if (count < 0 && errno != EAGAIN && errno != EINTR) fail("read simulated serial device");
     return Bytes(input_).first(count > 0 ? static_cast<size_t>(count) : 0);
   }
 
+  /// Attempt one nonblocking transmission of a periodic device sample.
   void send(Bytes bytes) {
     // These are periodic snapshots. Discard a frame on PTY backpressure and
     // resynchronize on the next COBS delimiter or receiver frame.
@@ -86,10 +98,12 @@ class Tty {
   }
 
  private:
+  /// Report the failed PTY operation and its current errno.
   [[noreturn]] static void fail(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
   }
 
+  /// Release both descriptors during teardown or failed setup.
   void close() {
     ::close(master_);
     ::close(slave_);
@@ -101,6 +115,7 @@ class Tty {
   std::array<uint8_t, 4096> input_{};
 };
 
+/// Copy a size-checked frame into a packed device packet.
 template <typename Packet>
 Packet unpack(Bytes frame) {
   Packet packet{};
@@ -110,10 +125,12 @@ Packet unpack(Bytes frame) {
 
 class Board {
  public:
+  /// Return the mainboard UART path for the bridge configuration.
   const std::string& path() const {
     return tty_.path();
   }
 
+  /// Process heartbeats and echo configuration requests as board readback.
   void read(Plant& plant) {
     for (auto& frame : frames_.consume(tty_.read())) {
       if (frame.front() == PACKET_ID_LL_HEARTBEAT && frame.size() == sizeof(ll_heartbeat)) {
@@ -128,6 +145,7 @@ class Board {
     }
   }
 
+  /// Emit mainboard status and IMU frames once the bridge is connected.
   void report(const Observation& sample) {
     if (!connected_) return;
     ll_status status{};
@@ -159,10 +177,12 @@ class Board {
 
 class WheelEsc {
  public:
+  /// Return this wheel controller's emulated port.
   const std::string& path() const {
     return tty_.path();
   }
 
+  /// Accept finite, in-range duties from complete xESC 2040 control frames.
   void read(Clock::time_point now) {
     for (const auto& frame : frames_.consume(tty_.read())) {
       if (frame.front() != XESC2040_MSG_TYPE_CONTROL || frame.size() != sizeof(Xesc2040ControlPacket)) continue;
@@ -173,10 +193,12 @@ class WheelEsc {
     }
   }
 
+  /// Return the last wheel command or zero after its watchdog expires.
   double duty(Clock::time_point now) const {
     return now - seen_ <= command_timeout ? duty_ : 0;
   }
 
+  /// Integrate absolute wheel ticks and send measured direction in a separate status field.
   void report_wheel(const Observation& sample, Clock::time_point now, double velocity, double ticks_per_m, double dt) {
     if (seen_ == Clock::time_point{}) return;
     ticks_ += std::abs(velocity) * ticks_per_m * dt;
@@ -203,12 +225,15 @@ class WheelEsc {
 
 class BladeEsc {
  public:
+  /// Motor pole pairs used to convert simulated mechanical RPM to VESC electrical RPM.
   static constexpr int pole_pairs = 7;
 
+  /// Return the simulated mini blade controller port.
   const std::string& path() const {
     return tty_.path();
   }
 
+  /// Reassemble short VESC frames, handle queries and timestamp valid duty commands.
   void read(Clock::time_point now) {
     const auto input = tty_.read();
     pending_.insert(pending_.end(), input.begin(), input.end());
@@ -246,10 +271,12 @@ class BladeEsc {
     pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(cursor));
   }
 
+  /// Suppress blade duty after the serial command deadline.
   double duty(Clock::time_point now) const {
     return now - seen_ <= command_timeout ? duty_ : 0;
   }
 
+  /// Update motor temperature each step and return telemetry only on a values request.
   void report(const Observation& sample, Clock::time_point now, double dt) {
     const auto current = std::abs(sample.rpm) > 10 ? 1.0 : 0.0;
     temperature_ += (25.0 + 8.0 * std::abs(sample.rpm) / 3300.0 - temperature_) * dt / 15.0;
@@ -273,12 +300,14 @@ class BladeEsc {
   }
 
  private:
+  /// Compute the VESC payload CRC for requests and replies.
   static uint16_t checksum(Bytes body) {
     vesc_driver::VescFrame::CRC crc;
     crc.process_bytes(body.data(), body.size());
     return crc.checksum();
   }
 
+  /// Send a short VESC frame with a big-endian checksum and end marker.
   void reply(Bytes body) {
     std::vector<uint8_t> frame{vesc_driver::VescFrame::VESC_SOF_VAL_SMALL_FRAME, static_cast<uint8_t>(body.size())};
     frame.insert(frame.end(), body.begin(), body.end());
@@ -296,6 +325,7 @@ class BladeEsc {
   bool requested_values_{};
 };
 
+/// Wrap elapsed milliseconds into the receiver's GPS time-of-week field.
 constexpr int32_t receiver_time_of_week(std::chrono::milliseconds elapsed) {
   return static_cast<int32_t>((elapsed % std::chrono::weeks(1)).count());
 }
@@ -306,13 +336,16 @@ static_assert(receiver_time_of_week(std::chrono::weeks(1) + 1ms) == 1);
 
 class Receiver {
  public:
+  /// Project the geographic datum and select UBX or NMEA output.
   Receiver(double lat, double lon, bool nmea) : nmea_(nmea) {
     GeographicLib::UTMUPS::Forward(lat, lon, zone_, north_, east_, northing_);
   }
+  /// Return the emulated GPS receiver port.
   const std::string& path() const {
     return tty_.path();
   }
 
+  /// Drain input and emit a geographic position from simulated chassis motion at 10 Hz.
   void step(const Observation& sample, Clock::time_point now) {
     tty_.read();  // Corrections would arrive over this link on a real receiver.
     if (now < next_) return;
@@ -358,6 +391,7 @@ class Receiver {
   }
 
  private:
+  /// Format decimal degrees as NMEA degrees, fractional minutes and hemisphere.
   static std::string coordinate(double value, int degree_width, char positive, char negative) {
     // Round the complete coordinate so minutes carry into degrees at 60.0000000.
     constexpr int64_t resolution = 10'000'000;
@@ -370,6 +404,7 @@ class Receiver {
     return result.str();
   }
 
+  /// Frame an NMEA payload with its XOR checksum and CRLF terminator.
   static std::string sentence(const std::string& payload) {
     uint8_t checksum{};
     for (const char byte : payload) checksum ^= static_cast<uint8_t>(byte);
@@ -377,6 +412,7 @@ class Receiver {
     return '$' + payload + '*' + hex[checksum >> 4] + hex[checksum & 0x0f] + "\r\n";
   }
 
+  /// Send a GGA position and GST uncertainties sharing one UTC epoch.
   void report_nmea(double lat, double lon, bool fixed, Clock::time_point now) {
     using namespace std::chrono;
     const auto captured = utc_start_ + duration_cast<milliseconds>(now - start_);
@@ -407,6 +443,7 @@ class Receiver {
 
 class SerialFirmware {
  public:
+  /// Configure plant, receiver and wheel calibration and start the serial update timer.
   explicit SerialFirmware(rclcpp::Node& node)
       : node_(node),
         plant_(openmower::sim::plant_from_parameters(node)),
@@ -425,6 +462,7 @@ class SerialFirmware {
     timer_ = node_.create_wall_timer(step_period, [this] { step(); });
   }
 
+  /// Write native bridge settings for the PTYs and simulated controller calibration.
   void write_config(const std::filesystem::path& path) {
     const auto commissioned = node_.declare_parameter("commissioned", false);
     const auto blade = node_.declare_parameter("enable_blade", false);
@@ -446,6 +484,7 @@ class SerialFirmware {
   }
 
  private:
+  /// Append a wheel's xESC 2040 port, limits and Hall table.
   static void wheel_config(std::ostream& out, const char* name, const std::string& path) {
     out << name << ".port=" << path << '\n'
         << name << ".type=xesc_2040\n"
@@ -459,6 +498,7 @@ class SerialFirmware {
     for (unsigned index = 0; index < 8; ++index) out << name << ".hall_table_" << index << '=' << index << '\n';
   }
 
+  /// Decode serial demand, step the plant and report live sensors to the bridge.
   void step() {
     const auto now = Clock::now();
     const auto dt = std::min(std::chrono::duration<double>(now - last_step_).count(), 0.1);
@@ -497,6 +537,7 @@ class SerialFirmware {
 };
 }  // namespace
 
+/// Run the serial device emulator and write the configuration used to connect the V1 bridge.
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   const auto node = std::make_shared<rclcpp::Node>("v1_serial_firmware");

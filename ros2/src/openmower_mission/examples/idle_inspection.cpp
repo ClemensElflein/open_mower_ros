@@ -7,10 +7,12 @@ namespace openmower_mission {
 
 class IdleInspection final : public PassiveMissionState {
  public:
+  /// Register the example's single normal completion outcome.
   IdleInspection() : PassiveMissionState({"inspection_finished"}) {
   }
 
  protected:
+  /// Hold the mission idle for two seconds before completing inspection.
   std::optional<std::string> observe(std::chrono::steady_clock::duration elapsed) override {
     using namespace std::chrono_literals;
     if (elapsed < 2s) return std::nullopt;

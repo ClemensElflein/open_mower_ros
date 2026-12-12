@@ -23,7 +23,10 @@ from mission_ros_test import Fixture, until
 
 
 class Observer(Node):
+    """Compare the mission snapshot with the state shown in the YASMIN viewer."""
+
     def __init__(self):
+        """Observe the mission snapshot and viewer graph with simulated hardware."""
         super().__init__("mission_editor_test")
         self.emergency = False
         self.snapshot = None
@@ -38,6 +41,7 @@ class Observer(Node):
         self.create_timer(0.04, self.publish_hardware)
 
     def publish_hardware(self):
+        """Publish a fresh board status for the current editor scenario."""
         message = HardwareStatus(session_id="editor-fixture", online=True, emergency_known=True, drive_ready=True, blade_power_available=True,
                                  emergency_active=self.emergency, emergency_latched=self.emergency,
                                  emergency_reason="editor fixture")
@@ -45,12 +49,15 @@ class Observer(Node):
         self.hardware.publish(message)
 
     def on_snapshot(self, snapshot):
+        """Cache the latest mission state for comparison with the viewer."""
         self.snapshot = snapshot
 
     def on_viewer(self, viewer):
+        """Keep the latest YASMIN state hierarchy."""
         self.viewer = viewer
 
     def until(self, condition, description, timeout=8):
+        """Spin until the requested state appears or the check times out."""
         limit = time.monotonic() + timeout
         while time.monotonic() < limit:
             rclpy.spin_once(self, timeout_sec=0.05)
@@ -59,6 +66,7 @@ class Observer(Node):
         raise AssertionError(f"Timed out waiting for {description}. Mission={self.snapshot}, viewer={self.viewer}")
 
     def viewer_active(self, state_name):
+        """Match the root machine's current child to its displayed state name."""
         if not self.viewer or not self.viewer.states:
             return False
         root = self.viewer.states[0]
@@ -66,10 +74,12 @@ class Observer(Node):
 
 
 def args_for(executable, chart, checkpoint):
+    """Select the edited chart and an isolated job checkpoint."""
     return [executable, "--ros-args", "-p", f"chart_path:={chart}", "-p", f"checkpoint_path:={checkpoint}"]
 
 
 def run_valid(executable, chart, directory):
+    """Check that the mission and viewer agree on the edited state."""
     rclpy.init()
     fixture = Observer()
     proc = subprocess.Popen(args_for(executable, chart, directory / "demo.checkpoint"))
@@ -94,6 +104,7 @@ def run_valid(executable, chart, directory):
 
 
 def run_interrupted(executable, chart, directory):
+    """Check command rejection and emergency handling during a passive state."""
     rclpy.init()
     fixture = Observer()
     proc = subprocess.Popen(args_for(executable, chart, directory / "trip.checkpoint"))
@@ -119,6 +130,7 @@ def run_interrupted(executable, chart, directory):
 
 @contextmanager
 def plant_mission(executable, chart, path, *settings):
+    """Run the edited chart with a live plant and clean up its ROS resources."""
     rclpy.init()
     fixture = Fixture()
     executor = MultiThreadedExecutor(num_threads=4)
@@ -153,10 +165,12 @@ def plant_mission(executable, chart, path, *settings):
 
 
 def output_counts(fixture):
+    """Snapshot drive and blade permit counts before a guarded transition."""
     return fixture.enabled_drive_count, fixture.enabled_blade_count
 
 
 def assert_held(fixture, counts):
+    """Detect even a brief enable command while the mission must remain stopped."""
     for _ in range(35):
         fixture.velocity(0.35)
         time.sleep(0.02)
@@ -165,6 +179,7 @@ def assert_held(fixture, counts):
 
 
 def acknowledge_replacement(fixture, name, counts):
+    """Require an explicit acknowledgement before accepting a new dock command."""
     rejected = fixture.send("Dock", f"{name}-before-ack")
     assert not rejected.accepted and rejected.reason_code == "EMERGENCY_ACKNOWLEDGEMENT_REQUIRED", rejected
     fixture.await_state(lambda value: "AcknowledgeEmergency" in value.allowed_commands, "fresh replacement evidence")
@@ -174,6 +189,7 @@ def acknowledge_replacement(fixture, name, counts):
 
 
 def run_guarded_return(executable, chart, directory):
+    """Exercise the edited return path with active motion guards."""
     with plant_mission(executable, chart, directory / "return.checkpoint") as fixture:
         assert fixture.send("StartMowing", "return-job").accepted
         fixture.await_state(lambda value: value.state == "InspectIdle" and not fixture.output.enable_drive,
@@ -212,6 +228,7 @@ def run_guarded_return(executable, chart, directory):
 
 
 def run_automatic_replacement(executable, chart, directory):
+    """Check the automatic return path across a hardware session change."""
     with plant_mission(executable, chart, directory / "automatic.checkpoint",
                        "-p", "mode:=auto", "-p", "charge_ready_seconds:=0.30") as fixture:
         fixture.battery_full = False
@@ -227,6 +244,7 @@ def run_automatic_replacement(executable, chart, directory):
 
 
 def run_redock_replacement(executable, chart, directory):
+    """Check redocking when hardware status changes or expires."""
     with plant_mission(executable, chart, directory / "redock.checkpoint",
                        "-p", "docking_redock:=true") as fixture:
         assert fixture.send("Dock", "qualify-redock").accepted
@@ -244,6 +262,7 @@ def run_redock_replacement(executable, chart, directory):
 
 
 def run_redock_with_retained_job(executable, chart, directory):
+    """Verify that redocking preserves the pending mowing job."""
     with plant_mission(executable, chart, directory / "redock-retained-job.checkpoint",
                        "-p", "docking_redock:=true", "-p", "mode:=manual") as fixture:
         assert fixture.send("StartMowing", "start-redock-job").accepted
@@ -292,6 +311,7 @@ def run_redock_with_retained_job(executable, chart, directory):
 
 
 def main():
+    """Run the edited chart through viewer, interruption and return checks."""
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
     parser.add_argument("chart", type=Path)

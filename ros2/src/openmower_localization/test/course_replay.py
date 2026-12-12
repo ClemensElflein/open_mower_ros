@@ -16,6 +16,7 @@ from sensor_msgs.msg import Imu, NavSatFix, NavSatStatus
 
 
 def main():
+    """Check heading recovery from GNSS course and time-aligned wheel motion."""
     rclpy.init()
     node = rclpy.create_node("course_replay", namespace="/course_replay")
     fix_pub = node.create_publisher(NavSatFix, "hardware/fix", qos_profile_sensor_data)
@@ -37,6 +38,7 @@ def main():
     )
 
     def publish_motion(now, wheel_speed, gyro_rate=0., wheel_delay=0.):
+        """Publish independent wheel and gyro samples with the requested timing offset."""
         wheel = TwistStamped()
         wheel.header.stamp = (now - Duration(seconds=wheel_delay)).to_msg()
         wheel.twist.linear.x = wheel_speed
@@ -48,6 +50,7 @@ def main():
         imu_pub.publish(imu)
 
     def fix_message(stamp, rtk=True):
+        """Build a timestamped receiver fix with selectable RTK status."""
         fix = NavSatFix()
         fix.header.stamp = stamp
         fix.header.frame_id = "gps"
@@ -58,6 +61,7 @@ def main():
         return fix
 
     def publish_course(stamp, course_rad=0., speed_mps=0.12):
+        """Pair the course and speed with a fix from the same receiver epoch."""
         fix = fix_message(stamp)
         fix_pub.publish(fix)
         course_pub.publish(GnssCourse(
@@ -65,12 +69,14 @@ def main():
         ))
 
     def spin_for(duration):
+        """Process estimator output for the given number of seconds."""
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=0.005)
 
     def emit(duration, wheel_speed, gyro_rate=0., variance=0.005, reported_speed=None,
              rtk=True, paired=True, wheel_delay=0., course_first=False, course_stamp=None):
+        """Stream motion and optional course data while monitoring the estimator process."""
         deadline = time.monotonic() + duration
         yaw = 0.55
         while time.monotonic() < deadline:

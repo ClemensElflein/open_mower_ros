@@ -17,12 +17,15 @@ from openmower_bringup.configuration import (
 )
 from openmower_bringup.runtime import runtime
 
+#: Bringup package root, independent of the test working directory.
 PACKAGE = Path(__file__).resolve().parents[1]
+#: Directory of installation templates used by the configuration CLI.
 CONFIG = PACKAGE / "config"
 
 
 @pytest.mark.parametrize("profile", ["v1", "v2"])
 def test_init_uses_uncommissioned_installation_template(tmp_path, monkeypatch, profile):
+    """Check private file permissions and prevent replacement of an existing installation."""
     import sys
     from types import SimpleNamespace
 
@@ -51,6 +54,7 @@ def test_init_uses_uncommissioned_installation_template(tmp_path, monkeypatch, p
 
 @pytest.mark.parametrize("profile", ["v1", "v2"])
 def test_hardware_uses_host_broker(profile, tmp_path):
+    """Verify that each hardware profile forwards the host broker address and port."""
     cfg = read_yaml(CONFIG / f"hardware-{profile}.yaml")
     cfg["nodes"]["gateway"].update(mqtt_host="host-broker", mqtt_port=1884)
     gateway = runtime(cfg, tmp_path)["gateway"]
@@ -58,6 +62,7 @@ def test_hardware_uses_host_broker(profile, tmp_path):
 
 
 def test_config_revision_compare_and_swap(tmp_path):
+    """Reject stale revisions and return the digest of the bytes written."""
     cfg = read_yaml(CONFIG / "hardware-v2.yaml")
     dst = tmp_path / "config/mower_params.yaml"
     old_hash = write_config(dst, cfg)
@@ -70,6 +75,7 @@ def test_config_revision_compare_and_swap(tmp_path):
 
 
 def test_v2_hardware_template_requires_measured_commissioning_values(tmp_path):
+    """Require drive and power calibration before the V2 profile can run."""
     cfg = read_yaml(CONFIG / "hardware-v2.yaml")
     cfg["hardware"]["commissioned"] = True
     with pytest.raises(ConfigError, match=r"hardware\.footprint"):
@@ -96,6 +102,7 @@ def test_v2_hardware_template_requires_measured_commissioning_values(tmp_path):
 
 
 def test_invalid_and_duplicate_config_rejected_without_leaking(tmp_path):
+    """Reject duplicate keys and unsupported schemas without printing private values."""
     duplicate = tmp_path / "bad.yaml"
     duplicate.write_text("mqtt: SECRET\nmqtt: OTHER\n")
     with pytest.raises(ConfigError, match="duplicate") as error:
@@ -107,6 +114,7 @@ def test_invalid_and_duplicate_config_rejected_without_leaking(tmp_path):
 
 
 def test_mission_holds_cannot_silently_disappear(tmp_path):
+    """Preserve configured mission holds when building node parameters."""
     cfg = read_yaml(CONFIG / "hardware-v2.yaml")
     holds = {"manual_pause_mowing": True, "rain_mode": 3}
     cfg["parameters"] = {"mower_logic": holds}
@@ -118,6 +126,7 @@ def test_mission_holds_cannot_silently_disappear(tmp_path):
 
 
 def test_v2_input_layouts_are_explicit_and_use_native_commands(tmp_path, monkeypatch):
+    """Validate the selected panel layout and the commands in a custom profile."""
     import sys
     from types import SimpleNamespace
 
@@ -156,6 +165,7 @@ def test_v2_input_layouts_are_explicit_and_use_native_commands(tmp_path, monkeyp
 
 
 def test_private_backup_restores_both_trees_without_replacing_live_data(tmp_path):
+    """Check that restore uses a new destination and rejects unsafe archive entries."""
     config, data = tmp_path / "config", tmp_path / "data"
     config.mkdir()
     data.mkdir()
@@ -177,6 +187,7 @@ def test_private_backup_restores_both_trees_without_replacing_live_data(tmp_path
 
 
 def test_runtime_keeps_current_trip_and_privacy_through_restore(tmp_path, monkeypatch):
+    """Keep the physical emergency latch and local consent rules across a restore."""
     cfg_dir = tmp_path / "config"
     data = tmp_path / "data"
     data.mkdir()
@@ -210,6 +221,7 @@ def test_runtime_keeps_current_trip_and_privacy_through_restore(tmp_path, monkey
 
 
 def test_v1_bridge_renders_native_serial_and_gps_configuration(tmp_path):
+    """Check the serial device and receiver endpoint passed to the V1 bridge."""
     cfg = read_yaml(CONFIG / "hardware-v1.yaml")
     services = cfg["firmware"]["services"]
     services["diff_drive"].update(wheel_distance_m=0.325, ticks_per_m=1600)
@@ -236,6 +248,7 @@ def test_v1_bridge_renders_native_serial_and_gps_configuration(tmp_path):
 
 
 def test_native_gamepad_selection(tmp_path):
+    """Restrict the joystick device to the supported input paths."""
     cfg = read_yaml(CONFIG / "hardware-v2.yaml")
     assert runtime(cfg, tmp_path / "data")["teleop"]["gamepad_profile"] == ""
     cfg["hardware"]["gamepad"] = {"profile": "steam_touch", "device": "/dev/input/js1"}
@@ -249,6 +262,7 @@ def test_native_gamepad_selection(tmp_path):
 
 @pytest.mark.parametrize(("protocol", "nmea"), [("UBX", False), ("nmea", True), ("invalid", None)])
 def test_gnss_protocol_selection(tmp_path, protocol, nmea):
+    """Check receiver protocol selection and reject unsupported values."""
     cfg = read_yaml(CONFIG / "simulation.yaml")
     cfg["firmware"]["services"]["gps"]["protocol"] = protocol
     if nmea is None:
@@ -259,6 +273,7 @@ def test_gnss_protocol_selection(tmp_path, protocol, nmea):
 
 
 def test_simulation_initial_pose_reaches_runtime_as_doubles(tmp_path):
+    """Normalize all three components of the simulator pose to floating point."""
     cfg = read_yaml(CONFIG / "simulation.yaml")
     assert "initial_pose" not in runtime(cfg, tmp_path)["simulation"]
     cfg["nodes"]["simulation"] = {"initial_pose": [2, -3.25, 0]}
@@ -269,6 +284,7 @@ def test_simulation_initial_pose_reaches_runtime_as_doubles(tmp_path):
 
 @pytest.mark.parametrize("pose", [None, [1, 2], [1, 2, 3, 4], [True, 2, 3], [1, "2", 3], [1, 2, float("inf")]])
 def test_invalid_simulation_initial_pose_is_rejected(pose):
+    """Reject malformed starting poses before launch."""
     cfg = read_yaml(CONFIG / "simulation.yaml")
     cfg["nodes"]["simulation"] = {"initial_pose": pose}
     with pytest.raises(ConfigError, match=r"nodes\.simulation\.initial_pose"):
@@ -276,6 +292,7 @@ def test_invalid_simulation_initial_pose_is_rejected(pose):
 
 
 def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
+    """Check the local reference origin and V2 charger voltage limits."""
     cfg = read_yaml(CONFIG / "simulation.yaml")
     services = cfg["firmware"]["services"]
     services["gps"].update(datum_lat=-34.15, datum_long=151.10, datum_height=23.5)
@@ -296,6 +313,7 @@ def test_local_rover_datum_and_original_v2_power_settings(tmp_path):
 
 @pytest.mark.parametrize("measured", [False, True])
 def test_v1_temperature_capability_matches_native_bridge(tmp_path, measured):
+    """Require consistent temperature capability flags for the V1 motor controller."""
     cfg = read_yaml(CONFIG / "hardware-v1.yaml")
     cfg["hardware"]["enable_blade"] = True
     cfg["hardware"]["bridge"].update({"board_port": "/dev/board", "left.port": "/dev/left", "right.port": "/dev/right"})

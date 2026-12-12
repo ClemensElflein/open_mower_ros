@@ -8,6 +8,7 @@
 
 #include "fields2cover/swath_generator/brute_force.h"
 
+/// Read swath settings and WKT cells from stdin and write bounded, vertex-counted XY paths.
 int main() {
   try {
     double angle, spacing;

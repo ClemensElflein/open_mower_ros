@@ -16,6 +16,7 @@ from sensor_msgs.msg import Imu, NavSatFix, NavSatStatus
 
 
 def main():
+    """Test frame, uncertainty and freshness checks for absolute heading."""
     rclpy.init()
     node = rclpy.create_node("heading_replay", namespace="/heading_replay")
     fix_pub = node.create_publisher(NavSatFix, "hardware/fix", qos_profile_sensor_data)
@@ -35,6 +36,7 @@ def main():
     )
 
     def emit(seconds, *, fixed=True, frame="map", variance=0.0009, lag=0.0, heading_first=False, wheel_yaw=0.0):
+        """Return only the status samples observed during this input interval."""
         start = len(status)
         stop = time.monotonic() + seconds
         while time.monotonic() < stop:

@@ -24,10 +24,12 @@ from std_srvs.srv import SetBool
 
 
 def child(stack, command, path):
+    """Start a logged subprocess and register its cleanup with the exit stack."""
     with path.open("w") as log:
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
     def stop():
+        """Stop the child and bound the wait for shutdown."""
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGINT)
             try:
@@ -41,10 +43,12 @@ def child(stack, command, path):
 
 
 def args(parameters):
+    """Convert a parameter mapping to ROS command-line overrides."""
     return ["--ros-args"] + [part for key, value in parameters.items() for part in ("-p", f"{key}:={value}")]
 
 
 def caster_line(listening, received, release):
+    """Capture the rover GGA sentence before sending test corrections."""
     with listening.accept()[0] as connection:
         connection.settimeout(20)
         request = b""
@@ -68,12 +72,14 @@ def caster_line(listening, received, release):
 
 
 def position(sentence):
+    """Verify the GGA checksum and return latitude, longitude and altitude."""
     assert sentence.startswith("$GPGGA,")
     body, checksum = sentence[1:].split("*")
     assert functools.reduce(operator.xor, body.encode("ascii"), 0) == int(checksum, 16)
     fields = body.split(",")
 
     def coordinate(formatted, direction, width):
+        """Convert NMEA degrees and minutes to signed decimal degrees."""
         value = int(formatted[:width]) + float(formatted[width:]) / 60
         return -value if direction in ("S", "W") else value
 
@@ -81,6 +87,7 @@ def position(sentence):
 
 
 def wait(predicate, node, proc, path, seconds=17):
+    """Spin until the condition holds, the process exits or the deadline expires."""
     until = time.monotonic() + seconds
     while not predicate() and time.monotonic() < until:
         assert proc.poll() is None, f"Firmware test process exited. Logs in {path}"
@@ -89,6 +96,7 @@ def wait(predicate, node, proc, path, seconds=17):
 
 
 def test_v2(profile, wire, comms, ntrip, reference, path):
+    """Check V2 telemetry, GNSS coordinates and loss of valid sensor data."""
     absolute = profile in ("absolute", "nmea_absolute")
     nmea = profile.startswith("nmea_")
     with contextlib.ExitStack() as stack:
@@ -141,6 +149,7 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
                    telemetry[-1].right_esc.status_valid and telemetry[-1].charger.available)
 
         def toggle(name, enabled):
+            """Set a simulator fault switch and require a successful reply."""
             client = node.create_client(SetBool, "simulation/" + name)
             assert client.wait_for_service(timeout_sec=5)
             response = client.call_async(SetBool.Request(data=enabled))
@@ -220,6 +229,7 @@ def test_v2(profile, wire, comms, ntrip, reference, path):
 
 
 def test_v1(serial, bridge, comms, path):
+    """Check which sensor values the serial bridge can report as measured."""
     with contextlib.ExitStack() as stack:
         node = rclpy.create_node("v1_telemetry_observer")
         stack.callback(node.destroy_node)
@@ -253,6 +263,7 @@ def test_v1(serial, bridge, comms, path):
 
 
 def main():
+    """Run the simulated wire profiles and keep separate logs for each case."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wire")
     parser.add_argument("--comms")

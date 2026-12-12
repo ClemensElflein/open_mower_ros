@@ -8,8 +8,10 @@
 namespace openmower_mission {
 namespace {
 
+/// Conversion factor for coverage angles supplied in degrees.
 constexpr double radians_per_degree = std::numbers::pi / 180.0;
 
+/// Accept only finite floating-point parameters within inclusive bounds.
 bool bounded_double(const rclcpp::Parameter& value, double minimum, double maximum) {
   if (value.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) return false;
   const auto number = value.as_double();

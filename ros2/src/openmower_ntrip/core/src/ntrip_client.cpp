@@ -19,8 +19,11 @@ namespace ros_ntrip_client
 {
 namespace
 {
+/// Initial parsing capacity in bytes, matching the RTCM framer's buffer limit.
 constexpr std::size_t kMaxRtcmBufferSize = 10240U;
+/// Read result for an elapsed socket timeout while waiting for RTCM data.
 constexpr ssize_t kReadTimeoutResult = -2;
+/// Maximum queued frame and status callbacks before producers wait for space.
 constexpr std::size_t kMaxCallbackQueueSize = 256U;
 }  // namespace
 

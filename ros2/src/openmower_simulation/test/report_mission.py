@@ -25,24 +25,36 @@ from openmower_interfaces.msg import HardwareStatus, MissionState
 from openmower_map.storage import revision_of
 
 
+#: Measured chassis motion in the simulation world.
 ODOM = "/simulation/observed_odom"
+#: Source of blade speed, validity and hardware session data.
 HARDWARE = "/hardware/status"
+#: Periodic mission snapshots used to interpret observations.
 STATE = "/mission/state"
+#: Ordered mission events that define the authorized outing.
 TRANSITIONS = "/mission/transitions"
+#: Accepted path data published by the mission.
 PLAN = "/mission/active_plan"
+#: Message types needed to deserialize the report's MCAP records.
 TOPICS = {ODOM: Odometry, HARDWARE: HardwareStatus, STATE: MissionState, TRANSITIONS: MissionState, PLAN: String}
+#: Maximum blade feedback age in nanoseconds for a pose sample.
 MAX_STATUS_AGE_NS = 500_000_000
+#: Report label for a verified, limited number of cutting passes.
 BOUNDED_OUTCOME = "Bounded cutting verified"
+#: Minimum measured overlap with each planned pass.
 MINIMUM_PASS_OVERLAP_PERCENT = 75.0
+#: Required combined overlap across all credited swaths.
 MINIMUM_CREDITED_OVERLAP_PERCENT = 90.0
 
 
 def stamp_ns(message):
+    """Read the observation time from a ROS header in nanoseconds."""
     stamp = message.header.stamp
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 def read_mcap(path, messages, notes):
+    """Decode selected records from one MCAP file and note unreadable messages."""
     reader = SequentialReader()
     reader.open(StorageOptions(uri=str(path), storage_id="mcap"), ConverterOptions("", ""))
     reader.set_filter(StorageFilter(topics=list(TOPICS)))
@@ -59,6 +71,7 @@ def read_mcap(path, messages, notes):
 
 
 def read_trace(bag, notes):
+    """Collect the observation streams from all available parts of a mission bag."""
     messages = {topic: [] for topic in TOPICS}
     if (bag / "metadata.yaml").is_file():
         try:
@@ -82,6 +95,7 @@ def read_trace(bag, notes):
 
 
 def load_mapping(path, load, notes):
+    """Read a structured document and record missing or invalid input in the report."""
     try:
         data = load(path.read_text())
         if isinstance(data, dict):
@@ -93,21 +107,25 @@ def load_mapping(path, load, notes):
 
 
 def positive(value):
+    """Accept only finite, strictly positive numbers and exclude booleans."""
     return value if type(value) in (float, int) and math.isfinite(value) and value > 0 else None
 
 
 def configured_dimensions(config):
+    """Read cutting width and the speed threshold for confirmed cutting."""
     mission = config.get("nodes", {}).get("mission", {})
     return positive(mission.get("cut_width")), positive(mission.get("blade_confirmed_rpm"))
 
 
 def valid_bounds(bounds):
+    """Validate the coordinate limits for a rectangular report view."""
     return (isinstance(bounds, list) and len(bounds) == 4
             and all(type(value) in (float, int) and math.isfinite(value) for value in bounds)
             and bounds[0] < bounds[2] and bounds[1] < bounds[3])
 
 
 def saved_view(work, notes):
+    """Load optional plot bounds from the recorded run."""
     path = work / "coverage-view.json"
     if path.is_file():
         try:
@@ -121,6 +139,7 @@ def saved_view(work, notes):
 
 
 def saved_target(work, notes):
+    """Load the independent target geometry and its coverage requirement."""
     path = work / "coverage-target.json"
     if path.is_file():
         try:
@@ -139,11 +158,14 @@ def saved_target(work, notes):
 
 
 def job_of(state):
+    """Identify the job even when only the outing retains its ID."""
     return state.job_id or state.outing_job_id
 
 
 @dataclass(frozen=True)
 class MissionWindow:
+    """Recorded job boundaries in nanoseconds. Missing evidence leaves the corresponding value unset."""
+
     job_id: str | None = None
     start: int | None = None
     authorized_start: int | None = None
@@ -153,6 +175,7 @@ class MissionWindow:
 
 
 def mission_window(snapshots, transitions, notes):
+    """Find the authorized job interval from transitions and supporting snapshots."""
     revisions = {}
     for message in sorted(snapshots, key=stamp_ns):
         revisions.setdefault((message.session_id, message.revision), message)
@@ -210,6 +233,7 @@ def mission_window(snapshots, transitions, notes):
 
 
 def accepted_plan(records, job_id, notes):
+    """Collect accepted segments for this job without duplicating repeated plans."""
     plans = {}
     for message in records:
         try:
@@ -325,6 +349,7 @@ def bounded_end(scope, window, plan, messages, field):
 
 
 def bounded_coverage(credits, samples, field, tool_width):
+    """Score measured swaths against each credited pass and their combined area."""
     lawn = field_geometry(field).lawn
     per_pass, all_planned, all_measured = [], [], []
     for index, start, end, planned in credits:
@@ -347,6 +372,7 @@ def bounded_coverage(credits, samples, field, tool_width):
 
 
 def blade_status(message, threshold):
+    """Return the cutting state and whether the speed observation is usable."""
     rpm = abs(message.blade_rpm)
     if not (message.online and message.blade_feedback_valid and math.isfinite(rpm)):
         return None, False
@@ -356,6 +382,7 @@ def blade_status(message, threshold):
 
 
 def measured_poses(messages, window, threshold):
+    """Match chassis samples to fresh hardware evidence within the outing."""
     mission = sorted(messages[STATE] + messages[TRANSITIONS], key=stamp_ns)
     mission_times = [stamp_ns(message) for message in mission]
     hardware = sorted((m for m in messages[HARDWARE] if stamp_ns(m) > 0), key=stamp_ns)
@@ -526,6 +553,7 @@ def write_mission_report(work, *, scenario, outcome, target=None, output_dir=Non
 
 
 def main():
+    """Rebuild a mission report from the saved trace and configuration."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", metavar="MISSION_DIR", type=Path)
     parser.add_argument("--output-dir", type=Path, help="Write the report outside the retained mission directory")

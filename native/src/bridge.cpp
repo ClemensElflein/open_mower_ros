@@ -24,16 +24,19 @@
 #include "v1_esc_service.hpp"
 
 namespace openmower::v1 {
+/// Bind the transport to the hardware and its configured client before starting any services.
 void configure_peer(Hardware& hardware);
 namespace {
 using namespace xbot;
 using service::ServiceSchedule;
 using datatypes::RpcStatus;
 
+/// Check that a sample has been recorded and its age is below the service limit.
 bool fresh(Clock::time_point stamp, Clock::duration limit) {
   return stamp != Clock::time_point{} && Clock::now() - stamp < limit;
 }
 
+/// Map sample age, faults and duty to the drive or mower service status.
 template <class Status>
 Status esc_status(const EscSample& sample, Clock::duration timeout) {
   if (!fresh(sample.time, timeout)) return Status::DISCONNECTED;
@@ -43,30 +46,39 @@ Status esc_status(const EscSample& sample, Clock::duration timeout) {
 
 class Meta final : public MetaServiceBase {
  public:
+  /// Serve bridge identity and the configured robot variant.
   explicit Meta(Hardware& hardware) : MetaServiceBase(service_ids::META), hardware_(hardware) {}
 
  private:
+  /// Complete a metadata RPC with the exact bytes of a string.
   void respond(uint16_t id, std::string_view text) {
     SendRpcResponse(id, RpcStatus::SUCCESS, text.data(), text.size());
   }
+  /// Report the bridge version as the firmware identifier.
   void RPCGetFirmwareVersion(uint16_t id, char*, uint16_t*) override { respond(id, "openmower-v1-bridge/1.0.0"); }
+  /// Return the V1 protocol major as a binary integer.
   void RPCGetMajorVersion(uint16_t id) override {
     constexpr uint16_t version = 1;
     SendRpcResponse(id, RpcStatus::SUCCESS, &version, sizeof(version));
   }
+  /// Report the robot variant selected by the bridge configuration.
   void RPCGetRobotVariant(uint16_t id, char*, uint16_t*) override { respond(id, hardware_.config().robot_variant); }
   Hardware& hardware_;
 };
 
 class Emergency final : public EmergencyServiceBase {
  public:
+  /// Connect the emergency service to the mainboard and command heartbeat.
   explicit Emergency(Hardware& hw) : EmergencyServiceBase(service_ids::EMERGENCY), hw_(hw) {}
 
  private:
+  /// Discard queued motion when the emergency service stops.
   void OnStop() override { hw_.invalidate(); }
+  /// Accept a two-word heartbeat carrying emergency additions and the latch release request.
   void OnHighLevelEmergencyChanged(const uint16_t* data, uint32_t length) override {
     if (length == 2) hw_.heartbeat(data[0], (data[1] & EmergencyReason::LATCH) != 0);
   }
+  /// Publish changes to board, heartbeat and high-level emergency reasons.
   void sample() {
     const auto s = hw_.snapshot();
     uint16_t reason = s.emergency_add;
@@ -102,18 +114,23 @@ class Emergency final : public EmergencyServiceBase {
 
 class Drive final : public DiffDriveServiceBase {
  public:
+  /// Expose the two wheel controllers through the differential drive service.
   explicit Drive(Hardware& hw) : DiffDriveServiceBase(service_ids::DIFF_DRIVE), hw_(hw) {}
 
  private:
+  /// Require the client and bridge to agree on wheel spacing and encoder scale.
   bool OnStart() override {
     const auto& c = hw_.config();
     return std::abs(WheelTicksPerMeter.value - c.wheel_ticks_per_m) < 1e-6 &&
         std::abs(WheelDistance.value - c.wheel_distance_m) < 1e-6;
   }
+  /// Invalidate all targets on loss of the drive service.
   void OnStop() override { hw_.invalidate(); }
+  /// Extract forward speed and yaw rate from a six-component twist.
   void OnControlTwistChanged(const double* data, uint32_t length) override {
     if (length == 6) hw_.drive(data[0], data[5]);
   }
+  /// Publish each wheel independently and pair measured twist with its encoder counts.
   void sample() {
     const auto s = hw_.snapshot();
     const auto timeout = hw_.config().esc_timeout;
@@ -148,9 +165,11 @@ class Drive final : public DiffDriveServiceBase {
 
 class EscTelemetry final : public V1EscServiceBase {
  public:
+  /// Expose V1 controller measurements outside the shared drive and mower services.
   explicit EscTelemetry(Hardware& hw) : V1EscServiceBase(esc_service_id), hw_(hw) {}
 
  private:
+  /// Send one transaction per fresh controller sample, omitting unavailable measurements.
   void sample() {
     const auto snapshot = hw_.snapshot();
     const std::array controllers{snapshot.left, snapshot.right, snapshot.blade};
@@ -175,11 +194,15 @@ class EscTelemetry final : public V1EscServiceBase {
 
 class Mower final : public MowerServiceBase {
  public:
+  /// Attach the mower service to the blade controller and rain sensor.
   explicit Mower(Hardware& hw) : MowerServiceBase(service_ids::MOWER), hw_(hw) {}
 
  private:
+  /// Discard drive and blade targets when the mower service stops.
   void OnStop() override { hw_.invalidate(); }
+  /// Pass signed blade demand to the hardware readiness checks.
   void OnMowerSpeedChanged(const float& speed) override { hw_.blade(speed); }
+  /// Report blade status transitions, measured RPM when available and new rain readings.
   void sample() {
     const auto s = hw_.snapshot();
     const auto status = esc_status<MowerEscStatus>(s.blade, hw_.config().esc_timeout);
@@ -212,9 +235,11 @@ class Mower final : public MowerServiceBase {
 
 class Power final : public PowerServiceBase {
  public:
+  /// Expose mainboard battery and charging measurements.
   explicit Power(Hardware& hw) : PowerServiceBase(service_ids::POWER), hw_(hw) {}
 
  private:
+  /// Publish each fresh power sample once, converting valid percentages to fractions.
   void sample() {
     const auto s = hw_.snapshot();
     if (s.board_time == last_ || !s.board_ready || !fresh(s.board_time, hw_.config().board_timeout)) return;
@@ -234,9 +259,11 @@ class Power final : public PowerServiceBase {
 
 class Imu final : public ImuServiceBase {
  public:
+  /// Connect the mainboard inertial sensor to the IMU service.
   explicit Imu(Hardware& hw) : ImuServiceBase(service_ids::IMU), hw_(hw) {}
 
  private:
+  /// Publish fresh XYZ triples in acceleration, angular velocity and magnetic field order.
   void sample() {
     const auto s = hw_.snapshot();
     if (s.imu_time == last_ || !fresh(s.imu_time, hw_.config().board_timeout)) return;
@@ -253,14 +280,18 @@ class Imu final : public ImuServiceBase {
 
 class Panel final : public HighLevelServiceBase {
  public:
+  /// Connect the board display and button queue to the high-level service.
   explicit Panel(Hardware& hw) : HighLevelServiceBase(service_ids::HIGH_LEVEL), hw_(hw) {}
 
  private:
+  /// Remember the mode for subsequent GPS quality updates and queue a display refresh.
   void OnStateIDChanged(const HighLevelStatus& value) override {
     mode_ = static_cast<uint8_t>(value);
     hw_.panel(mode_, std::nullopt);
   }
+  /// Refresh the displayed GPS quality while retaining the current mode.
   void OnGpsQualityChanged(const float& quality) override { hw_.panel(mode_, quality); }
+  /// Drain the event queue and translate fresh button gestures into V1 action names.
   void sample() {
     const auto s = hw_.snapshot();
     const auto events = hw_.take_panel_events();
@@ -285,14 +316,17 @@ class Panel final : public HighLevelServiceBase {
 
 class Gps final : public GpsServiceBase {
  public:
+  /// Configure the optional serial or TCP receiver used by the GPS service.
   explicit Gps(Hardware& hardware)
       : GpsServiceBase(service_ids::GPS), hardware_(hardware),
         receiver_(hardware.config().gps_port, hardware.config().gps_baudrate, true) {}
 
  private:
+  /// Forward a nonempty RTCM chunk within the service's 255-byte limit.
   void OnRTCMChanged(const uint8_t* bytes, uint32_t length) override {
     if (length && length <= 255) receiver_.write({bytes, length});
   }
+  /// Maintain the receiver connection, send optional wheel aiding and publish recent fixes.
   void sample() {
     if (!receiver_.connect(Clock::now())) return;
     const auto now = Clock::now();
@@ -315,8 +349,8 @@ class Gps final : public GpsServiceBase {
     }
     const auto bytes = receiver_.read();
     if (auto fix = decoder_.consume(bytes, Clock::now()); fix && fresh(fix->captured, 800ms)) {
-      // Encode the capture epoch in the existing xbot transaction timestamp.
-      // Claims and heartbeats still carry this same daemon's current time.
+      // Fixes carry capture time so the client can account for receiver and transport delays.
+      // Claims and heartbeats carry the daemon's current time.
       const auto capture_us = std::chrono::duration_cast<std::chrono::microseconds>(fix->captured.time_since_epoch()).count();
       StartTransaction(static_cast<uint64_t>(capture_us));
       SendPosition(fix->position.data(), fix->position.size());

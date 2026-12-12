@@ -14,12 +14,15 @@ from .catalog import CATALOG_VERSION, FAULTS, WAITING_CODES
 from .local import parse_json, read_config, read_limited
 from .full import MISSION_STATES
 
+#: Observation sources recognized by the local status snapshot.
 STATUSES = ('hardware', 'localization', 'mission', 'ntrip', 'gateway')
+#: Maximum age in seconds for a ROS observation to contribute to live status.
 MAX_AGE = 5
+#: Freshness limit in seconds for V1 bridge and V2 sound status files.
 NATIVE_MAX_AGE = 16
+#: Mission state labels accepted in local and support summaries.
 KNOWN_STATES = MISSION_STATES
-# MissionState detail includes the configured ROS name. Keep only the known
-# observation token for local status and sanitized support reports.
+#: Fixed text for navigation readiness tokens, omitting configured ROS names.
 NAVIGATION_OBSERVATIONS = {
     'service_discovery': 'Waiting to discover the Nav2 lifecycle readiness service',
     'first_reply_pending': 'Waiting for the first Nav2 lifecycle readiness reply',
@@ -27,9 +30,11 @@ NAVIGATION_OBSERVATIONS = {
     'inactive_reply': 'The Nav2 lifecycle manager reported inactive managed nodes',
     'active_reply_expired': 'The last active Nav2 lifecycle readiness reply expired',
 }
+#: Numeric and boolean bridge observations allowed in the local health report.
 NATIVE_FIELDS = {'board_ready', 'esc_feedback_ready', 'board_errno', 'left_errno', 'right_errno', 'blade_errno',
                  'board_frames_rejected', 'esc_frames_rejected', 'commissioned', 'config_readback_length',
                  'config_mismatch'}
+#: Recognized correction-stream states and failure codes.
 NTRIP_CODES = {
     'CONNECTING', 'TCP_CONNECTED', 'TLS_ESTABLISHED', 'REQUEST_SENT', 'SESSION_ACCEPTED', 'STREAM_ACTIVE',
     'STREAM_RECOVERED', 'AUTH_FAILED', 'ACCESS_FORBIDDEN', 'MOUNTPOINT_INVALID', 'RATE_LIMITED',
@@ -41,12 +46,14 @@ NTRIP_CODES = {
 
 
 def safe_code(code):
+    """Preserve known status codes and map unrecognized text to a generic fault."""
     if not isinstance(code, str) or not code:
         return ''
     return code if code in FAULTS or code in WAITING_CODES else 'COMPONENT_ERROR'
 
 
 def navigation_observation(detail):
+    """Extract a recognized Nav2 status token from the end of mission detail."""
     _, marker, suffix = detail.rpartition(' [nav2:')
     if marker and suffix.endswith(']') and (token := suffix[:-1]) in NAVIGATION_OBSERVATIONS:
         return token
@@ -54,6 +61,7 @@ def navigation_observation(detail):
 
 
 def _journal():
+    """Return bounded recent V1 journal lines, tolerating an unavailable journal."""
     try:
         result = subprocess.run(
             ['journalctl', '--no-pager', '-o', 'cat', '-n', '32', '--since=-3min',
@@ -66,6 +74,7 @@ def _journal():
 
 
 def _tail(path):
+    """Read the last 32 KiB of a regular health log, returning no lines on failure."""
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -77,6 +86,7 @@ def _tail(path):
 
 
 def native_service_state():
+    """Report a recognized systemd state for the V1 bridge or mark it unavailable."""
     try:
         process = subprocess.run(
             ['systemctl', 'show', '-p', 'ActiveState', '--value', '--', 'openmower-v1-bridge.service'],
@@ -91,6 +101,7 @@ def native_service_state():
 
 
 def native_health(data_dir, include_journal=False):
+    """Select the newest valid bridge observation from local output and optional journal."""
     lines = _tail(Path(data_dir) / 'run/v1-health.jsonl')
     if include_journal:
         lines.extend(_journal())
@@ -112,6 +123,7 @@ def native_health(data_dir, include_journal=False):
 
 
 def sound_health(root, config, now):
+    """Check enabled V2 sound status and flag a missing, invalid or expired heartbeat."""
     hardware = config.get('hardware', {})
     profile = hardware.get('profile') if isinstance(hardware, dict) else None
     if profile != 'v2':
@@ -136,6 +148,7 @@ def sound_health(root, config, now):
 
 
 def _paths(config):
+    """Resolve board and controller serial paths, giving bridge overrides precedence."""
     hardware = config.get('hardware', {})
     services = config.get('firmware', {}).get('services', {})
     drive = services.get('diff_drive', {})
@@ -147,6 +160,7 @@ def _paths(config):
 
 
 def serial_checks(config):
+    """Report missing or inaccessible character devices without opening the ports."""
     checks = {}
     try:
         paths = _paths(config)
@@ -168,6 +182,7 @@ def serial_checks(config):
 
 
 def _status_record(path):
+    """Load a bounded diagnostics snapshot or fall back to empty observations."""
     try:
         value = parse_json(read_limited(path, 49152))
         if isinstance(value, dict) and value.get('schema') == 1 and isinstance(value.get('observations'), dict):
@@ -178,6 +193,7 @@ def _status_record(path):
 
 
 def _map_check(path):
+    """Check map collections and return any fault code and available content revision."""
     try:
         raw = read_limited(path, 4 * 1024 * 1024)
         document = parse_json(raw)
@@ -193,6 +209,7 @@ def _map_check(path):
 
 
 def _remaining_storage(root):
+    """Flag a filesystem with less than 1 MiB free or no available inodes."""
     try:
         path = root
         while not path.exists() and path != path.parent:
@@ -206,6 +223,7 @@ def _remaining_storage(root):
 
 def assess(config_path, data_dir, map_path=None, *, observations=None, previous=None,
            include_journal=False, ntrip_enabled=False, now=None):
+    """Combine local checks and timestamped observations into an ordered fault snapshot."""
     now = time.time() if now is None else now
     root = Path(data_dir)
     try:
@@ -227,6 +245,7 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
     safe_observations = {}
 
     def add(code, source, stamp=None, **details):
+        """Keep the first observation per known fault and carry forward its onset time."""
         if code not in FAULTS or code in faults:
             return
         if stamp is None:
@@ -236,6 +255,8 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         faults[code] = {'code': code, 'source': source, 'first_seen': first, 'last_seen': stamp,
                         'age_seconds': round(max(0, now - stamp), 1), **asdict(FAULTS[code]), 'observed': details}
 
+    # Keep a filtered snapshot for diagnostics even when an observation has expired.
+    # Only the live subset can establish readiness.
     fields = {
         'hardware': {'code', 'online', 'emergency_known', 'emergency_latched', 'emergency_active', 'drive_ready',
                      'blade_feedback_valid', 'dock_contact', 'charging', 'battery_low', 'motor_hot', 'rain'},
@@ -277,6 +298,8 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
     ntrip = live.get('ntrip', {})
     gateway = live.get('gateway', {})
     stale_hardware = safe_observations.get('hardware', {})
+    # A stale status cannot clear a reported latch. Insert this fault first so it
+    # takes precedence over link failures in the operator summary.
     if hardware.get('emergency_active') or stale_hardware.get('emergency_latched'):
         add('HARDWARE_EMERGENCY', 'hardware', stale_hardware['at'], latched=bool(stale_hardware.get('emergency_latched')))
     if v1:
@@ -322,7 +345,7 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
         add('MISSION_STATUS_STALE', 'mission', safe_observations.get('mission', {}).get('at'))
     else:
         code = mission.get('code')
-        # For old snapshots, start authorization proves the navigation guard passed.
+        # When readiness is omitted, start authorization implies the navigation guard passed.
         navigation_ready = mission.get('navigation_ready', mission.get('start_allowed'))
         if code in ('RECORDING_SAVE_FAILED', 'MAP_CLEAR_FAILED'):
             add(code, 'mission', mission['at'], saved_revision=revision)
@@ -357,7 +380,7 @@ def assess(config_path, data_dir, map_path=None, *, observations=None, previous=
 
 
 def support_view(status):
-    """Select fixed fields; journal lines, identifiers and timestamps stay on the mower."""
+    """Select support fields while leaving journal lines, IDs and timestamps on the mower."""
     return {'schema': 1, 'catalog_version': CATALOG_VERSION, 'state': status['state'],
             'mainboard_ready': status['mainboard_ready'], 'motor_stop': status['motor_stop'],
             'faults': [{**{key: event[key] for key in ('code', 'source', 'severity', 'age_seconds')},

@@ -1,3 +1,4 @@
+/** Build the disclosure rows for the selected telemetry level in display order. */
 export function reviewRows(review) {
   const rows = [['Availability', review.availability]];
   if (review.preview_level === 'LOW') {

@@ -36,8 +36,11 @@ using ros_ntrip_client::NtripClient;
 using ros_ntrip_client::NtripClientConfig;
 using ros_ntrip_client::StatusCode;
 
+/// Polling interval for asynchronous client assertions.
 constexpr std::chrono::milliseconds kShortDelay(50);
+/// Socket receive timeout for mock caster request headers.
 constexpr std::chrono::milliseconds kRequestReadTimeout(500);
+/// CRC-valid RTCM frame with a zero-length payload.
 const std::vector<std::uint8_t> kMinimalRtcmFrame = {0xD3, 0x00, 0x00, 0x47, 0xEA, 0x4B};
 
 class MockCaster
@@ -45,6 +48,7 @@ class MockCaster
 public:
   using Handler = std::function<void(int client_fd)>;
 
+  /// Run one loopback connection through a caller-supplied handler.
   explicit MockCaster(Handler handler)
     : handler_(std::move(handler))
   {
@@ -101,16 +105,19 @@ public:
                                  });
   }
 
+  /// Stop the loopback server and wait for its handler.
   ~MockCaster()
   {
     stop();
   }
 
+  /// Return the ephemeral port assigned to this test caster.
   int port() const
   {
     return port_;
   }
 
+  /// Close the listening and connected sockets and join the server thread.
   void stop()
   {
     if (listen_fd_ >= 0)
@@ -144,6 +151,7 @@ class ScriptedCaster
 public:
   using Handler = std::function<void(int client_fd)>;
 
+  /// Serve successive loopback connections with the supplied handlers in order.
   explicit ScriptedCaster(std::vector<Handler> handlers)
     : handlers_(std::move(handlers))
   {
@@ -203,16 +211,19 @@ public:
                                  });
   }
 
+  /// End the scripted connection sequence when the fixture leaves scope.
   ~ScriptedCaster()
   {
     stop();
   }
 
+  /// Return the shared listening port for all scripted reconnects.
   int port() const
   {
     return port_;
   }
 
+  /// Interrupt pending socket operations and join the scripted server.
   void stop()
   {
     if (listen_fd_ >= 0)
@@ -244,6 +255,7 @@ private:
 class TempFile
 {
 public:
+  /// Write fixture data to a unique temporary file or throw on a short write.
   explicit TempFile(const std::string& contents)
   {
     char path_template[] = "/tmp/ros_ntrip_client_test_XXXXXX";
@@ -263,6 +275,7 @@ public:
     }
   }
 
+  /// Remove the fixture file at the end of its lifetime.
   ~TempFile()
   {
     if (!path_.empty())
@@ -271,6 +284,7 @@ public:
     }
   }
 
+  /// Borrow the filename for configuring the test client.
   const std::string& path() const
   {
     return path_;
@@ -280,6 +294,7 @@ private:
   std::string path_;
 };
 
+/// Collect plaintext request bytes up to the HTTP header terminator or read failure.
 std::string readRequest(int client_fd)
 {
   timeval timeout{};
@@ -302,6 +317,7 @@ std::string readRequest(int client_fd)
   return request;
 }
 
+/// Poll an asynchronous test condition until satisfied or its deadline expires.
 bool waitForPredicate(
     const std::function<bool()>& predicate,
     std::chrono::milliseconds timeout = std::chrono::milliseconds(3000))
@@ -318,6 +334,7 @@ bool waitForPredicate(
   return predicate();
 }
 
+/// Copy the callback message history while holding its mutex.
 std::vector<std::string> copyStatuses(
     const std::vector<std::string>& statuses,
     std::mutex& mutex)
@@ -326,6 +343,7 @@ std::vector<std::string> copyStatuses(
   return statuses;
 }
 
+/// Capture a synchronized snapshot of received status codes.
 std::vector<StatusCode> copyStatusCodes(
     const std::vector<StatusCode>& codes,
     std::mutex& mutex)
@@ -334,6 +352,7 @@ std::vector<StatusCode> copyStatusCodes(
   return codes;
 }
 
+/// Check for a diagnostic substring in any recorded status message.
 bool containsStatus(
     const std::vector<std::string>& statuses,
     const std::string& needle)
@@ -348,6 +367,7 @@ bool containsStatus(
   return false;
 }
 
+/// Search the event history for a particular status code.
 bool containsStatusCode(
     const std::vector<StatusCode>& codes,
     StatusCode needle)
@@ -362,6 +382,7 @@ bool containsStatusCode(
   return false;
 }
 
+/// Count recorded messages containing the specified diagnostic text.
 std::size_t countStatuses(
     const std::vector<std::string>& statuses,
     const std::string& needle)
@@ -377,6 +398,7 @@ std::size_t countStatuses(
   return count;
 }
 
+/// Count exact occurrences of a status code across reconnects.
 std::size_t countStatusCodes(
     const std::vector<StatusCode>& codes,
     StatusCode needle)
@@ -392,6 +414,7 @@ std::size_t countStatusCodes(
   return count;
 }
 
+/// Parse the retry interval from a backoff message or return -1 for missing markers.
 double extractBackoffSeconds(const std::string& status)
 {
   const std::size_t marker = status.rfind(" for ");
@@ -409,6 +432,7 @@ double extractBackoffSeconds(const std::string& status)
   return std::strtod(number.c_str(), nullptr);
 }
 
+/// Return the last reported retry interval or -1 when none was observed.
 double latestBackoffSeconds(const std::vector<std::string>& statuses)
 {
   for (auto it = statuses.rbegin(); it != statuses.rend(); ++it)
@@ -421,6 +445,7 @@ double latestBackoffSeconds(const std::vector<std::string>& statuses)
   return -1.0;
 }
 
+/// Build a single-attempt loopback configuration with short deterministic timeout settings.
 NtripClientConfig makeConfig(int port)
 {
   NtripClientConfig config;
@@ -440,6 +465,7 @@ NtripClientConfig makeConfig(int port)
   return config;
 }
 
+/// Serve a canned reply and verify both its status code and diagnostic text.
 void expectResponseClassification(
     const std::string& response,
     StatusCode expected_code,
@@ -487,6 +513,7 @@ void expectResponseClassification(
   EXPECT_TRUE(containsStatus(copied_statuses, expected_message_snippet));
 }
 
+/// Certificate fixture for a client identity missing its matching key.
 const char kTestCertificatePem[] =
     "-----BEGIN CERTIFICATE-----\n"
     "MIIBqTCCAU+gAwIBAgIUe3VTNff7kwh28ykVfoCENKz7LQ0wCgYIKoZIzj0EAwIw\n"
@@ -500,6 +527,7 @@ const char kTestCertificatePem[] =
     "XS6/4FwXk4Hknc0=\n"
     "-----END CERTIFICATE-----\n";
 
+/// Loopback server certificate used by the verified TLS tests.
 const char kTlsServerCertificatePem[] =
     "-----BEGIN CERTIFICATE-----\n"
     "MIIDIzCCAgugAwIBAgIUMizRldFjUTo5JyPAr3LxAkf0UlAwDQYJKoZIhvcNAQEL\n"
@@ -521,6 +549,7 @@ const char kTlsServerCertificatePem[] =
     "Ja9Ubdf3RyY/oqivgH/Yc9k6hoj0KQpFlXiPZVSyGtruqnbWp3/+\n"
     "-----END CERTIFICATE-----\n";
 
+/// Test-only private key paired with the loopback server certificate.
 const char kTlsServerPrivateKeyPem[] =
     "-----BEGIN PRIVATE KEY-----\n"
     "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCqZE1DONvJG7ZR\n"
@@ -556,6 +585,7 @@ class TlsMockCaster
 public:
   using Handler = std::function<void(SSL* ssl)>;
 
+  /// Start a loopback TLS caster with the supplied test identity and request handler.
   TlsMockCaster(const std::string& certificate_pem,
                 const std::string& private_key_pem,
                 Handler handler)
@@ -658,16 +688,19 @@ public:
                                  });
   }
 
+  /// Shut down the TLS fixture and release its server resources.
   ~TlsMockCaster()
   {
     stop();
   }
 
+  /// Return the port assigned to the TLS listener.
   int port() const
   {
     return port_;
   }
 
+  /// Interrupt socket operations and wait for the TLS server thread to finish.
   void stop()
   {
     if (listen_fd_ >= 0)
@@ -704,6 +737,7 @@ private:
   std::thread server_thread_;
 };
 
+/// Collect decrypted request bytes through the header terminator or read failure.
 std::string readTlsRequest(SSL* ssl)
 {
   const int socket_fd = SSL_get_fd(ssl);
@@ -732,6 +766,7 @@ std::string readTlsRequest(SSL* ssl)
 
 }  // namespace
 
+/// Check the mountpoint request, frame bytes, counters and active status after an ICY reply.
 TEST(NtripClientTest, PublishesRtcmAndTransitionsToStreamActive)
 {
   MockCaster caster([](int client_fd)
@@ -801,6 +836,7 @@ TEST(NtripClientTest, PublishesRtcmAndTransitionsToStreamActive)
   EXPECT_EQ(counters.frames_published, 1U);
 }
 
+/// Require a transport header timeout when the caster accepts TCP but stays silent.
 TEST(NtripClientTest, TimesOutWaitingForHeaders)
 {
   MockCaster caster([](int client_fd)
@@ -842,6 +878,7 @@ TEST(NtripClientTest, TimesOutWaitingForHeaders)
   EXPECT_TRUE(containsStatus(copied_statuses, "timed out waiting for caster response headers"));
 }
 
+/// Treat a sourcetable in place of a stream as an invalid mountpoint.
 TEST(NtripClientTest, ClassifiesSourcetableResponseAsInvalidMountpoint)
 {
   expectResponseClassification(
@@ -850,6 +887,7 @@ TEST(NtripClientTest, ClassifiesSourcetableResponseAsInvalidMountpoint)
       "received sourcetable response; mountpoint is likely invalid");
 }
 
+/// Map an HTTP 401 response to an authentication failure.
 TEST(NtripClientTest, ClassifiesUnauthorizedResponse)
 {
   expectResponseClassification(
@@ -858,6 +896,7 @@ TEST(NtripClientTest, ClassifiesUnauthorizedResponse)
       "received unauthorized response; check username, password, and mountpoint");
 }
 
+/// Report a missing mountpoint for HTTP 404.
 TEST(NtripClientTest, ClassifiesNotFoundResponse)
 {
   expectResponseClassification(
@@ -866,6 +905,7 @@ TEST(NtripClientTest, ClassifiesNotFoundResponse)
       "received not-found response; mountpoint or path is likely invalid");
 }
 
+/// Identify HTTP 429 as caster rate limiting.
 TEST(NtripClientTest, ClassifiesTooManyRequestsResponse)
 {
   expectResponseClassification(
@@ -874,6 +914,7 @@ TEST(NtripClientTest, ClassifiesTooManyRequestsResponse)
       "received too-many-requests response; caster is rate limiting this client");
 }
 
+/// Classify HTTP 503 as a service outage.
 TEST(NtripClientTest, ClassifiesServiceUnavailableResponse)
 {
   expectResponseClassification(
@@ -882,6 +923,7 @@ TEST(NtripClientTest, ClassifiesServiceUnavailableResponse)
       "received service-unavailable response; caster is temporarily unavailable");
 }
 
+/// Enforce the first-frame deadline after stream acceptance.
 TEST(NtripClientTest, TimesOutWhenSessionDoesNotProduceFirstRtcmFrame)
 {
   MockCaster caster([](int client_fd)
@@ -928,6 +970,7 @@ TEST(NtripClientTest, TimesOutWhenSessionDoesNotProduceFirstRtcmFrame)
   EXPECT_TRUE(containsStatus(copied_statuses, "RTCM stream did not start within"));
 }
 
+/// Distinguish immediate closure of an accepted session with no body bytes.
 TEST(NtripClientTest, ReportsAcceptedButEmptySession)
 {
   MockCaster caster([](int client_fd)
@@ -976,6 +1019,7 @@ TEST(NtripClientTest, ReportsAcceptedButEmptySession)
       "caster accepted session but closed before sending any stream data"));
 }
 
+/// Enforce the inter-frame timeout after a valid RTCM stream goes quiet.
 TEST(NtripClientTest, TimesOutAfterActiveStreamStopsDeliveringRtcm)
 {
   MockCaster caster([](int client_fd)
@@ -1031,6 +1075,7 @@ TEST(NtripClientTest, TimesOutAfterActiveStreamStopsDeliveringRtcm)
   EXPECT_TRUE(containsStatus(copied_statuses, "stream disconnected, backing off for"));
 }
 
+/// Distinguish nonempty, unusable input from an empty session.
 TEST(NtripClientTest, ReportsNoValidRtcmWhenStreamContainsNonRtcmBytes)
 {
   MockCaster caster([](int client_fd)
@@ -1083,6 +1128,7 @@ TEST(NtripClientTest, ReportsNoValidRtcmWhenStreamContainsNonRtcmBytes)
   EXPECT_GT(counters.discarded_bytes, 0U);
 }
 
+/// Check recovery events on successive valid streams and transport backoff after closure.
 TEST(NtripClientTest, ResetsFailureStateAfterHealthyStreamAndUsesTransportBackoff)
 {
   ScriptedCaster caster({
@@ -1150,6 +1196,7 @@ TEST(NtripClientTest, ResetsFailureStateAfterHealthyStreamAndUsesTransportBackof
   EXPECT_TRUE(containsStatus(copied_statuses, "transport stream disconnected, backing off for"));
 }
 
+/// Bound repeated transport failures by the configured attempt budget.
 TEST(NtripClientTest, MaxAttemptsAppliesToRepeatedTransportFailures)
 {
   const int failing_port = 65001;
@@ -1189,6 +1236,7 @@ TEST(NtripClientTest, MaxAttemptsAppliesToRepeatedTransportFailures)
   EXPECT_TRUE(containsStatus(copied_statuses, "maximum connection attempts reached"));
 }
 
+/// Exercise callback-initiated stop at the retry limit without a self-join.
 TEST(NtripClientTest, StopFromStatusCallbackDoesNotDeadlockAtMaxAttempts)
 {
   NtripClientConfig config = makeConfig(65003);
@@ -1226,6 +1274,7 @@ TEST(NtripClientTest, StopFromStatusCallbackDoesNotDeadlockAtMaxAttempts)
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
+/// Verify that a callback-initiated stop leaves the client restartable.
 TEST(NtripClientTest, CanRestartAfterStopFromStatusCallback)
 {
   NtripClientConfig config = makeConfig(65004);
@@ -1268,6 +1317,7 @@ TEST(NtripClientTest, CanRestartAfterStopFromStatusCallback)
   client.stop();
 }
 
+/// Check that releasing the client inside a status callback completes safely.
 TEST(NtripClientTest, CanDestroyClientFromStatusCallback)
 {
   NtripClientConfig config = makeConfig(65005);
@@ -1304,6 +1354,7 @@ TEST(NtripClientTest, CanDestroyClientFromStatusCallback)
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
+/// Ensure a throwing status consumer cannot terminate the dispatcher.
 TEST(NtripClientTest, StatusCallbackExceptionsDoNotTerminateClient)
 {
   NtripClientConfig config = makeConfig(65006);
@@ -1332,6 +1383,7 @@ TEST(NtripClientTest, StatusCallbackExceptionsDoNotTerminateClient)
   EXPECT_GT(status_callback_calls.load(), 0);
 }
 
+/// Check that exceptions from a frame consumer remain isolated to the callback.
 TEST(NtripClientTest, DataCallbackExceptionsDoNotTerminateClient)
 {
   MockCaster caster([](int client_fd)
@@ -1380,6 +1432,7 @@ TEST(NtripClientTest, DataCallbackExceptionsDoNotTerminateClient)
   EXPECT_GT(data_callback_calls.load(), 0);
 }
 
+/// Reject a duplicate start immediately while a session is running.
 TEST(NtripClientTest, StartReturnsFalseImmediatelyWhenAlreadyRunning)
 {
   MockCaster caster([](int client_fd)
@@ -1412,6 +1465,7 @@ TEST(NtripClientTest, StartReturnsFalseImmediatelyWhenAlreadyRunning)
   caster.stop();
 }
 
+/// Confirm that a queued position stays local until the caster accepts the session.
 TEST(NtripClientTest, DoesNotSendGgaBeforeSessionAccepted)
 {
   std::string request;
@@ -1455,6 +1509,7 @@ TEST(NtripClientTest, DoesNotSendGgaBeforeSessionAccepted)
   EXPECT_EQ(request.find("$GPGGA"), std::string::npos);
 }
 
+/// Exercise worker shutdown while another thread replaces the latest position.
 TEST(NtripClientTest, StopIsSafeDuringConcurrentGgaUpdates)
 {
   MockCaster caster([](int client_fd)
@@ -1500,6 +1555,7 @@ TEST(NtripClientTest, StopIsSafeDuringConcurrentGgaUpdates)
   caster.stop();
 }
 
+/// Verify connection failures select the transport retry parameters.
 TEST(NtripClientTest, TransportConnectFailureUsesTransportBackoffSettings)
 {
   const int failing_port = 65002;
@@ -1537,6 +1593,7 @@ TEST(NtripClientTest, TransportConnectFailureUsesTransportBackoffSettings)
   EXPECT_LE(backoff_seconds, 0.90);
 }
 
+/// Verify caster rejections select the service retry parameters.
 TEST(NtripClientTest, ServiceFailureUsesServiceBackoffSettings)
 {
   MockCaster caster([](int client_fd)
@@ -1584,6 +1641,7 @@ TEST(NtripClientTest, ServiceFailureUsesServiceBackoffSettings)
   EXPECT_LE(backoff_seconds, 0.90);
 }
 
+/// Check that a burst of failures imposes a minimum delay above ordinary service backoff.
 TEST(NtripClientTest, AdaptiveBurstMinimumDelayOverridesServiceBackoff)
 {
   MockCaster caster([](int client_fd)
@@ -1631,6 +1689,7 @@ TEST(NtripClientTest, AdaptiveBurstMinimumDelayOverridesServiceBackoff)
   EXPECT_GE(backoff_seconds, 0.70);
 }
 
+/// Check that a sustained outage triggers the configured slow retry interval.
 TEST(NtripClientTest, AdaptiveSlowIntervalOverridesServiceBackoff)
 {
   MockCaster caster([](int client_fd)
@@ -1680,6 +1739,7 @@ TEST(NtripClientTest, AdaptiveSlowIntervalOverridesServiceBackoff)
   EXPECT_LE(backoff_seconds, 0.90);
 }
 
+/// Report a TLS handshake error when the test server speaks plaintext.
 TEST(NtripClientTest, ReportsTlsHandshakeFailureAgainstPlainTcpCaster)
 {
   MockCaster caster([](int client_fd)
@@ -1723,6 +1783,7 @@ TEST(NtripClientTest, ReportsTlsHandshakeFailureAgainstPlainTcpCaster)
   EXPECT_TRUE(containsStatusCode(copied_codes, StatusCode::TlsError));
 }
 
+/// Reject a client certificate configured without its matching private key.
 TEST(NtripClientTest, RejectsPartialMtlsConfiguration)
 {
   TempFile certificate(kTestCertificatePem);
@@ -1770,6 +1831,7 @@ TEST(NtripClientTest, RejectsPartialMtlsConfiguration)
   EXPECT_TRUE(containsStatusCode(copied_codes, StatusCode::TlsError));
 }
 
+/// Check verified TLS session setup and byte-exact RTCM delivery.
 TEST(NtripClientTest, ConnectsWithVerifiedTlsAndPublishesRtcm)
 {
   TempFile ca_certificate(kTlsServerCertificatePem);
@@ -1843,6 +1905,7 @@ TEST(NtripClientTest, ConnectsWithVerifiedTlsAndPublishesRtcm)
   EXPECT_EQ(frames.front(), kMinimalRtcmFrame);
 }
 
+/// Reject a server certificate when its identity differs from the requested hostname.
 TEST(NtripClientTest, FailsTlsHostnameVerificationWithWrongServerName)
 {
   TempFile ca_certificate(kTlsServerCertificatePem);
@@ -1894,6 +1957,7 @@ TEST(NtripClientTest, FailsTlsHostnameVerificationWithWrongServerName)
   EXPECT_TRUE(containsStatus(copied_statuses, "TLS"));
 }
 
+/// Count both a CRC failure and discarded bytes for a corrupt frame.
 TEST(NtripClientTest, CountsRtcmCrcFailures)
 {
   MockCaster caster([](int client_fd)
@@ -1944,6 +2008,7 @@ TEST(NtripClientTest, CountsRtcmCrcFailures)
   EXPECT_GE(counters.discarded_bytes, 1U);
 }
 
+/// Account for trimmed and discarded bytes after input exceeds the parser limit.
 TEST(NtripClientTest, CountsBufferTrimmedBytes)
 {
   NtripClientConfig config = makeConfig(0);

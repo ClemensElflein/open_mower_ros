@@ -9,9 +9,12 @@
 #include <thread>
 
 namespace {
+/// Signal-safe shutdown request polled by the hardware loop.
 volatile std::sig_atomic_t stopping = 0;
+/// Defer shutdown work to the main thread.
 void stop(int) { stopping = 1; }
 
+/// Write one JSON health record to the supervisor's standard output stream.
 void health(const openmower::v1::Hardware& hw, std::string_view code) {
   const auto status = hw.snapshot();
   const auto now = openmower::v1::Clock::now();
@@ -29,6 +32,7 @@ void health(const openmower::v1::Hardware& hw, std::string_view code) {
 }
 }  // namespace
 
+/// Run the configured bridge at 50 Hz and request zero duty on orderly shutdown.
 int main(int argc, char** argv) {
   using namespace openmower::v1;
   if (argc != 3 || std::string_view(argv[1]) != "--config") {

@@ -1,3 +1,4 @@
+## Build a firmware peer with the service schemas for the requested V2 release.
 function(released_wire_fixture target)
   add_executable(${target} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/firmware.cpp")
   target_include_directories(${target} PRIVATE "${OPENMOWER_SERVICES_DIR}")

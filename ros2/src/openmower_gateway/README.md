@@ -1,60 +1,153 @@
-# OpenMower MQTT gateway
+# MQTT gateway
 
-Run `ros2 run openmower_gateway mqtt_gateway` or use the mower bringup. The gateway connects to local Mosquitto at `127.0.0.1:1883` by default. Keep Mosquitto's WebSocket listener on port 9001 for deployed browser apps.
+[Architecture](../../docs/architecture.md) · [Mission commands](../openmower_mission/README.md) · [Owner console](#installation-settings-and-consent)
 
-Control connections require MQTT 5. The gateway requests the original retain flag on every delivery and opens a clean session on every reconnect. Mosquitto 2, used by the simulation stack, supports those features. The apps and Home Assistant can continue connecting to Mosquitto using MQTT 3.1.1. An MQTT 3.1.1 owner broker can receive observations and read-only RPC with `external_mqtt_read_only:=true`. Its Home Assistant action metadata shows every action disabled. Check `gateway/status` for the broker connection and rejection reason.
+Bringup starts `mqtt_gateway`. For a standalone instance, run `ros2 run openmower_gateway mqtt_gateway`.
+The gateway connects to the host broker as a client. Mission control can run without a broker.
 
-The optional owner broker uses `external_mqtt_enabled`, `external_mqtt_host`, `external_mqtt_port`, `external_mqtt_topic_prefix`, `external_mqtt_username`, `external_mqtt_password` and `external_mqtt_tls`. Each broker has its own subscriptions and prefixed replies. Use the broker's existing authentication and topic ACLs for write access. No MQTT broker is required by mission control.
+## Connect a client
 
-`robot_state/json`, `position/json`, raw scalar sensor samples, events and RPC responses are live. Version, map, map overlay, actions, capabilities, sensor definitions and allowed parameter metadata are retained. The retained `availability` topic goes offline on connection loss and accompanies `mission/state/json`, which provides the ROS mission revision, allowed commands, rejection reasons, progress and observation freshness. The rich local operator report is available on `diagnostics/json` and through `diagnostics.get`.
+Set these options under `nodes.gateway` in [`mower_params.yaml`](../../docs/installation.md).
 
-JSON-RPC uses string IDs on `rpc/request` and `rpc/response`. `mission.command` accepts a typed command, an optional argument and an optional `expected_revision`. The ROS command is always conditioned on the gateway's current revision. Durable mutating requests reserve their IDs locally for seven days under a fixed capacity. `StartNavigationTest` starts a blade-off mission. `NAVIGATION_TEST` and `blade_off_test` identify it in `robot_state/json`. The typed snapshot reports the current area and the recording and blade-off flags.
+| Connection | Settings |
+| --- | --- |
+| Local broker | `mqtt_host`, `mqtt_port`, `mqtt_prefix`, `mqtt_username`, `mqtt_password`, `mqtt_tls`. Defaults to `127.0.0.1:1883` with an empty prefix. |
+| Browser | Use MQTT over WebSocket. The simulation broker listens on loopback port 9001. |
+| Optional second broker | Set `external_mqtt_enabled` and the `external_mqtt_` options `host`, `port`, `topic_prefix`, `username`, `password` and `tls`. Each broker has its own subscriptions and replies. |
 
-Home Assistant's OpenMower integration reads the retained `actions/json` topic and sends actions to `action`. The gateway maps those action IDs to typed ROS 2 commands. It checks the current mission and rejects repeated or retained input. Its recording buttons can open a session with point collection paused, begin and finish a polygon, collect points, and record a dock pose.
+For control, the gateway requires MQTT 5. It starts a clean session on reconnect and preserves the original retain flag.
+Apps and Home Assistant can use MQTT 3.1.1 with the same broker.
+For an MQTT 3.1.1 second broker, set `external_mqtt_read_only: true`.
+It receives observations and supports read-only requests. All Home Assistant actions show as disabled.
+Check the ROS topic `/gateway/status` for connection errors.
 
-The modern app's map joystick sends its two BSON velocity axes to `teleop` on the configured MQTT prefix. Release the joystick before driving in a new recording session or after the watchdog stops motion. The gateway checks for a fresh recording state and hardware status, limits frame rate and velocity, and stops when input expires or loses authorization.
+### Read the mower state
 
-`map.get` returns the map and its revision. Named `map.replace` calls can specify `expected_revision` for optimistic concurrency. The modern app's positional request uses the gateway's current map revision and preserves extensions absent from the app's editing schema. Use the named form when a client needs to detect changes since it loaded a map. `mowing.plan` requests a preview of a saved area from the coverage action with the same node parameters that mission uses. Events and traces are bounded in the local SQLite database. Set `history_path` through bringup to include it in the installation data directory. Whole history replies support up to 8 MiB over MQTT. The general request limit is 1 MiB. `mower_config backup` and `restore` include the database.
+Subscribe to `availability` and `mission/state/json`. Add the configured prefix to all MQTT topics.
+Check availability and data freshness before using retained values.
 
-ROS RPC providers register through `xbot/rpc/register`, renew before the returned lease expires, and consume `xbot/rpc/request`. A provider replies through `xbot/rpc/response` using the request's `call_id` and its own `node_id`. `meta.*` and `ext.*` remain available to external broker services.
+| Delivery | Topics |
+| --- | --- |
+| Retained state | `availability`, `mission/state/json`, `actions/json`, `map/json`, `map_overlay/json` |
+| Retained metadata | `version/json`, `capabilities/json`, `params/json`, `params/info/json`, `sensor_infos/json` |
+| Live updates | `robot_state/json`, `position/json`, `events/json`, `sensors/<id>/data`, `rpc/response` |
+| Local broker only | `diagnostics/json` and the owner channel |
 
-Simulation bringup exposes `sim.state.get`, stop assertion and release, movement, battery presets or exact voltage (`volts`), GPS quality, move-to-dock, and relative displacement. The gateway waits for observations where the operation changes a published state. Clearing the simulated stop cause leaves emergency acknowledgement to the mission. `sim.twist.set` accepts fresh held motion in recording after a neutral frame. Manual motion requires fresh hardware evidence and expires on silence, loss of a source connection, or loss of the mission or hardware guard.
+The mission snapshot includes the revision, permitted commands, rejections, area, progress and recording state.
+`NAVIGATION_TEST` and `blade_off_test` in `robot_state/json` identify a drive with the blade off.
+
+### Use JSON-RPC
+
+Subscribe to `rpc/response` before publishing a request to `rpc/request`.
+For example, read the current mission state with this JSON.
+
+```json
+{"jsonrpc":"2.0","id":"read-1","method":"mission.get_state","params":{}}
+```
+
+Use a string ID of 1 to 128 characters. Use a new ID for each change.
+For `mission.command`, use up to 123 printable ASCII characters without spaces.
+The gateway adds `mqtt:` to the ROS request ID.
+The gateway reserves IDs for durable changes for seven days, up to 4096 entries.
+It rejects retained or repeated control input. The request limit is 1 MiB.
+
+| Method | Use |
+| --- | --- |
+| `rpc.methods` | List methods for this channel. |
+| `mission.command` | Supply `command`, optional `argument` and optional `expected_revision`. The gateway checks the current mission revision on every ROS request. |
+| `map.get`, `map.replace` | Read the map and revision. Use named `map` and `expected_revision` to detect other edits. The app's positional form uses the current revision and preserves unknown extensions. |
+| `mowing.plan` | Preview a saved `area_id` through `/coverage/plan`. A draft `outline` with optional `obstacles` goes to the preview provider. Both use the current mission angle progression when available. |
+| `events.history`, `position.history` | Read bounded SQLite history. Replies can reach 8 MiB. Bringup sets `history_path` to `data_dir/gateway.sqlite3`. The backup includes it. |
+| `diagnostics.get` | Read the local [operator report](../openmower_diagnostics/README.md). |
+
+Preview paths include `is_outline`, `outline_known` and original point indices.
+They respect `mow_angle_offset_is_absolute`. A draft preview ID cannot authorize a cut.
+
+ROS providers register via `/xbot/rpc/register`. Renew before the lease expires.
+Read `/xbot/rpc/request` and reply on `/xbot/rpc/response` with the request's `call_id` and your `node_id`.
+External broker services can use `meta.*` and `ext.*`.
+
+### Home Assistant, joystick and simulation
+
+- Home Assistant sends an ID from `actions/json` to `action`. The gateway checks the mission before sending the corresponding ROS command.
+  Recording buttons can open a paused session, collect a polygon or record a dock.
+- The app joystick sends BSON axes `vx` and `vz` in the range −1 to 1 to `teleop`.
+  Release the joystick before driving in a new recording session or after input expiry.
+  The gateway checks hardware, recording state, frame rate and velocity. Silence, disconnection or lost permission stops the request.
+- In simulation, `sim.state.get` lists available methods.
+  [Simulator controls](openmower_gateway_runtime/simulation.py) change stop, movement, battery (`full` or `volts`), GPS quality and position.
+  The gateway checks the resulting observations where available.
+  `sim.twist.set` requires a neutral input and fresh updates during recording.
+  Clearing a stop still requires mission acknowledgement.
 
 ## Installation settings and consent
 
-`params/json` publishes effective values and the current datum for the modern app. `params/info/json` describes editable fields and reports when saved values need a restart. Mission settings use ROS 2 parameter names and are stored under `nodes.mission` in the schema version 3 installation YAML. The owner `params.set` request accepts `{"params":{"outline_count":2}}` and returns the applied values. It applies the whole edit to the current mission process when the mower is idle and has no active or recoverable mowing job. New mission goals and previews use those live values. The live allowlist covers coverage geometry, mowing pause, GPS timeout and accuracy, docking contact time, blade direction on reversible profiles, and path approach controls. Docking and undocking geometry, delays, rain response and absolute angle selection use `apply_mode` set to `restart`. Fields unavailable in the running mission carry an availability reason. The modern app's `meta.config.*` settings require its deployment provider. Use the local owner page when that provider is unavailable.
+### Enable the owner console
 
-Enable `local_owner_rpc_enabled` with a named gateway account on the local broker. Set the gateway connection with `mqtt_username`, `mqtt_password`, and `mqtt_tls` as appropriate. For the configured local topic prefix, the broker must limit `owner/rpc/request` write and `owner/rpc/response` read to the owner, and grant the gateway the inverse permissions. Anonymous or ordinary app and automation accounts must have no access to the owner topics. For example, with an empty prefix and separate broker users, add these entries to the existing ACL:
+Use a broker with named accounts and topic access controls.
+The default simulation broker permits anonymous access and leaves the owner channel disabled in the stock profile.
 
-```text
-user mower-owner
-topic write owner/rpc/request
-topic read owner/rpc/response
+1. Give the owner and gateway separate accounts. Deny anonymous, app and automation accounts access to owner topics.
+   For an empty prefix, add these permissions to the existing Mosquitto access list.
 
-user mower-gateway
-topic read owner/rpc/request
-topic write owner/rpc/response
-```
+   ```text
+   user mower-owner
+   topic write owner/rpc/request
+   topic read owner/rpc/response
 
-On the owner channel, `rpc.methods` lists the available operations. Use `params.get` to compare current and saved values, and `params.preview` to validate proposed edits. An explicit `params.save` with `{"expected_revision":"…","params":{"outline_count":2}}` merges those edits into the installation YAML and returns the saved revision and restart requirement. Live fields may be applied before or after saving, and restart fields take effect at startup. `params.rollback` takes the current revision and restores the saved values to the running mission under the same idle guard. A simultaneous CLI edit or save yields a revision conflict and leaves the existing file intact.
+   user mower-gateway
+   topic read owner/rpc/request
+   topic write owner/rpc/response
+   ```
 
-On hardware, set `owner_ui_enabled` to `true` alongside `local_owner_rpc_enabled` to start the owner settings page at `http://127.0.0.1:8765/` on the mower. Simulation starts the page when the local owner channel is enabled unless `owner_ui_enabled` is set to `false`. Set `owner_ui_port` to select another port. From another computer, open a loopback SSH forward such as `ssh -L 8765:127.0.0.1:8765 mower` and visit the same address locally. Sign in with an owner broker account. The page uses a short-lived local session, requires same-origin requests, and relays operations through the same broker ACLs as other owner clients. The page offers live Apply, explicit Save and Restore, plus a separate preview and confirmation for each sharing level.
+2. Configure `mqtt_username`, `mqtt_password` and `mqtt_tls` for the gateway.
+   Set `local_owner_rpc_enabled: true` and `owner_ui_enabled: true`.
+   Simulation enables the page with the owner channel unless you explicitly disable the page.
+3. Open `http://127.0.0.1:8765/` on the mower and sign in with the owner broker account.
+   From another computer, first run `ssh -L 8765:127.0.0.1:8765 mower`.
+   Use `owner_ui_port` for another port.
 
-Use `telemetry.get` to read the sharing preference and actual outbound level. `telemetry.preview` accepts a level and returns the local review, its limitations and any confirmation token. `telemetry.set` accepts the reviewed level and confirmation token. The owner can set `NONE` without a token. The gateway exposes these operations only on the local owner channel and uses the same durable preference and consent policy as the CLI.
+The page uses a short-lived local session, same-origin requests and the same broker permissions.
+The app's `meta.config.*` settings require a separate deployment provider.
+
+### Apply, save or restore
+
+`params/json` contains effective values and the datum.
+`params/info/json` describes editable fields, availability and restart requirements.
+All saved mission settings use `nodes.mission` in the schema 3 installation file.
+
+| Owner method | Effect |
+| --- | --- |
+| `params.get`, `params.preview` | Compare effective and saved values, or validate an edit. |
+| `params.set` | Apply an edit such as `{"params":{"outline_count":2}}` to the idle mission. It must have no active or recoverable job. |
+| `params.save` | Merge `{"expected_revision":"…","params":{"outline_count":2}}` into the YAML file. Concurrent edits cause a revision conflict. |
+| `params.rollback` | Supply the current revision to restore saved values to the idle mission. |
+| `telemetry.get`, `telemetry.preview`, `telemetry.set` | Check actual sharing. Preview a level, then submit `level` and `confirmation`. `NONE` requires no token. These operations use the [CLI consent policy](../openmower_diagnostics/README.md#project-telemetry). |
+
+Apply and save are separate operations. New previews and goals use the live values.
+[Live settings](openmower_gateway_runtime/settings.py) include coverage, pause, GPS limits, contact time, reversible blade direction and path approach.
+Fields with `apply_mode: restart` include docking geometry, delays, rain response and absolute angle selection.
 
 ## Sensors, preview and heatmaps
 
-`mowing.plan` accepts a saved `area_id` or draft `outline` and optional `obstacles`. The latter calls the configured preview provider directly and creates a preview ID. A saved-area preview uses `coverage/plan` and its saved-map checks. Both use the current mission angle progression when the mission reports it. Paths include `is_outline`, `outline_known` and the indices of the reported points in the full path. Previews respect the mission’s `mow_angle_offset_is_absolute` setting and its saved angle progression.
+Stock sensors include battery, charger, motor temperature, RPM, current and GPS accuracy.
+The gateway publishes only fresh, finite numeric samples.
+Check `sensors/<id>/availability` for missing or stale readings.
 
-Stock MQTT sensors include battery and charger measurements, wheel and mower ESC temperature, mower motor RPM, current and temperature, and GPS accuracy. Optional inputs publish only finite, fresh samples. `sensors/<sensor_id>/availability` and `sensor_infos/json` identify missing or stale channels. Sensor limits are taken from the installation and the stock mower metadata.
+For a custom sensor, publish [`SensorReading`](msg/SensorReading.msg) on `/sensors/readings`.
+Include a current ROS timestamp, unique ID, name, unit, value type and measurement.
+Use letters, digits and underscores. Start with a letter or underscore.
+Numeric sensors can include ranges and critical limits. Text sensors only report observations.
 
-Publish `openmower_gateway/msg/SensorReading` to `sensors/readings` with a current ROS timestamp, unique identifier, name, unit, value type and measurement. The gateway discovers it automatically. Use letters, digits and underscores in IDs, beginning with a letter or underscore. Numeric sensors can provide ranges and critical limits. Text sensors only publish observations.
-
-Set `heatmap_sensor_ids` to a comma-separated list such as `om_v_battery,om_gps_accuracy` to collect local 20 cm sensor heatmaps from fresh ROS pose and measurements. Each surface retains the latest sample per cell, bounds its cache to 4096 cells, and clears on map changes. Configured custom IDs can appear after startup. Read it locally with `heatmap.get` or subscribe to the latched ROS 2 `heatmap/<sensor_id>` PointCloud2 topic.
+Set `heatmap_sensor_ids` to a comma-separated list such as `om_v_battery,om_gps_accuracy`.
+Each local heatmap stores the latest fresh reading per 20 cm cell, up to 4096 cells.
+A map change clears the cache. Custom sensors can appear after startup.
+Use `heatmap.get` or the transient-local ROS topic `/heatmap/<sensor_id>` (`PointCloud2`).
 
 ## Local client acceptance
 
-The amd64 CI check captures real MQTT traffic using the gateway’s Mosquitto fixture and checks it against the modern app schemas, generated simulator RPCs and browser joystick frames. To reproduce it with a sourced ROS 2 workspace and a local checkout of the pinned client, run the following commands.
+Load the ROS workspace and use the [app revision from CI](../../../.github/workflows/ros2-simulation.yaml).
+Run from the repository root on isolated loopback.
 
 ```sh
 export OPENMOWER_MODERN_JSON_FIXTURE=/tmp/openmower-mqtt.json
@@ -64,7 +157,19 @@ npm ci --prefix /path/to/openmower-app --ignore-scripts --no-audit --no-fund
 node ros2/tools/test-modern-app.mjs /path/to/openmower-app "$OPENMOWER_MODERN_JSON_FIXTURE"
 ```
 
-The opt-in `test/test_ha_contract.py` target uses a fresh Home Assistant 2026.11.3 config with the installed HACS OpenMower integration pinned to 0.6.3. Give the fixture Home Assistant and the ROS 2 test process one isolated loopback network, using a fresh Home Assistant config. The test starts its own MQTT broker, creates the fixture user and registry, saves an automation, restarts Home Assistant, and verifies the registry entries, the saved automation and the resulting ROS 2 mission commands. Enable the test with `OPENMOWER_HA_CONTRACT=1`; `OPENMOWER_HA_URL` defaults to `http://127.0.0.1:8123` and `OPENMOWER_HA_MQTT_PORT` defaults to `11883`. The Home Assistant config needs these entries alongside the pinned integration:
+This checks captured MQTT messages, generated RPCs and browser joystick frames.
+For browser tests, build the [app](https://github.com/xtech/openmower-app) and serve it against the simulation broker.
+
+For Home Assistant, run `ros2/tools/test-home-assistant BUILT_WORKSPACE OPENMOWER_RELEASE_ZIP ROS_IMAGE`.
+The runner checks the [HACS 0.6.3 archive](https://github.com/vermut/ha_openmower/releases/tag/v0.6.3) checksum and manifest.
+It also accepts a local integration checkout.
+The test verifies entity identities, saved automation and ROS commands after restart.
+
+<details>
+<summary>Run the Home Assistant fixture manually</summary>
+
+Use a disposable Home Assistant 2026.11.3 installation with HACS OpenMower 0.6.3 and a fresh configuration.
+Share an isolated loopback network with the ROS test. The fixture creates a user, registry, integration and automation.
 
 ```yaml
 config:
@@ -74,8 +179,8 @@ input_boolean:
     name: Run OpenMower
 ```
 
-Initialize `automations.yaml` to an empty list. Keep the fixture instance disposable because the test writes an integration entry, registry and automation.
+Set `automations.yaml` to `[]`.
+Run [`test_ha_contract.py`](test/test_ha_contract.py) with `OPENMOWER_HA_CONTRACT=1`.
+`OPENMOWER_HA_URL` defaults to `http://127.0.0.1:8123`. `OPENMOWER_HA_MQTT_PORT` defaults to `11883`.
 
-Run `ros2/tools/test-home-assistant BUILT_WORKSPACE OPENMOWER_RELEASE_ZIP ROS_IMAGE` to reproduce the CI check in Docker. The runner verifies the SHA-256 and manifest version of the HACS release archive before installing it. You can also pass a local integration checkout instead of the release archive. [OpenMower 0.6.3 HACS release](https://github.com/vermut/ha_openmower/releases/tag/v0.6.3)
-
-For browser tests, build the modern app in its source checkout and serve its output against the simulation broker. [Modern app source](https://github.com/xtech/openmower-app)
+</details>

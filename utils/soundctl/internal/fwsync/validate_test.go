@@ -58,7 +58,7 @@ func TestValidCartesiaIsAccepted(t *testing.T) {
 	}
 }
 
-// Bringup can select any definition installed by the ROS 2 package.
+// TestValidateShippedDefinitions checks every sound definition selectable by ROS bringup.
 func TestValidateShippedDefinitions(t *testing.T) {
 	ids := sharedIDs(t)
 	glob := filepath.Join("..", "..", "..", "..", "ros2", "src", "openmower_bringup", "config", "sounds", "sounds_*.yaml")
@@ -106,6 +106,7 @@ func TestNormalizeDerivesVariantFiles(t *testing.T) {
 	}
 }
 
+// assertValidateError requires at least one diagnostic containing the expected text.
 func assertValidateError(t *testing.T, cfg *Config, ids *SoundIDs, want string) {
 	t.Helper()
 	errs := cfg.Validate(ids)
@@ -117,6 +118,7 @@ func assertValidateError(t *testing.T, cfg *Config, ids *SoundIDs, want string) 
 	}
 }
 
+// TestValidateRejectsContractViolations exercises schema and firmware playback limits.
 func TestValidateRejectsContractViolations(t *testing.T) {
 	ids := sharedIDs(t)
 	tone := "type: tone\n    volume: 50\n    tone: {freq: 440, duration_ms: 100}\n"
@@ -241,6 +243,7 @@ func TestValidateRejectsContractViolations(t *testing.T) {
 	}
 }
 
+// TestValidateRejectsBadTTSSettings checks diagnostics for invalid speech options.
 func TestValidateRejectsBadTTSSettings(t *testing.T) {
 	ids := sharedIDs(t)
 	sound := "sounds:\n  boot_complete:\n    type: mp3\n    volume: 50\n    variants:\n      - \"hello\"\n"
@@ -312,6 +315,7 @@ func TestValidateRejectsBadTTSSettings(t *testing.T) {
 	}
 }
 
+// TestValidateRejectsDuplicateFile rejects an MP3 name shared by two different sounds.
 func TestValidateRejectsDuplicateFile(t *testing.T) {
 	doc := "version: 1\nsound_path: /fixture/sounds\nsounds:\n" +
 		"  success:\n    type: mp3\n    volume: 50\n    variants:\n      - {file: same.mp3}\n" +
@@ -319,6 +323,8 @@ func TestValidateRejectsDuplicateFile(t *testing.T) {
 	assertValidateError(t, loadFixture(t, doc), sharedIDs(t), `file "same.mp3" is also used by "success"`)
 }
 
+// TestValidateRejectsLongFileName checks the firmware filename limit including the
+// extension.
 func TestValidateRejectsLongFileName(t *testing.T) {
 	doc := "version: 1\nsound_path: /fixture/sounds\nsounds:\n  success:\n    type: mp3\n    volume: 50\n    variants:\n      - {file: " +
 		strings.Repeat("a", MaxMP3NameLen) + ".mp3}\n"

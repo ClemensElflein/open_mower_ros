@@ -102,17 +102,13 @@ func Sync(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	// Resolve where the MP3s live: the writable overlay first, the shipped
-	// image second (see Layout). Doing this before touching the robot means a
-	// missing or stale file fails the run without side effects.
+	// Match the search order used by the renderer and the offline checks.
 	layout := NewLayout(cfg, opts.SoundsDir)
 	if opts.SoundPath != "" {
 		layout.SoundPath = opts.SoundPath
 	}
-	// Renders whose sidecar no longer matches the definition are skipped, not
-	// uploaded: the low level keeps the file it already has (it stays referenced in
-	// the blob), so an older announcement keeps playing instead of a mismatched one.
-	// That must never block the rest of the sync - `soundctl tts` is the fix.
+	// A stale render remains referenced in the definitions. Skipping its
+	// upload preserves any firmware copy and lets other clips synchronize.
 	use, stale := resolveRenders(layout, cfg)
 
 	// Validate the requested master volume up front: an out-of-range value must
@@ -213,6 +209,7 @@ func Sync(ctx context.Context, opts Options) error {
 	return nil
 }
 
+// encodeDefinitions compresses the firmware JSON and checks that it fits one packet.
 func encodeDefinitions(cfg *Config) ([]byte, error) {
 	blob, err := cfg.Blob()
 	if err != nil {
@@ -267,14 +264,8 @@ func applyDefinitions(ctx context.Context, encoded []byte, opts Options, ss *sou
 	return nil
 }
 
-// resolveRenders maps every render job to the file to upload and, for the jobs with
-// no usable copy, to the reason. The copy that is uploaded is the most specific one
-// whose sidecar still matches (Layout.FindRender), so a stale overlay render falls
-// back to the render the image ships instead of silencing the announcement.
-//
-// Stale copies that were skipped in favour of a valid one are warned about: they
-// are the leftover of a definition change, and only `soundctl tts` (or deleting
-// them) cleans them up.
+// resolveRenders maps each requested filename to a valid upload path or
+// a reason to skip it. It warns when a matching fallback hides a stale copy.
 func resolveRenders(layout Layout, cfg *Config) (use map[string]string, stale map[string]string) {
 	use = make(map[string]string)
 	stale = make(map[string]string)
@@ -333,11 +324,16 @@ func reportStorage(ctx context.Context, fs *fileservice.Client, layout Layout, u
 // can be compared by eye.
 func crcHex(crc uint32) string { return fmt.Sprintf("%#010x", crc) }
 
+// uploadFileService is the subset of FileService needed to compare and upload a clip.
 type uploadFileService interface {
+	// FileExists returns 1 when the remote path contains a file matching the CRC.
 	FileExists(ctx context.Context, path string, crc uint32) (uint8, error)
+	// FileWrite uploads a chunk at a byte offset, with the file CRC on the final chunk.
 	FileWrite(ctx context.Context, path string, offset uint32, data []byte, crc uint32) (int32, error)
 }
 
+// uploadFile compares CRCs and either reports a pending upload or writes and verifies the
+// file.
 func uploadFile(ctx context.Context, fs uploadFileService, localPath, remoteName string, check bool) error {
 	data, err := os.ReadFile(localPath)
 	if err != nil {

@@ -21,6 +21,7 @@ from ros_process import interrupt_process, start_process
 
 
 def chassis_pose(odometry):
+    """Extract the planar position and yaw of the measured chassis."""
     position = odometry.pose.pose.position
     q = odometry.pose.pose.orientation
     yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
@@ -28,6 +29,7 @@ def chassis_pose(odometry):
 
 
 def main():
+    """Check physical motion, feedback and command expiry over the simulated firmware link."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--comms", help="Path to test build of mower_comms")
     parser.add_argument("--backend", choices=["fast", "gazebo"], default="fast")
@@ -38,6 +40,7 @@ def main():
     logs = []
 
     def launch(label, cmd):
+        """Capture each child's log and register the process for shutdown."""
         log = (opt.artifacts / (label + ".log")).open("wb")
         logs.append(log)
         proc.append(start_process(cmd, log))
@@ -88,18 +91,22 @@ def main():
             wheel_odom = [] if opt.backend == "gazebo" else odom
 
             def set_hw(msg):
+                """Retain the latest status from the firmware adapter."""
                 hw[:] = [msg]
 
             def set_odom(msg):
+                """Keep the most recent measured chassis motion."""
                 odom[:] = [msg]
 
             def set_wheel_twist(msg):
+                """Cache the reported wheel velocity for comparison with chassis motion."""
                 wheel_twist[:] = [msg]
 
             n.create_subscription(HardwareStatus, "hardware/status", set_hw, qos_profile_sensor_data)
             n.create_subscription(Odometry, "simulation/observed_odom", set_odom, 10)
             if opt.backend == "gazebo":
                 def set_wheel_odom(msg):
+                    """Cache wheel odometry independently of the physical pose."""
                     wheel_odom[:] = [msg]
 
                 n.create_subscription(Odometry, "simulation/odom", set_wheel_odom, 10)
@@ -108,6 +115,7 @@ def main():
             ack = n.create_client(AcknowledgeEmergency, "hardware/acknowledge")
 
             def until(check, timeout, description):
+                """Spin until the requested wire observation arrives or report a timeout."""
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline:
                     if any(p.poll() is not None for p in proc):
@@ -137,6 +145,7 @@ def main():
             seq = 1
 
             def publish_permit(speed=None, blade=False, blade_request=0, angular=0.0):
+                """Send the next actuator command for the active simulated session."""
                 nonlocal seq
                 msg = ActuatorCommand()
                 msg.header.stamp = n.get_clock().now().to_msg()
@@ -152,6 +161,7 @@ def main():
                 pub.publish(msg)
 
             def drive_until(speed, reached, timeout):
+                """Refresh drive permission until the target is reached or time runs out."""
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and not reached():
                     publish_permit(speed)
@@ -159,6 +169,7 @@ def main():
                     time.sleep(0.015)
 
             def at_rest():
+                """Check measured linear and angular speed against standstill limits."""
                 twist = odom[0].twist.twist
                 return math.hypot(twist.linear.x, twist.linear.y) < 0.015 and abs(twist.angular.z) < 0.03
 
@@ -173,6 +184,7 @@ def main():
             power_id = seq
 
             def blade_feedback(blade, request, evidence):
+                """Require feedback for the specific blade request under test."""
                 publish_permit(blade=blade, blade_request=request)
                 return hw[0].blade_request_id == request and hw[0].blade_request_state == evidence
 
@@ -196,6 +208,7 @@ def main():
             until(at_rest, 3, "standstill in the yard")
 
             def turning(rate):
+                """Compare the measured turn rate with wheel feedback and commanded direction."""
                 publish_permit(angular=rate)
                 if not wheel_twist or not wheel_odom:
                     return False
@@ -204,6 +217,7 @@ def main():
                 return measured * rate > 0.1 and abs(measured - source_rate) < 0.08
 
             def stamp_ns(msg):
+                """Read the ROS observation time in nanoseconds."""
                 stamp = msg.header.stamp
                 return stamp.sec * 1_000_000_000 + stamp.nanosec
 
@@ -215,6 +229,7 @@ def main():
                 direction = math.copysign(1, rate)
 
                 def observe_turn():
+                    """Accumulate wrapped yaw and maximum axle drift once per physical sample."""
                     nonlocal latest_stamp, previous_yaw, total_yaw, excursion
                     stamp = stamp_ns(odom[0])
                     if stamp <= latest_stamp:
@@ -225,11 +240,13 @@ def main():
                     latest_stamp, previous_yaw = stamp, heading
 
                 def reached_half_turn():
+                    """Require a calibrated turn of at least half a revolution."""
                     calibrated = turning(rate)
                     observe_turn()
                     return calibrated and direction * total_yaw >= math.pi
 
                 def stopped_turn():
+                    """Include the final coasting motion before declaring standstill."""
                     observe_turn()
                     return at_rest()
 

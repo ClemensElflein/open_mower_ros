@@ -7,53 +7,67 @@ import secrets
 from .catalog import FAULTS
 from .local import json_bytes, parse_json
 
+#: Maximum serialized size of a FULL report accepted for storage or decoding.
 MAX_REPORT_BYTES = 480 * 1024
+#: Combined point budget for boundaries, holes and planned paths.
 MAX_POINTS = 10000
+#: Longest permitted elapsed time in seconds for a trace sample or event.
 MAX_RUN_SECONDS = 12 * 60 * 60
+#: Maximum number of state, blade and fault events in one report.
 MAX_EVENTS = 512
+#: Mission state labels permitted in structured telemetry events.
 MISSION_STATES = frozenset({
     'Ready', 'Docked', 'Recording', 'Undocking', 'Acquire', 'Planning', 'Transit', 'SpinUp', 'Cutting',
     'Transfer', 'NavigationTest', 'RecoveryBackup', 'RecoveryForward', 'DockTransit', 'DockApproach', 'DockSettle', 'DockReacquire', 'Paused', 'Emergency',
 })
+#: Fault codes eligible for export after checking membership in the fault catalog.
 LOG_CODES = frozenset({
     'V1_MAINBOARD_STALE', 'HARDWARE_EMERGENCY', 'HARDWARE_STATUS_STALE', 'XBOT_PEER_UNAVAILABLE',
     'BLADE_CONFIRMATION_LOST', 'BLADE_SPINUP_TIMEOUT', 'NTRIP_CORRECTIONS_UNAVAILABLE', 'POSITION_UNAVAILABLE',
     'HEADING_UNCONFIRMED', 'BATTERY_LOW', 'MOTOR_HOT', 'RAIN_HOLD', 'DOCK_CHARGING_UNCONFIRMED',
     'DOCK_FAILED', 'MAP_REVISION_CHANGED', 'NAVIGATION_FAILED', 'STORAGE_EXHAUSTED', 'COMPONENT_ERROR',
 })
+#: Geometry classes that may appear in an exported map.
 AREA_KINDS = frozenset({'mow', 'navigation', 'obstacle'})
+#: Allowed labels for planned paths in a FULL report.
 SEGMENT_KINDS = frozenset({'cut', 'transit'})
 
 
 def object_fields(value, fields):
+    """Require exactly the named fields to prevent extra data entering a report."""
     if not isinstance(value, dict) or set(value) != set(fields.split()):
         raise ValueError('Unexpected report fields')
     return value
 
 
 def number(value, limit=1e8):
+    """Check a finite numeric value against a symmetric bound, excluding booleans."""
     if type(value) not in (int, float) or not -limit <= value <= limit:
         raise ValueError('Invalid report number')
     return value
 
 
 def enum(value, choices):
+    """Require a string from the provided set of report codes."""
     if not isinstance(value, str) or value not in choices:
         raise ValueError('Invalid report code')
     return value
 
 
 def sequence(value, max_length, min_length=0):
+    """Check a JSON array against inclusive length bounds."""
     if not isinstance(value, list) or not min_length <= len(value) <= max_length:
         raise ValueError('Invalid report sequence length')
     return value
 
 
 def vector(value, limit=1e8):
+    """Return a two-component vector with each coordinate in range."""
     return [number(coord, limit) for coord in sequence(value, 2, 2)]
 
 
 def validate_report(value, *, preview=False):
+    """Check the FULL schema, allowing absent plan and trace samples in a local preview."""
     object_fields(value, 'schema level report_id map plan trace events')
     if type(value['schema']) is not int or value['schema'] != 1 or value['level'] != 'FULL':
         raise ValueError('Unrecognized report version')
@@ -63,6 +77,7 @@ def validate_report(value, *, preview=False):
     points = 0
 
     def ring(coords, minimum):
+        """Validate one ring or path and charge it against the shared geometry budget."""
         nonlocal points
         points += len(sequence(coords, MAX_POINTS, minimum))
         if points > MAX_POINTS:
@@ -86,6 +101,7 @@ def validate_report(value, *, preview=False):
         ring(segment['points'], 2)
 
     def verify_times(records):
+        """Require nonnegative, nondecreasing elapsed times within the run limit."""
         previous = -1
         for record in records:
             elapsed = number(record['elapsed_s'], MAX_RUN_SECONDS)
@@ -120,12 +136,14 @@ def validate_report(value, *, preview=False):
 
 
 def decode_report(raw):
+    """Enforce the wire size limit before parsing and validating a FULL report."""
     if len(raw) > MAX_REPORT_BYTES:
         raise ValueError('Report exceeds byte limit')
     return validate_report(parse_json(raw))
 
 
 def _map_geometry(document):
+    """Extract allowed area and dock geometry without map names or identifiers."""
     kinds = {'mow': 'mow', 'nav': 'navigation', 'obstacle': 'obstacle'}
     areas = []
     for area in sequence(document['areas'], 128):
@@ -143,10 +161,12 @@ def _map_geometry(document):
 
 
 def _xy(p):
+    """Read a pair of bounded map coordinates from a stored point."""
     return [number(p['x']), number(p['y'])]
 
 
 def make_report(document, plan, trace, events, start, *, preview=False):
+    """Build a validated report with elapsed times and a randomized local coordinate frame."""
     areas, docks = _map_geometry(document)
     ox, oy = areas[0]['boundary'][0]
     random = secrets.SystemRandom()
@@ -155,20 +175,24 @@ def make_report(document, plan, trace, events, start, *, preview=False):
     tx, ty = random.uniform(-256, 256), random.uniform(-256, 256)
 
     def point(p):
+        """Translate and rotate a position into the shared report frame."""
         x, y = vector(p)
         dx, dy = x - ox, y - oy
         return [round(c * dx - s * dy + tx, 3), round(s * dx + c * dy + ty, 3)]
 
     def heading(value):
+        """Apply the report rotation and wrap the resulting heading in radians."""
         return round(math.remainder(number(value) + angle, math.tau), 4)
 
     def velocity(v):
+        """Rotate velocity without translation, preserving missing observations."""
         if v is None:
             return None
         x, y = vector(v, 5)
         return [round(c*x - s*y, 3), round(s*x + c*y, 3)]
 
     def elapsed(stamp):
+        """Return seconds since run start rounded to tenths."""
         return round(number(stamp - start, MAX_RUN_SECONDS), 1)
 
     sanitized = {'schema': 1, 'level': 'FULL', 'report_id': secrets.token_hex(16),

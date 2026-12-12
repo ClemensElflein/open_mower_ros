@@ -5,6 +5,7 @@ import re
 
 from .wire import decode
 
+#: Built-in sensor IDs mapped to display name, unit and measurement category.
 STOCK = {
     'om_v_charge': ('V Charge', 'V', 'VOLTAGE'),
     'om_v_battery': ('V Battery', 'V', 'VOLTAGE'),
@@ -19,21 +20,27 @@ STOCK = {
     'om_gps_accuracy': ('GPS Accuracy', 'm', 'UNKNOWN'),
     'battery_percentage': ('Battery', '%', 'PERCENT'),
 }
+#: Numeric range and alarm fields accepted from stock and custom sensors.
 LIMITS = ('min_value', 'max_value', 'lower_critical_value', 'upper_critical_value')
+#: Measurement categories understood by the MQTT application.
 DESCRIPTIONS = {'UNKNOWN', 'TEMPERATURE', 'VELOCITY', 'ACCELERATION', 'VOLTAGE',
                 'CURRENT', 'PERCENT', 'REVOLUTIONS'}
+#: Maximum number of custom sensor entries retained at one time.
 MAX_CUSTOM = 128
 
 
 def valid_id(name):
+    """Check that a sensor identifier fits a single bounded MQTT topic component."""
     return re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', name) is not None
 
 
 def finite_number(value):
+    """Require a numeric reading within the supported magnitude, excluding booleans."""
     return type(value) in (float, int) and abs(value) <= 1e30
 
 
 def blade_rpm(hardware, telemetry):
+    """Prefer online ESC telemetry and fall back to valid hardware blade feedback."""
     if hardware and hardware.online:
         if telemetry and finite_number(telemetry.mower_esc.rpm):
             return telemetry.mower_esc.rpm
@@ -43,12 +50,14 @@ def blade_rpm(hardware, telemetry):
 
 
 def measured_accuracy(localization):
+    """Return position uncertainty in metres only for a valid position estimate."""
     if localization and localization.position_valid and 0 <= localization.position_accuracy < math.inf:
         return localization.position_accuracy
     return None
 
 
 def metadata(sensor_id, name, unit, description, kind, limits):
+    """Build a sensor description with explicit availability flags for numeric limits."""
     limits = {key: float(value) for key, value in limits.items() if key in LIMITS and finite_number(value)}
     return {'sensor_id': sensor_id, 'sensor_name': name, 'value_type': kind, 'value_description': description,
             'unit': unit, 'has_min_max': limits.get('min_value', 0) < limits.get('max_value', 0),
@@ -58,7 +67,10 @@ def metadata(sensor_id, name, unit, description, kind, limits):
 
 
 class Sensors:
+    """Merge built-in and custom readings into the gateway's MQTT sensor catalogue."""
+
     def __init__(self, gateway, limits):
+        """Apply configured limits to stock metadata and start with no custom samples."""
         self.gateway = gateway
         configured = decode(limits)
         self.stock = {key: metadata(key, *entry, 'STRING' if key == 'om_charge_state' else 'DOUBLE',
@@ -68,6 +80,7 @@ class Sensors:
         self.sampled = {}
 
     def receive(self, msg):
+        """Validate and cache a timestamped custom reading without replacing stock IDs."""
         name = msg.sensor_id
         if (not valid_id(name) or name in self.stock or not 1 <= len(msg.sensor_name) <= 128
                 or len(msg.unit) > 24 or msg.value_type not in (msg.STRING, msg.DOUBLE)):
@@ -96,6 +109,7 @@ class Sensors:
         self.custom[name] = (msg, received, info, value)
 
     def expire(self, now, remove=False):
+        """Return fresh custom samples and optionally evict stale entries and sample stamps."""
         fresh = {}
         for name, (msg, received, _info, value) in tuple(self.custom.items()):
             if self.gateway.is_fresh(msg, received, now):
@@ -106,6 +120,7 @@ class Sensors:
         return fresh
 
     def report(self, now, hardware, telemetry, battery, localization, pose, rpm):
+        """Publish metadata, availability and current values and update spatial readings."""
         readings = {}
         if hardware and hardware.online:
             if battery:

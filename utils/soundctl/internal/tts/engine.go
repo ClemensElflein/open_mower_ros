@@ -1,9 +1,8 @@
 // Package tts renders the "tts:" texts of sounds_*.yaml into the 16 kHz mono
 // MP3 files the firmware plays.
 //
-// A hosted engine (elevenlabs.go, cartesia.go) synthesises the text and ffmpeg
-// normalises the loudness, resamples and encodes the MP3. Nothing runs locally, so
-// the build stays CGO-free and the image carries no model.
+// The hosted engine synthesises speech. A local ffmpeg process normalises
+// loudness and encodes the MP3, so the mower needs no speech model.
 package tts
 
 import (

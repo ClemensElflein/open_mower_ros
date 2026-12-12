@@ -38,7 +38,9 @@ def verify_stationary_start(trace, expected):
 
 
 def verify_travel(samples, field, footprint, blade_radius):
+    """Derive permitted regions from the yard and check the measured trajectory."""
     def region(kind):
+        """Combine saved polygons of one area type for geometric checks."""
         return unary_union(
             [
                 Polygon([(p["x"], p["y"]) for p in area["outline"]])
@@ -54,6 +56,7 @@ def verify_travel(samples, field, footprint, blade_radius):
 
 
 def verify_physical_travel(samples, drivable, lawn, obstacles, footprint, blade_radius, *, blind_dock=None):
+    """Check swept chassis and deck clearance across consecutive physical poses."""
     assert len(samples) >= 2, "No physical pose history"
     if blind_dock is not None:
         assert len(blind_dock) == len(samples), "Missing dock observations for physical poses"

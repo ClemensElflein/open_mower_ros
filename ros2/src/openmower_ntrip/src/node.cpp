@@ -13,6 +13,7 @@
 #include <string>
 
 namespace {
+/// Validate a fixed geographic position and format a checksummed GGA sentence using current UTC.
 std::string gga(double lat, double lon, double height) {
   if (!std::isfinite(lat) || std::abs(lat) > 90 || !std::isfinite(lon) || std::abs(lon) > 180 || !std::isfinite(height))
     throw std::invalid_argument("Invalid fixed GGA position");
@@ -34,6 +35,7 @@ std::string gga(double lat, double lon, double height) {
 
 class ClientNode : public rclcpp::Node {
  public:
+  /// Configure caster access, fixed or live GGA updates and ROS correction and status publishers.
   ClientNode() : Node("ntrip_client") {
     using Config = ros_ntrip_client::NtripClientConfig;
     Config cfg;
@@ -126,11 +128,13 @@ class ClientNode : public rclcpp::Node {
             }))
       throw std::runtime_error("NTRIP worker could not start");
   }
+  /// Stop client callbacks before destroying their ROS publishers.
   ~ClientNode() override {
     if (client_) client_->stop();
   }
 
  private:
+  /// Withdraw stale or invalidated hardware position data from the reconnect cache.
   void clear_live_gga() {
     if (last_sentence_.empty()) return;
     last_sentence_.clear();
@@ -147,6 +151,7 @@ class ClientNode : public rclcpp::Node {
 };
 }  // namespace
 
+/// Run the ROS NTRIP client node until shutdown.
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<ClientNode>());

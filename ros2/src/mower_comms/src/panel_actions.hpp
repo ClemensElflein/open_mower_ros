@@ -3,6 +3,7 @@
 #include <string_view>
 
 namespace mower_comms {
+/// Group mission states into panel contexts, leaving unhandled states unmapped.
 inline std::string_view panel_context(std::string_view state) {
   if (state == "Ready" || state == "Docked") return "idle";
   if (state == "Recording") return "area_recording";
@@ -16,6 +17,7 @@ inline std::string_view panel_context(std::string_view state) {
   return {};
 }
 
+/// Resolve context-sensitive buttons, suppress unavailable actions and pass through named commands.
 inline std::string_view panel_action(std::string_view input, std::string_view context) {
   if (input == "v1/home") {
     if (context == "area_recording") return "DiscardRecording";

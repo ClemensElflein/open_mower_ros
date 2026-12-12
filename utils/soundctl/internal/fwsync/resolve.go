@@ -63,23 +63,16 @@ func (l Layout) Find(file string) (string, error) {
 	return "", fmt.Errorf("%s not found (looked in %s)", file, strings.Join(cands, ", "))
 }
 
-// Shadowed is a candidate that was not used because its sidecar does not match the
-// definition any more - typically a customised overlay render left over from an
-// older YAML. It is reported (not silently dropped) so the user can re-render or
-// delete it.
+// Shadowed identifies an audio file skipped because its render metadata
+// is missing, unreadable or inconsistent with the requested speech.
 type Shadowed struct {
 	Path   string
 	Reason string // why the copy was skipped; the path is reported separately
 }
 
-// FindRender resolves a render job: it returns the most specific candidate whose
-// sidecar was rendered from id.
-//
-// Unlike Find, a stale candidate does not shadow a valid one further down the
-// list: the overlay can hold a render of an older definition while the image ships
-// a matching one, and treating the stale copy as "the file" would silence the
-// announcement. The skipped copies are returned so the caller can name the file
-// that needs `soundctl tts`.
+// FindRender returns the first candidate whose sidecar matches id.
+// Skipping stale overlay files lets a matching installed announcement play.
+// The caller receives the skipped paths and reasons for its diagnostics.
 //
 // When nothing matches, path is empty and reason says what is wrong with the most
 // specific candidate that does exist (or that none exists at all).

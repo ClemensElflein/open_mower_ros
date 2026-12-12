@@ -30,6 +30,7 @@ type Cartesia struct {
 	RetryDelay time.Duration
 }
 
+// Cartesia requests use a fixed API version and the firmware's playback sample rate.
 const (
 	// DefaultCartesiaURL is the global API root.
 	DefaultCartesiaURL = "https://api.cartesia.ai"

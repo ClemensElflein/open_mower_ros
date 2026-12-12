@@ -10,10 +10,12 @@ import tempfile
 from pathlib import Path
 
 
+#: Initial vector document for a missing map and the source of the fully blocked grid.
 EMPTY_MAP = {'areas': [], 'docking_stations': []}
 
 
 def _reject_duplicate_keys(pairs):
+    """Reject ambiguous JSON objects before repeated properties can overwrite values."""
     obj = {}
     for key, value in pairs:
         if key in obj:
@@ -23,24 +25,29 @@ def _reject_duplicate_keys(pairs):
 
 
 def _reject_nonfinite(value):
+    """Reject the nonstandard NaN and infinity constants accepted by the JSON decoder."""
     raise ValueError(f'invalid JSON constant {value}')
 
 
 def parse_json(raw):
+    """Decode map JSON with duplicate-key and nonfinite-constant checks."""
     return json.loads(raw, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nonfinite)
 
 
 def encode_map(document):
+    """Format a map for storage as indented JSON with a trailing newline."""
     return json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + '\n'
 
 
 def revision_of(document):
+    """Hash canonical map content independently of whitespace and property order."""
     canonical = json.dumps(document, ensure_ascii=False, allow_nan=False,
                            sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _validate_collection(document, key):
+    """Check record IDs and property types, then return the unique IDs."""
     records = document.get(key)
     if not isinstance(records, list):
         raise ValueError(f'{key} must be a list')
@@ -62,22 +69,26 @@ def _validate_collection(document, key):
 
 
 def _finite_number(value):
+    """Accept finite JSON numbers while excluding booleans."""
     return type(value) in (float, int) and math.isfinite(value)
 
 
 def xy(point):
+    """Extract a finite pair of map coordinates in metres."""
     if not isinstance(point, dict) or not all(_finite_number(point.get(axis)) for axis in ('x', 'y')):
         raise ValueError('map coordinates must contain finite x and y values')
     return point['x'], point['y']
 
 
 def ring_points(points):
+    """Convert a list of map point records to ordered XY pairs."""
     if not isinstance(points, list):
         raise ValueError('polygon outline must be a list')
     return [xy(point) for point in points]
 
 
 def validate_document(document):
+    """Check map structure, coordinates, feature IDs and the selected dock reference."""
     if not isinstance(document, dict):
         raise ValueError('map must be an object')
     _validate_collection(document, 'areas')
@@ -103,6 +114,7 @@ def validate_document(document):
 
 
 def selected_dock(document):
+    """Return the selected station, defaulting to the first, or None for an empty list."""
     docks = document['docking_stations']
     if not docks:
         return None
@@ -113,6 +125,7 @@ def selected_dock(document):
 
 
 def _sync_directory(path):
+    """Flush the parent directory after replacing a saved map or backup."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
@@ -121,6 +134,7 @@ def _sync_directory(path):
 
 
 def _atomic_write(path, data, mode=0o600):
+    """Sync the new bytes and permissions before atomically replacing the target file."""
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -135,16 +149,23 @@ def _atomic_write(path, data, mode=0o600):
 
 
 class RevisionConflict(ValueError):
+    """Indicate that an edit was based on a stale map revision."""
+
     def __init__(self, revision):
+        """Expose the current revision so the caller can reload before retrying."""
         super().__init__('map changed; read the current revision before saving')
         self.revision = revision
 
 
 class MapStore:
+    """Serialize local map edits and retain the original and most recent prior file."""
+
     def __init__(self, path):
+        """Resolve the map location shared by readers, writers and the lock file."""
         self.path = Path(path).expanduser().resolve()
 
     def _read(self):
+        """Return the checked map and source bytes, using a fresh empty map if absent."""
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
@@ -154,10 +175,12 @@ class MapStore:
         return document, raw
 
     def read(self):
+        """Return a validated document and its content revision."""
         document, _ = self._read()
         return document, revision_of(document)
 
     def save(self, proposed, expected_revision, validate_geometry):
+        """Check revision and geometry under lock, back up changes and return the saved revision."""
         validate_document(proposed)
         revision = revision_of(proposed)
         self.path.parent.mkdir(parents=True, exist_ok=True)

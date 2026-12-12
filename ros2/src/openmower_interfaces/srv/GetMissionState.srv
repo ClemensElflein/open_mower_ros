@@ -1,2 +1,3 @@
+# Read the same mission snapshot that the controller publishes on mission/state.
 ---
 openmower_interfaces/MissionState state

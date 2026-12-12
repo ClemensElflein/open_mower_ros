@@ -20,6 +20,7 @@ type playFlags struct {
 	discoveryWait time.Duration
 }
 
+// add binds the connection, volume and discovery flags shared by playback commands.
 func (f *playFlags) add(cmd *cobra.Command) {
 	cmd.PersistentFlags().StringVar(&f.soundIDs, "sound-ids", defaultSoundIDsPath, "path to the shared definition (sound_service.json)")
 	cmd.PersistentFlags().StringVar(&f.bind, "bind", "0.0.0.0", "local IP to bind for discovery")
@@ -28,6 +29,7 @@ func (f *playFlags) add(cmd *cobra.Command) {
 	cmd.PersistentFlags().IntVar(&f.masterVolume, "master-volume", -1, "master volume 0..100 to set first (default: unchanged)")
 }
 
+// options copies the shared flags into a request for the selected playback operation.
 func (f *playFlags) options() fwsync.PlayOptions {
 	return fwsync.PlayOptions{
 		SoundIDsPath: f.soundIDs,
@@ -55,6 +57,7 @@ func parseInt(name, s string) (int, error) {
 	return v, nil
 }
 
+// newPlayCmd groups live playback commands that leave stored sound definitions intact.
 func newPlayCmd() *cobra.Command {
 	f := &playFlags{}
 	cmd := &cobra.Command{
@@ -195,6 +198,7 @@ func newPlayCmd() *cobra.Command {
 	return cmd
 }
 
+// newStopCmd builds a stop-and-flush command that works without a sound definition.
 func newStopCmd() *cobra.Command {
 	f := &playFlags{}
 	cmd := &cobra.Command{

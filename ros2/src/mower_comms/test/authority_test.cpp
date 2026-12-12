@@ -8,8 +8,10 @@
 #include <stdexcept>
 
 using namespace mower_comms;
+/// Fail the test if a command, emergency or peer invariant is violated.
 void check(bool value) { if (!value) throw std::runtime_error("authority invariant failed"); }
 
+/// Exercise lease epochs, persistent emergencies, command expiry and blade direction timing.
 int main() {
   wire::PeerGate peers;
   const wire::Endpoint source{1, 2000};

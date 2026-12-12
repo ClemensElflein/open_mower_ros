@@ -21,9 +21,12 @@ from mission_ros_test import Fixture, until
 
 
 class TrackingFixture(Fixture):
+    """Control when a controller pose can be transformed into the map frame."""
+
     samples = [index * 0.1 for index in range(18)]
 
     def __init__(self):
+        """Prepare a delayed transform stream and a signal for unresolved observations."""
         super().__init__()
         self.x = 0.0
         self.emergency_active = False
@@ -35,6 +38,7 @@ class TrackingFixture(Fixture):
         self.unresolved_seen = threading.Event()
 
     def plant(self):
+        """Broadcast the tracking frame behind the current plant time."""
         super().plant()
         transform = TransformStamped()
         transform.header.stamp = (self.get_clock().now() - self.delay).to_msg()
@@ -44,6 +48,7 @@ class TrackingFixture(Fixture):
         self.transforms.sendTransform(transform)
 
     def tracking_pose(self):
+        """Select a known, delayed or unavailable frame for controller feedback."""
         pose = super().tracking_pose()
         if self.mode == "delayed":
             pose.header.frame_id = "tracking_odom"
@@ -54,7 +59,10 @@ class TrackingFixture(Fixture):
 
 
 class StorageFixture(TrackingFixture):
+    """Compare cut goal admission with the ownership record on disk."""
+
     def __init__(self):
+        """Track checkpoint ownership and the number of submitted cut goals."""
         super().__init__()
         self.mode = "map"
         self.checkpoint = None
@@ -62,26 +70,31 @@ class StorageFixture(TrackingFixture):
         self.cut_requests = 0
 
     def blade_evidence(self, hardware, output, active):
+        """Optionally detach the reported blade speed from its request ID."""
         super().blade_evidence(hardware, output, active)
         if self.wrong_blade_request and hardware.blade_request_state == HardwareStatus.BLADE_POWER_SENT:
             hardware.blade_request_id = 0
 
     def follow_goal(self, goal):
+        """Count cutting requests at the point of goal admission."""
         if goal.goal_checker_id == "cut_goal_checker":
             self.cut_requests += 1
         return super().follow_goal(goal)
 
     def follow(self, goal):
+        """Require the saved action UUID to match the accepted cutting goal."""
         if goal.request.goal_checker_id == "cut_goal_checker":
             identity = self.pending_action()
             assert identity == f"follow_path:{bytes(goal.goal_id.uuid).hex()}", identity
         return super().follow(goal)
 
     def pending_action(self):
+        """Read the pending action identity from the durable checkpoint."""
         return shlex.split(self.checkpoint.read_text().splitlines()[1])[9]
 
 
 def scenario(fixture):
+    """Allow delayed transforms and pause before crediting an unresolvable pose."""
     fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                         "ready with live RTK and odometry")
     assert fixture.send("StartMowing", "frame-start").accepted
@@ -105,10 +118,12 @@ def scenario(fixture):
 
 
 def seen(markers, marker):
+    """Check whether the storage fixture has recorded the named write stage."""
     return markers.exists() and marker in markers.read_text().splitlines()
 
 
 def pause_pending_ownership(fixture, markers, release):
+    """Pause during the ownership write and ensure that no cut goal escapes."""
     fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                         "ready with live RTK and odometry")
     assert fixture.send("StartMowing", "start-before-ownership-pause").accepted
@@ -136,6 +151,7 @@ def pause_pending_ownership(fixture, markers, release):
 
 
 def storage_scenario(fixture, markers, paused):
+    """Check restored progress and blade evidence across delayed checkpoint writes."""
     restored = fixture.await_state(
         lambda value: value.session_id != paused.session_id and value.substate != "PreviousActionPending"
         and (value.state == "Emergency" or (value.state == "Paused" and "Resume" in value.allowed_commands)),
@@ -173,6 +189,7 @@ def storage_scenario(fixture, markers, paused):
 
 
 def main():
+    """Run tracking and storage scenarios with the supplied mission executable."""
     executable, chart, *delay = map(Path, sys.argv[1:])
     rclpy.init()
     fixture = StorageFixture() if delay else TrackingFixture()

@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// TestParseFileStats checks the four firmware counters and the human-readable summary.
 func TestParseFileStats(t *testing.T) {
 	// The order the low level fills uint32_t[4] with.
 	values := []uint32{
@@ -26,6 +27,7 @@ func TestParseFileStats(t *testing.T) {
 	}
 }
 
+// TestParseFileStatsRejectsWrongCount checks that a partial statistics response fails.
 func TestParseFileStatsRejectsWrongCount(t *testing.T) {
 	if _, err := ParseFileStats(make([]uint32, 3)); err == nil {
 		t.Fatal("three values must be rejected")

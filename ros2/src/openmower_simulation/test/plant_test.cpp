@@ -5,6 +5,7 @@ using openmower::sim::Clock;
 using openmower::sim::Plant;
 using namespace std::chrono_literals;
 
+/// Verify that the initial chassis pose leaves the configured contact location unchanged.
 TEST(Plant, FastPlantInitialPosePreservesDockContact) {
   Plant plant(false, {-2.0, 3.0, 0.5}, {4.0, 5.0, -0.75});
   const auto now = Clock::now();
@@ -26,6 +27,7 @@ TEST(Plant, FastPlantInitialPosePreservesDockContact) {
   EXPECT_TRUE(docked.charging);
 }
 
+/// Check that blade feedback follows physical acceleration and measurable coast-down.
 TEST(Plant, FeedbackRequiresMotionAndSpindownIsObservable) {
   Plant plant(false, 0, 0, 0);
   plant.heartbeat(0, 0);
@@ -47,6 +49,7 @@ TEST(Plant, FeedbackRequiresMotionAndSpindownIsObservable) {
   EXPECT_EQ(plant.snapshot().wheel_vx, 0);
   EXPECT_EQ(plant.snapshot().rpm, 0);
 }
+/// Check independent expiry of Gazebo motion and charging contact observations.
 TEST(Plant, ExternalSensorsAndContactExpireIndependently) {
   Plant plant(true, 2, 3, 0);
   plant.heartbeat(0, 0);
@@ -63,6 +66,7 @@ TEST(Plant, ExternalSensorsAndContactExpireIndependently) {
   EXPECT_FALSE(plant.snapshot().charging);
 }
 
+/// Require measured coast-down through rest before the rotor can reverse.
 TEST(Plant, ReversalMeasuresCoastingDirectionAndRestBeforeNegativeRPM) {
   Plant plant(false, 0, 0, 0);
   plant.heartbeat(0, 0);
@@ -82,6 +86,7 @@ TEST(Plant, ReversalMeasuresCoastingDirectionAndRestBeforeNegativeRPM) {
   EXPECT_LT(plant.snapshot().rpm, -500.);
 }
 
+/// Verify that wheel slip produces no chassis motion for the simulated GPS receiver.
 TEST(Plant, SpinningWheelsCannotSupplyChassisOrGNSSMotion) {
   Plant plant(false, 0, 0, 0);
   plant.heartbeat(0, 0);
@@ -95,6 +100,7 @@ TEST(Plant, SpinningWheelsCannotSupplyChassisOrGNSSMotion) {
   EXPECT_DOUBLE_EQ(sample.motion.yaw_rate, 0.);
 }
 
+/// Require a clock, pose and wheel feedback before external physics becomes live.
 TEST(Plant, ExternalStartupRequiresRealClockPoseAndWheelObservations) {
   Plant plant(true, 2, 3, 0);
   plant.heartbeat(0, 0);
@@ -127,6 +133,7 @@ TEST(Plant, ExternalStartupRequiresRealClockPoseAndWheelObservations) {
   EXPECT_DOUBLE_EQ(plant.snapshot().x, 2.1);
 }
 
+/// Check that clock reset invalidates samples until a new physics sequence arrives.
 TEST(Plant, ResetClockNeedsFreshPhysicsBeforeRestoringFeedback) {
   Plant plant(true, 0, 0, 0);
   const auto now = Clock::now();
@@ -149,6 +156,7 @@ TEST(Plant, ResetClockNeedsFreshPhysicsBeforeRestoringFeedback) {
   EXPECT_DOUBLE_EQ(plant.snapshot().x, 0);
 }
 
+/// Check that a rewind to zero drops buffered physics and immediately stops motion.
 TEST(Plant, RewindToZeroStopsImmediatelyAndDropsBufferedPhysics) {
   Plant plant(true, 0, 0, 0);
   plant.heartbeat(0, 0);

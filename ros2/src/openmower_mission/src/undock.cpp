@@ -25,6 +25,7 @@ std::vector<UndockPose> undock_trajectory(UndockPose start, double straight_dist
       const auto heading = start.heading + (arc ? rotation * fraction : rotation);
       auto position = base;
       if (arc && std::abs(rotation) > 1e-6) {
+        // The mower travels backwards, so displacement opposes the heading tangent.
         const auto radius = length / rotation;
         position.x -= radius * (std::sin(heading) - std::sin(start.heading));
         position.y += radius * (std::cos(heading) - std::cos(start.heading));

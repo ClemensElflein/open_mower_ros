@@ -13,6 +13,7 @@ import (
 // case).
 type enum map[string]uint8
 
+// newEnum indexes firmware byte values by lower-case name.
 func newEnum(values map[string]int) enum {
 	e := make(enum, len(values))
 	for name, value := range values {
@@ -21,11 +22,13 @@ func newEnum(values map[string]int) enum {
 	return e
 }
 
+// value resolves a case-insensitive name and reports whether it exists.
 func (e enum) value(name string) (uint8, bool) {
 	v, ok := e[strings.ToLower(name)]
 	return v, ok
 }
 
+// names lists the accepted lower-case names in stable order for diagnostics.
 func (e enum) names() []string {
 	out := make([]string, 0, len(e))
 	for n := range e {

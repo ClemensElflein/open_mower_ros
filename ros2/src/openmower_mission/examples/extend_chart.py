@@ -6,6 +6,7 @@ from xml.etree import ElementTree
 
 
 def create_example(source, output):
+    """Write a chart that routes Ready through InspectIdle on the idle_entered event."""
     document = ElementTree.parse(source)
     root = document.getroot()
     ready = root.find("./State[@name='Ready']")
@@ -27,8 +28,10 @@ def create_example(source, output):
 
 
 if __name__ == "__main__":
+    #: Command-line interface for selecting source and destination charts.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chart", type=Path)
     parser.add_argument("output", type=Path)
+    #: Paths for this chart conversion.
     options = parser.parse_args()
     create_example(options.chart, options.output)

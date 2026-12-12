@@ -28,9 +28,12 @@ namespace ros_ntrip_client
 namespace
 {
 
+/// Coordinate process-wide OpenSSL initialization across caster connections.
 std::once_flag g_openssl_init_once;
+/// Read timeout sentinel distinct from EOF and general transport errors.
 constexpr ssize_t kReadTimeoutResult = -2;
 
+/// Encode the HTTP Basic authorization payload without line breaks.
 std::string base64Encode(const std::string& input)
 {
   static const char alphabet[] =
@@ -66,6 +69,7 @@ std::string base64Encode(const std::string& input)
   return output;
 }
 
+/// Convert fractional seconds to a nonnegative socket timeout in seconds and microseconds.
 timeval toTimeval(double seconds)
 {
   const double bounded = std::max(0.0, seconds);
@@ -75,6 +79,7 @@ timeval toTimeval(double seconds)
   return tv;
 }
 
+/// Wait for read or write readiness up to the configured timeout.
 bool waitForSocket(int socket_fd, bool write_ready, double timeout_sec)
 {
   fd_set fds;
@@ -89,6 +94,7 @@ bool waitForSocket(int socket_fd, bool write_ready, double timeout_sec)
   return rc > 0;
 }
 
+/// Ensure the requested mountpoint is an absolute HTTP path.
 std::string trimMountpoint(const std::string& mountpoint)
 {
   if (mountpoint.empty())
@@ -102,6 +108,7 @@ std::string trimMountpoint(const std::string& mountpoint)
   return "/" + mountpoint;
 }
 
+/// Locate the first body byte after an ICY status line or HTTP header block.
 std::size_t findHeaderEnd(const std::string& response)
 {
   if (response.rfind("ICY 200 OK\r\n", 0) == 0)
@@ -129,6 +136,7 @@ std::size_t findHeaderEnd(const std::string& response)
   return std::string::npos;
 }
 
+/// Limit diagnostic text length and flatten newlines in a caster response.
 std::string sanitizeSnippet(const std::string& input, std::size_t max_length)
 {
   std::string snippet = input.substr(0, std::min(input.size(), max_length));
@@ -142,6 +150,7 @@ std::string sanitizeSnippet(const std::string& input, std::size_t max_length)
   return snippet;
 }
 
+/// Check a header block for any of the supplied response markers.
 bool containsAny(const std::string& haystack, const std::initializer_list<const char*> needles)
 {
   for (const char* needle : needles)
@@ -154,6 +163,7 @@ bool containsAny(const std::string& haystack, const std::initializer_list<const 
   return false;
 }
 
+/// Consume one OpenSSL error and format it for a status event.
 std::string currentSslError()
 {
   const unsigned long error_code = ERR_get_error();
@@ -167,6 +177,7 @@ std::string currentSslError()
   return std::string(error_buffer.data());
 }
 
+/// Copy the configured client-key passphrase into OpenSSL's bounded buffer.
 int sslPasswordCallback(char* buffer, int size, int, void* userdata)
 {
   if (buffer == nullptr || userdata == nullptr || size <= 0)

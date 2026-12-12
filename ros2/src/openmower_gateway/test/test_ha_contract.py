@@ -20,6 +20,7 @@ from test_mosquitto import Broker, Mower
 
 
 def wait(condition, description, timeout=30):
+    """Retry a startup check until it returns a value or the deadline expires."""
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -33,11 +34,15 @@ def wait(condition, description, timeout=30):
 
 
 class HomeAssistant:
+    """Drive a disposable Home Assistant instance through its HTTP and WebSocket APIs."""
+
     def __init__(self, base_url):
+        """Set the address of the disposable Home Assistant instance."""
         self.base = base_url.rstrip('/')
         self.token = None
 
     def request(self, path, body=None, raw=None):
+        """Send an API request and decode its JSON response."""
         headers = {'Authorization': f'Bearer {self.token}'} if self.token else {}
         if body is not None:
             raw = json.dumps(body).encode()
@@ -47,6 +52,7 @@ class HomeAssistant:
             return json.load(response)
 
     def onboard(self):
+        """Complete first-run setup and obtain the test user's access token."""
         steps = wait(lambda: self.request('/api/onboarding'), 'test instance onboarding')
         assert any(step['step'] == 'user' and not step['done'] for step in steps), (
             'Use a fresh disposable Home Assistant config directory'
@@ -60,17 +66,21 @@ class HomeAssistant:
         self.token = self.request('/auth/token', raw=encoded)['access_token']
 
     def flow(self, name, fields):
+        """Require the integration setup flow to create a configuration entry."""
         flow = self.request('/api/config/config_entries/flow', {'handler': name, 'show_advanced_options': False})
         result = self.request('/api/config/config_entries/flow/' + flow['flow_id'], fields)
         assert result['type'] == 'create_entry', result.get('errors')
 
     def service(self, name, fields):
+        """Call a Home Assistant service with the supplied fields."""
         return self.request('/api/services/' + name, fields)
 
     def state(self, name):
+        """Read the current value and attributes of one entity."""
         return self.request('/api/states/' + name)
 
     def websocket(self, connector):
+        """Open an authenticated connection for registry and restart operations."""
         url = urllib.parse.urlsplit(self.base)
         scheme = 'wss' if url.scheme == 'https' else 'ws'
         websocket = connector(f'{scheme}://{url.netloc}/api/websocket', proxy=None)
@@ -80,6 +90,7 @@ class HomeAssistant:
         return websocket
 
     def registry(self, connector):
+        """Read the entity registry over the Home Assistant WebSocket API."""
         with self.websocket(connector) as websocket:
             websocket.send(json.dumps({'id': 1, 'type': 'config/entity_registry/list'}))
             result = json.loads(websocket.recv(timeout=8))
@@ -87,6 +98,7 @@ class HomeAssistant:
                     for entry in result['result'] if entry['platform'] == 'openmower'}
 
     def restart(self, client):
+        """Request a restart and wait for the connection to close."""
         from websockets.exceptions import ConnectionClosed
 
         with self.websocket(client.connect) as websocket:
@@ -97,13 +109,17 @@ class HomeAssistant:
 
 
 class TransitionMower(Mower):
+    """Expose mission changes to Home Assistant and record accepted commands."""
+
     def __init__(self, accepted):
+        """Connect the mower fixture to the accepted-command log."""
         super().__init__()
         self.state = 'Docked'
         self.allowed = ['StartMowing']
         self.accepted = accepted
 
     def command(self, req, res):
+        """Record successful mission requests for the automation checks."""
         res = super().command(req, res)
         if res.accepted:
             self.accepted.append(req.command)
@@ -118,6 +134,7 @@ class TransitionMower(Mower):
         return res
 
     def tick(self):
+        """Publish the mower and battery values used by the Home Assistant entities."""
         stamp = self.get_clock().now().to_msg()
         msg = MissionState(state=self.state, revision=self.revision, allowed_commands=self.allowed,
                            job_id='ha-fixture-job', session_id='ha-fixture-session')
@@ -143,6 +160,7 @@ class TransitionMower(Mower):
 
 
 def ros_mower(port, prefix, database, accepted, stop):
+    """Run the gateway and mower fixture until the test requests shutdown."""
     from rclpy.signals import SignalHandlerOptions
 
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', 'mqtt_prefix:=mower-local',
@@ -170,6 +188,7 @@ def ros_mower(port, prefix, database, accepted, stop):
 @pytest.mark.skipif(os.environ.get('OPENMOWER_HA_CONTRACT') != '1',
                     reason='requires a disposable isolated Home Assistant with HACS OpenMower v0.6.3')
 def test_home_assistant_registry_automation_and_mower_state_survive_restart(tmp_path):
+    """Check entity identity, automation and state after a Home Assistant restart."""
     client = pytest.importorskip('websockets.sync.client')
     port = int(os.environ.get('OPENMOWER_HA_MQTT_PORT', '11883'))
     api = HomeAssistant(os.environ.get('OPENMOWER_HA_URL', 'http://127.0.0.1:8123'))

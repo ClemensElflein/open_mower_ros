@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+/// Build a checksummed NAV-PVT frame at the given GPS week millisecond with selectable position validity.
 inline std::array<uint8_t, 100> pvt(uint32_t epoch, bool valid_position = true) {
   std::array<uint8_t, 100> frame{0xb5, 0x62, 1, 7, 92, 0};
   const auto word = [&](size_t offset, uint32_t value) {

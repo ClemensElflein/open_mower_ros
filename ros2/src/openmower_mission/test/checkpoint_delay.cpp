@@ -16,6 +16,7 @@
 
 namespace {
 
+/// Wait up to three seconds for the test harness to release a delayed checkpoint.
 void wait_for_release(const char* release) {
   using namespace std::chrono_literals;
   const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -26,6 +27,7 @@ void wait_for_release(const char* release) {
 
 }  // namespace
 
+/// Interpose on checkpoint syncs to inject controlled delays or failure at specific mission stages.
 extern "C" int fsync(int fd) {
   using Sync = int (*)(int);
   static const auto sync = reinterpret_cast<Sync>(dlsym(RTLD_NEXT, "fsync"));

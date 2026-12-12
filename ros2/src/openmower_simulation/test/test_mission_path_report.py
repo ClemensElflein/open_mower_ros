@@ -9,15 +9,18 @@ from mission_path_report import PoseSample, buffered_swath, field_geometry, meas
 
 
 def rectangle(xmin, ymin, xmax, ymax):
+    """Build a four-vertex map ring from rectangle bounds."""
     return [{"x": x, "y": y} for x, y in ((xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax))]
 
 
 def area(identifier, kind, bounds, *, holes=(), **properties):
+    """Create a test area with optional cutouts and map properties."""
     return {"id": identifier, "properties": {"type": kind, **properties}, "outline": rectangle(*bounds),
             "holes": [rectangle(*hole) for hole in holes]}
 
 
 def test_swath_stays_inside_mowable_lawn_and_out_of_holes():
+    """Clip deck coverage to the lawn and exclude its holes."""
     field = {
         "areas": [
             area("lawn", "mow", (0, 0, 2, 1), holes=[(0.7, 0.4, 0.9, 0.6)]),
@@ -38,6 +41,7 @@ def test_swath_stays_inside_mowable_lawn_and_out_of_holes():
 
 
 def test_obstacle_cutouts_can_allow_access_but_are_excluded_from_cutting():
+    """Permit travel through an access cutout without counting it as lawn."""
     field = {
         "areas": [
             area("lawn", "mow", (0, 0, 4, 2)),
@@ -68,6 +72,7 @@ def test_obstacle_cutouts_can_allow_access_but_are_excluded_from_cutting():
     PoseSample(40_000_000, math.nan, 0.0, True, "before restart"),
 ])
 def test_disjoint_or_missing_poses_do_not_credit_an_interval(resumption):
+    """Prevent a missing or discontinuous pose from creating a cut strip."""
     paths, isolated = measured_paths([
         PoseSample(20_000_000, 0.0, 0.0, True, "before restart"), resumption,
     ])
@@ -77,6 +82,7 @@ def test_disjoint_or_missing_poses_do_not_credit_an_interval(resumption):
 
 
 def test_blade_transition_or_missing_state_gets_unknown_travel():
+    """Mark intervals with inconsistent endpoint feedback as unknown."""
     states = [False, False, None, True, True, False]
     positions = [(i * 0.02, 0.0) for i in range(len(states))]
     paths, isolated = measured_paths([
@@ -90,6 +96,7 @@ def test_blade_transition_or_missing_state_gets_unknown_travel():
 
 
 def test_png_quantifies_unique_cut_and_its_overlap_with_plan_and_target(tmp_path):
+    """Check the rendered plot and unique overlap with the plan and target."""
     field = {"areas": [area("lawn", "mow", (0, 0, 2, 1))]}
     path = [(0.25 + 0.05 * i, 0.5) for i in range(6)]
     samples = [PoseSample(i * 20_000_000, *p, True, session)
@@ -118,6 +125,7 @@ def test_png_quantifies_unique_cut_and_its_overlap_with_plan_and_target(tmp_path
     ([PoseSample(0, 0, 0, False), PoseSample(20_000_000, 0.05, 0, False)], 0.0),
 ])
 def test_missing_cut_evidence_is_distinct_from_zero_coverage(tmp_path, samples, expected):
+    """Distinguish an observed zero cut from a lack of measurements."""
     totals = write_path_report(
         tmp_path / "mowing-path.png",
         field={"areas": [area("lawn", "mow", (0, 0, 2, 1))]},
@@ -129,6 +137,7 @@ def test_missing_cut_evidence_is_distinct_from_zero_coverage(tmp_path, samples, 
 
 
 def test_report_can_render_a_run_that_produced_no_telemetry(tmp_path):
+    """Require a readable report even when no samples were recorded."""
     output = tmp_path / "mowing-path.png"
     totals = write_path_report(output, field=None, plan=None, samples=[], tool_width_m=None,
                                scenario="Unit fixture", outcome="Failed", evidence_status="Telemetry unavailable")

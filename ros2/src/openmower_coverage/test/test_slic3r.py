@@ -12,6 +12,7 @@ from test_coverage import HOLE, OUTLINE, SETTINGS, samples
 
 @pytest.mark.parametrize('fill_type', [0, 1])
 def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
+    """Require repeatable fills and separate paths for independent outlines."""
     worker = os.environ.get('OPENMOWER_SLIC3R_WORKER')
     if not worker:
         pytest.skip('set OPENMOWER_SLIC3R_WORKER to a built slic3r_paths executable')
@@ -30,6 +31,7 @@ def test_pinned_slic3r_fills_and_separates_outline_loops(fill_type):
 
 
 def test_outline_range_keeps_the_footprint_inside_the_authorized_boundary():
+    """Check swept clearance at the limits of the outline settings."""
     settings = replace(SETTINGS, outer_offset=-1.0, outline_count=255, overlap_count=255,
                        skip_fill=True, skip_area=False, skip_holes=False)
     settings.validate()
@@ -46,6 +48,7 @@ def test_outline_range_keeps_the_footprint_inside_the_authorized_boundary():
 
 
 def test_sharp_outline_corners_preserve_the_vertex_while_rounded_corners_stay_continuous():
+    """Split sharp turns at their shared vertex and preserve smooth turns."""
     source = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.99, 1.025), (0.97, 1.05), (0.94, 1.075)]
     legs = list(split_at_sharp_turns(source))
     assert legs == [source[:2], source[1:]]

@@ -34,6 +34,7 @@ type ElevenLabs struct {
 	RetryDelay time.Duration
 }
 
+// ElevenLabs requests use a bounded timeout and a WAV format suited to firmware playback.
 const (
 	// DefaultElevenLabsURL is the global API root.
 	DefaultElevenLabsURL = "https://api.elevenlabs.io"
@@ -138,6 +139,8 @@ func (e ElevenLabs) Synthesize(ctx context.Context, id fwsync.TTSIdentity, wav s
 	return time.Since(start), nil
 }
 
+// Voice contains the identifiers, display metadata and verified languages of an ElevenLabs
+// voice.
 type Voice struct {
 	VoiceID  string            `json:"voice_id"`
 	Name     string            `json:"name"`

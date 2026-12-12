@@ -17,6 +17,7 @@ from rosgraph_msgs.msg import Clock
 from ros_process import interrupt_process, start_process
 
 
+#: Bridge configuration for a second publisher on Gazebo's global clock topic.
 COMPETITOR = '''\
 - ros_topic_name: /fixture/ignored_clock
   gz_topic_name: /clock
@@ -27,11 +28,13 @@ COMPETITOR = '''\
 
 
 def timestamp(stamp):
+    """Convert a clock sample to integer nanoseconds."""
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 @contextmanager
 def running(log_path, *command):
+    """Log a child process, check that it stays alive and stop it on exit."""
     with log_path.open('w') as log:
         process = start_process(command, log)
         try:
@@ -48,7 +51,10 @@ def running(log_path, *command):
 
 
 class Probe:
+    """Compare simulation time with received observations during physics startup."""
+
     def __init__(self):
+        """Monitor startup timing and inject a competing clock source."""
         self.node = rclpy.create_node('physics_startup_probe')
         self.clock = []
         self.truth = []
@@ -65,6 +71,7 @@ class Probe:
         self.node.create_timer(0.04, lambda: self.competing.publish(marker))
 
     def until(self, description, predicate, timeout):
+        """Wait for a clock or sensor condition and report recent timestamps on failure."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             rclpy.spin_once(self.node, timeout_sec=0.05)
@@ -74,11 +81,13 @@ class Probe:
 
 
 def advertised_competitor():
+    """Check that Gazebo can see the competing clock publisher."""
     publishers = subprocess.run(['gz', 'topic', '-i', '-t', '/clock'], capture_output=True, text=True, timeout=3)
     return publishers.returncode == 0 and 'gz.msgs.Clock' in publishers.stdout and 'tcp://' in publishers.stdout
 
 
 def run(artifacts):
+    """Exercise world clock selection while another global clock is present."""
     yaml = artifacts / 'competitor.yaml'
     yaml.write_text(COMPETITOR)
     probe = Probe()
@@ -108,6 +117,7 @@ def run(artifacts):
 
 
 def main():
+    """Set up ROS and collect the physics startup logs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts', type=Path, required=True)
     args = parser.parse_args()

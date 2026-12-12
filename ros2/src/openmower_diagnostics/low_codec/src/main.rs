@@ -25,13 +25,20 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Length of one aligned aggregation window in seconds.
 const WINDOW: u64 = 86_400;
+/// Minimum accepted report count for a publishable window.
 const MIN_BATCH: u64 = 100;
+/// Withhold the entire histogram if any category has fewer reports.
 const MIN_CELL: u128 = 20;
+/// Seconds allowed for late uploads after a window closes.
 const GRACE: u64 = WINDOW + 900;
+/// Maximum collection age in seconds, measured from the window start.
 const MAX_SHARES_AGE: u64 = 3 * WINDOW;
+/// Lifetime of published totals and spent-window markers in seconds.
 const RELEASE_RETENTION: u64 = 90 * WINDOW;
 
+/// Each metric has its own task and two ordered categories.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Metric {
@@ -41,6 +48,7 @@ enum Metric {
 }
 
 impl Metric {
+    /// Return the metric key used in the published JSON and file names.
     fn name(self) -> &'static str {
         match self {
             Self::HardwareFeedback => "hardware_feedback",
@@ -49,6 +57,7 @@ impl Metric {
         }
     }
 
+    /// Return category labels in the order of the histogram bins.
     fn cells(self) -> [&'static str; 2] {
         match self {
             Self::HardwareFeedback => ["available", "feedback_fault"],
@@ -58,10 +67,12 @@ impl Metric {
     }
 }
 
+/// Use the same two-aggregator histogram for encoding and collection.
 fn histogram() -> Result<Prio3Histogram> {
     Ok(Prio3Histogram::new_histogram(2, 2, 1)?)
 }
 
+/// One category selection for a single task and UTC window.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contribution {
@@ -72,6 +83,7 @@ struct Contribution {
     bin: usize,
 }
 
+/// Validate the window and split the observation into separately encrypted DAP shares.
 fn encode(input: Contribution) -> Result<Vec<u8>> {
     if input.window == 0 || input.window % WINDOW != 0 || input.bin >= 2 {
         return Err("invalid measurement window or bin".into());
@@ -104,6 +116,7 @@ fn encode(input: Contribution) -> Result<Vec<u8>> {
     Ok(packet.get_encoded()?)
 }
 
+/// Collection parameters for one metric and its aggregation task.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CollectConfig {
@@ -114,6 +127,7 @@ struct CollectConfig {
     collector_key: HpkeKeypair,
 }
 
+/// Publish both counts together only if they match the batch and meet both thresholds.
 fn release(metric: Metric, accepted: u64, totals: &[u128]) -> Option<serde_json::Value> {
     let labels = metric.cells();
     if totals.len() != labels.len()
@@ -130,6 +144,7 @@ fn release(metric: Metric, accepted: u64, totals: &[u128]) -> Option<serde_json:
     }))
 }
 
+/// Require a private collector directory and reject symbolic links.
 fn release_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
@@ -138,6 +153,7 @@ fn release_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove expired results and reservations while preserving unrelated files.
 fn expire_releases(directory: &Path) -> Result<()> {
     release_directory(directory)?;
     for item in fs::read_dir(directory)? {
@@ -161,6 +177,7 @@ fn expire_releases(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reserve the window on disk before requesting its aggregate from the leader.
 async fn collect(config: CollectConfig, start: u64, directory: &Path) -> Result<Option<serde_json::Value>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let age = now.checked_sub(start).ok_or("window is in the future")?;
@@ -193,6 +210,7 @@ async fn collect(config: CollectConfig, start: u64, directory: &Path) -> Result<
     Ok(release(config.metric, result.report_count(), result.aggregate_result()))
 }
 
+/// Read at most 8 KiB of input and reject any excess.
 fn bounded(mut input: impl Read) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     input.by_ref().take(8193).read_to_end(&mut bytes)?;
@@ -202,6 +220,7 @@ fn bounded(mut input: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Dispatch report encoding, aggregate collection or local retention cleanup.
 #[tokio::main(flavor = "current_thread")]
 async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -230,6 +249,7 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+/// Keep report and deployment details out of command-line errors.
 fn main() {
     // No errors include the report, input bins, keys or endpoint data.
     if run().is_err() {

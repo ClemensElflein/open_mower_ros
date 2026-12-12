@@ -8,12 +8,14 @@
 namespace openmower_mission {
 namespace {
 
+/// Project a point onto a nondegenerate edge as an unclamped fraction of its length.
 double along(Point position, Point start, Point end) {
   const auto dx = end.x - start.x;
   const auto dy = end.y - start.y;
   return ((position.x - start.x) * dx + (position.y - start.y) * dy) / (dx * dx + dy * dy);
 }
 
+/// Return distance to the finite edge, clamping the closest point to its endpoints.
 double edge_distance(Point position, Point start, Point end) {
   const auto fraction = std::clamp(along(position, start, end), 0.0, 1.0);
   return distance(position, {start.x + fraction * (end.x - start.x), start.y + fraction * (end.y - start.y)});

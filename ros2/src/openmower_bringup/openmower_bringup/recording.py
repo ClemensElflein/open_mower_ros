@@ -8,6 +8,7 @@ import tempfile
 from .configuration import ConfigError, mapping
 
 
+#: Read-only topics eligible for playback under the /replay namespace.
 OBSERVATIONS = (
     "/tf", "/tf_static", "/map", "/odom", "/hardware/status", "/hardware/telemetry",
     "/hardware/twist", "/hardware/imu", "/hardware/fix", "/hardware/gnss_local",
@@ -15,10 +16,12 @@ OBSERVATIONS = (
     "/localization/status", "/localization/pose", "/mission/state", "/mission/transitions",
     "/mission/active_plan", "/diagnostics", "/diagnostics_agg", "/simulation/observed_odom",
 )
+#: Diagnostic capture also includes timing and control inputs for offline inspection.
 DIAGNOSTICS = (*OBSERVATIONS, "/clock", "/hardware/command", "/teleop/joy")
 
 
 def recording_settings(config):
+    """Validate recording limits and convert MiB and fractional seconds to whole units."""
     values = mapping(config.get("recording", {}), "recording")
     mode = values.get("mode", "off")
     if mode not in ("off", "diagnostics", "all"):
@@ -28,6 +31,7 @@ def recording_settings(config):
         raise ConfigError("recording.directory must be an absolute path writable by the mower")
 
     def number(key, default, *, min_value=0, maximum=2**31 - 1):
+        """Read a bounded finite number and reject YAML booleans."""
         value = values.get(key, default)
         try:
             parsed = float(value)
@@ -38,6 +42,7 @@ def recording_settings(config):
         return parsed
 
     def positive_integer(key, default):
+        """Require a positive whole number for file counts and split sizes."""
         value = number(key, default, min_value=1)
         if not value.is_integer():
             raise ConfigError(f"recording.{key} must be a whole number")
@@ -51,6 +56,7 @@ def recording_settings(config):
 
 
 def recorder_commands(config, data, *, use_sim_time=False):
+    """Create a private session and return command lines for enabled bag and snapshot recorders."""
     settings = recording_settings(config)
     snapshot = bool(settings["snapshot_cache_bytes"] and settings["snapshot_seconds"])
     if settings["mode"] == "off" and not snapshot:
@@ -76,6 +82,7 @@ def recorder_commands(config, data, *, use_sim_time=False):
 
 
 def playback_command(bag):
+    """Inspect the bag and build a replay command with an isolated clock and topic list."""
     path = Path(bag).expanduser().resolve()
     if not ((path.is_dir() and (path / "metadata.yaml").is_file()) or
             (path.is_file() and path.suffix in (".mcap", ".db3"))):
@@ -89,8 +96,8 @@ def playback_command(bag):
         raise ConfigError(f"Cannot read the ROS 2 recording metadata in {path}.") from error
     has_clock = any(t.topic_metadata.name == "/clock" and t.topic_metadata.type == "rosgraph_msgs/msg/Clock"
                     and t.message_count > 0 for t in metadata.topics_with_message_count)
-    # Older Gazebo bags used wall time for storage and simulation time in the
-    # messages. Replaying their recorded clock preserves the sensor/TF time domain.
+    # Storage time can differ from simulated sensor and TF timestamps.
+    # Prefer the recorded clock so these messages stay in sync during replay.
     clock = [] if has_clock else ["--clock", "30"]
     topics = (*OBSERVATIONS, "/clock") if has_clock else OBSERVATIONS
     return ["ros2", "bag", "play", str(path), "--disable-keyboard-controls", *clock,

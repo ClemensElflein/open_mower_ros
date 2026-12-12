@@ -15,10 +15,12 @@
 
 using namespace openmower::v1;
 
+/// Throw with the failing serial protocol expectation.
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+/// Wrap a short VESC test payload with a length, CRC and terminator.
 std::vector<uint8_t> vesc_frame(Bytes body) {
   std::vector<uint8_t> frame{2, static_cast<uint8_t>(body.size())};
   frame.insert(frame.end(), body.begin(), body.end());
@@ -30,6 +32,7 @@ std::vector<uint8_t> vesc_frame(Bytes body) {
   return frame;
 }
 
+/// Check the mini controller's firmware handshake, feedback conversion and duty bytes via a PTY.
 void mini() {
   int master = -1, slave = -1;
   char path[128]{};
@@ -73,6 +76,7 @@ void mini() {
   ::close(slave);
 }
 
+/// Add NMEA framing and the payload's hexadecimal XOR checksum.
 std::string sentence(std::string payload) {
   uint8_t checksum{};
   for (const char c : payload) checksum ^= c;
@@ -80,6 +84,7 @@ std::string sentence(std::string payload) {
   return "$" + payload + "*" + hex[checksum >> 4] + hex[checksum & 15] + "\r\n";
 }
 
+/// Check GGA and GST pairing, missing accuracy and UTC rollover.
 void gps_uncertainty() {
   GpsFrames decoder;
   const auto now = Clock::now();
@@ -125,6 +130,7 @@ void gps_uncertainty() {
       std::isnan(calibrated_gga->horizontal_accuracy), "NMEA did not recover its capture time without GST");
 }
 
+/// Verify NAV-PVT ordering through week rollover, delayed bursts and untimed cold starts.
 void gps_pvt_epochs() {
   GpsFrames decoder;
   const auto now = Clock::now();
@@ -169,6 +175,7 @@ void gps_pvt_epochs() {
   require(decoder.consume(pvt(1200), now + 6100ms).has_value(), "valid sample after initial batch rejected");
 }
 
+/// Check that only corroborated early samples can correct a provisional receiver clock.
 void gps_pvt_startup_phase() {
   GpsFrames decoder;
   const auto now = Clock::now();
@@ -204,6 +211,7 @@ void gps_pvt_startup_phase() {
   require(after_gap && after_gap->captured == now + 6101ms, "quiet gap prevented startup phase correction");
 }
 
+/// Test command deadlines for local and offset clocks across heartbeat renewal.
 void command_ages() {
   const auto now = Clock::now();
   const auto stamp = [](Clock::time_point point) {
@@ -222,6 +230,7 @@ void command_ages() {
   require(!remote.issued(stamp(shifted + 10ms), now + 300ms), "held remote command");
 }
 
+/// Run the serial fixtures and check framing, checksum rejection and wheel aiding bytes.
 int main() {
   mini();
   gps_uncertainty();

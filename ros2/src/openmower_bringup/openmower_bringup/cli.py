@@ -1,3 +1,5 @@
+"""Local commands for mower setup, configuration checks and installation backups."""
+
 import argparse
 import json
 from pathlib import Path
@@ -17,6 +19,7 @@ from .configuration import (
 
 
 def main(args=None):
+    """Run a local settings or backup command and return exit code 2 on a handled error."""
     parser = argparse.ArgumentParser(description="Manage local OpenMower settings and backups")
     command = parser.add_subparsers(dest="operation", required=True)
     init = command.add_parser("init", help="Create an uncommissioned hardware configuration")

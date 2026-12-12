@@ -17,12 +17,16 @@ from mission_ros_test import Fixture, until
 
 
 class SkipFixture(Fixture):
+    """Provide two lawns and distinguish each segment by its first sample."""
+
     def __init__(self):
+        """Give successive cutting goals distinct samples so a skip is observable."""
         super().__init__()
         self.next_samples = [0.65, 0.9, 1.15, 1.4]
         self.cut_goals = []
 
     def get_map(self, request, reply):
+        """Add a second lawn to the mission fixture."""
         reply = super().get_map(request, reply)
         document = json.loads(reply.map_json)
         current = document["areas"][0]
@@ -31,6 +35,7 @@ class SkipFixture(Fixture):
         return reply
 
     def coverage(self, goal):
+        """Return identifiable cutting segments for the selected area."""
         request = goal.request
         assert request.area_id == "lawn" and request.map_revision == "fixture-map-v1"
         segments = []
@@ -46,12 +51,14 @@ class SkipFixture(Fixture):
                                    segments=segments)
 
     def follow(self, goal):
+        """Track active cuts separately from approach and dock goals."""
         if goal.request.goal_checker_id == "cut_goal_checker":
             self.cut_goals.append(bytes(goal.goal_id.uuid).hex())
         return super().follow(goal)
 
 
 def assert_skip(fixture, command, reason, active, identifier):
+    """Require cancellation and map confirmation before committing a skip."""
     goal = fixture.cut_goals[-1]
     result = fixture.send(command, f"skip-{identifier}")
     assert result.accepted, result
@@ -72,6 +79,7 @@ def assert_skip(fixture, command, reason, active, identifier):
 
 
 def scenario(fixture, executable, chart, directory):
+    """Check segment and area skips while preserving the active job."""
     process = subprocess.Popen([executable, "--ros-args", "-p", f"chart_path:={chart}",
                                 "-p", f"checkpoint_path:={directory / 'active-skip'}",
                                 "-p", "publish_yasmin_viewer:=false", "-p", "enable_mower:=true"])
@@ -109,6 +117,7 @@ def scenario(fixture, executable, chart, directory):
 
 
 def main():
+    """Run the installed mission node against the two-lawn fixture."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("chart", type=Path)

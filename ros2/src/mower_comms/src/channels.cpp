@@ -66,12 +66,14 @@ using openmower_interfaces::msg::EscTelemetry;
 using MissionState = openmower_interfaces::msg::MissionState;
 using MissionCommand = openmower_interfaces::srv::MissionCommand;
 
+/// Start an ESC sample with unavailable floating-point measurements marked as NaN.
 EscTelemetry empty_esc() {
   EscTelemetry result;
   result.rpm = result.current = result.temperature_pcb = result.temperature_motor = NAN;
   return result;
 }
 
+/// Validate an explicit unicast IPv4 address and return it in host byte order.
 uint32_t ip_address(const std::string& value) {
   in_addr ip{};
   if (inet_pton(AF_INET, value.c_str(), &ip) != 1 || ip.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(ip.s_addr))) {
@@ -80,22 +82,26 @@ uint32_t ip_address(const std::string& value) {
   return ntohl(ip.s_addr);
 }
 
+/// Subtract the steady-clock sample age from ROS time, clamping at the ROS epoch.
 rclcpp::Time sample_stamp(const rclcpp::Node& node, Clock::time_point sample = wire::observation_time) {
   const auto ros_now = node.now();
   const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - sample).count();
   return rclcpp::Time(std::max<int64_t>(0, ros_now.nanoseconds() - age), ros_now.get_clock_type());
 }
 
+/// Select the default metadata registration string for the bridge or V2 board.
 std::string firmware_default(const std::string& profile) {
   return profile == "v1" ? "openmower-v1-bridge" : "OPEN_MOWER_V2";
 }
 
+/// Keep process-wide ROS arguments from renaming or reconfiguring individual channel nodes.
 rclcpp::NodeOptions child_options() { return rclcpp::NodeOptions().use_global_arguments(false); }
 
 // Generated interfaces check service type and version. Filter their view of
 // discovery before they register an interest in any non-designated endpoint.
 class PeerDiscovery final : public serviceif::ServiceDiscovery {
  public:
+  /// Observe multicast announcements on the selected interface alongside xbot discovery.
   PeerDiscovery(serviceif::ServiceDiscovery& source, const std::string& bind, uint32_t peer, bool v2)
       : source_(source), peer_(peer), v2_(v2), observer_(config::sd_multicast_address, config::multicast_port) {
     if (!observer_.SetMulticastIfAddress(bind) || !observer_.Start() ||
@@ -104,9 +110,13 @@ class PeerDiscovery final : public serviceif::ServiceDiscovery {
     }
     watch_ = std::jthread([this](std::stop_token stop) { observe(stop); });
   }
+  /// Report whether conflicting metadata endpoints are still within the observation window.
   bool ambiguous() const { return Clock::now() < conflict_until_.load(); }
+  /// Subscribe a generated interface to the underlying discovery notifications.
   void RegisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.RegisterCallbacks(callback); }
+  /// Detach an interface from the underlying discovery notifications.
   void UnregisterCallbacks(serviceif::ServiceDiscoveryCallbacks* callback) override { source_.UnregisterCallbacks(callback); }
+  /// Supply the designated peer's service with a compatible parser version when available.
   std::unique_ptr<serviceif::ServiceInfo> GetServiceInfo(uint16_t id) override {
     auto info = advertised(id);
     if (info) {
@@ -116,27 +126,31 @@ class PeerDiscovery final : public serviceif::ServiceDiscovery {
     }
     return info;
   }
+  /// Return the original advertisement only for the requested ID and configured peer.
   std::unique_ptr<serviceif::ServiceInfo> advertised(uint16_t id) const {
     auto info = source_.GetServiceInfo(id);
     if (!info || info->service_id_ != id || info->ip != peer_ || info->port == 0) return {};
     return info;
   }
+  /// Check whether the advertised service requires a released V2 schema adapter.
   bool uses_released_contract(uint16_t id) const {
     const auto info = advertised(id);
     return info && parser_version(*info) != 0;
   }
 
  private:
+  /// Find the compatible generated parser version or zero when no adaptation applies.
   uint32_t parser_version(const serviceif::ServiceInfo& info) const {
     if (!v2_) return 0;
     return released_v2::current_version(info.service_id_, info.description.type, info.description.version);
   }
+  /// Watch for competing metadata ports advertised by the same configured address.
   void observe(std::stop_token stop) {
     std::vector<uint8_t> bytes;
     uint16_t last_port{};
     Clock::time_point last_seen{};
-    // Claimed services advertise every 10 seconds. Keep both observations
-    // visible briefly across that interval rather than trusting the last one.
+    // Claimed services advertise every 10 seconds. Retain both observations long
+    // enough to detect conflicting ports across consecutive announcements.
     constexpr auto lifetime = 12s;
     while (!stop.stop_requested()) {
       uint32_t source_ip{};
@@ -171,6 +185,7 @@ class PeerDiscovery final : public serviceif::ServiceDiscovery {
 template <class Base>
 class Channel : public Base {
  public:
+  /// Pair an xbot service interface with its ROS node and shared telemetry store.
   Channel(uint16_t id, const char* name, const std::string& ns, Context context, ChannelState& state)
       : Base(id, context), node(std::make_shared<rclcpp::Node>(std::string("mower_comms_") + name, ns, child_options())),
         state_(state) {}
@@ -178,7 +193,9 @@ class Channel : public Base {
   rclcpp::Node::SharedPtr node;
 
  protected:
+  /// Record a successful claim in the supervisor's shared state.
   void OnServiceConnected(uint16_t id) override { state_.connected(id, true); }
+  /// Notify the generated client and invalidate samples associated with the lost claim.
   void OnServiceDisconnected(uint16_t id) override {
     Base::OnServiceDisconnected(id);
     state_.connected(id, false);
@@ -188,10 +205,12 @@ class Channel : public Base {
 
 class Meta final : public Channel<MetaServiceInterfaceBase> {
  public:
+  /// Connect metadata requests to the configured robot profile and peer discovery.
   Meta(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings,
        const PeerDiscovery& discovery)
       : Channel(service_ids::META, "meta", ns, ctx, state), config_(settings), discovery_(discovery) {}
 
+  /// Check firmware and robot identity, discarding RPC results if the claim generation changed.
   void poll() {
     const auto old = state_.get();
     if (!old.claimed[service_ids::META]) return;
@@ -217,6 +236,7 @@ class Meta final : public Channel<MetaServiceInterfaceBase> {
   }
 
  private:
+  /// Register the configured robot variant before the board starts its peripherals.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterRobotFirmware(config_.firmware_variant.data(), config_.firmware_variant.size());
@@ -228,9 +248,11 @@ class Meta final : public Channel<MetaServiceInterfaceBase> {
 
 class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
  public:
+  /// Connect application heartbeats and firmware emergency reports.
   Emergency(const std::string& ns, Context ctx, ChannelState& state)
       : Channel(service_ids::EMERGENCY, "emergency", ns, ctx, state) {}
 
+  /// Send reason masks for the heartbeat, compatibility state and optional latch release.
   void send(bool clear, bool incompatible) {
     const uint16_t add = incompatible ? EmergencyReason::FIRMWARE_INCOMPATIBLE : 0;
     uint16_t remove = EmergencyReason::HIGH_LEVEL;
@@ -241,6 +263,7 @@ class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
   }
 
  private:
+  /// Store emergency reasons together with their projected observation time.
   void OnEmergencyReasonChanged(const uint16_t& reason) override {
     const std::scoped_lock lock(state_.mutex);
     state_.samples.emergency = reason;
@@ -250,10 +273,12 @@ class Emergency final : public Channel<EmergencyServiceInterfaceBase> {
 
 class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
  public:
+  /// Connect wheel calibration and control to stamped ROS twist feedback.
   Drive(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::DIFF_DRIVE, "drive", ns, ctx, state), config_(settings),
         twist_(node->create_publisher<geometry_msgs::msg::TwistStamped>("hardware/twist", rclcpp::SensorDataQoS())) {}
 
+  /// Scale forward speed and yaw demand to bounded wire commands.
   void send(const Target& target) {
     const double values[]{std::clamp(target.linear / config_.linear_per_duty, -1.0, 1.0), 0, 0, 0, 0,
         std::clamp(target.angular / config_.angular_per_duty, -1.0, 1.0)};
@@ -261,12 +286,14 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
   }
 
  private:
+  /// Send wheel spacing in metres and the encoder counts per metre together.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterWheelDistance(config_.wheel_distance);
     SetRegisterWheelTicksPerMeter(config_.ticks_per_meter);
     return CommitTransaction();
   }
+  /// Publish complete six-axis feedback in the configured base frame.
   void OnActualTwistChanged(const double* value, uint32_t length) override {
     if (length != 6 || !std::all_of(value, value + 5, [](double v) { return std::isfinite(v); })) return;
     if (config_.profile == "v1" && !std::isfinite(value[5])) return;
@@ -277,6 +304,7 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
     msg.twist.angular.x = value[3]; msg.twist.angular.y = value[4]; msg.twist.angular.z = wheel_yaw_rate(value[5]);
     twist_->publish(msg);
   }
+  /// Resolve firmware-specific wheel feedback to radians per second or return NaN if unknown.
   double wheel_yaw_rate(double measured) const {
     if (config_.profile == "v1") return measured;
     if (!std::isfinite(measured)) return NAN;
@@ -299,27 +327,36 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
     }
     return NAN;
   }
+  /// Start with no wheel status, sensor readings or tick counts carried over.
   void OnTransactionStart(uint64_t) override {
     left_ = empty_esc();
     right_ = empty_esc();
     left_status_seen_ = right_status_seen_ = false;
     ticks_.reset();
   }
+  /// Validate the left status byte and mark that wheel present for this transaction.
   void OnLeftESCStatusChanged(const DriveEscStatus& value) override {
     left_status_seen_ = true;
     esc_status(left_, value);
   }
+  /// Validate the right status byte and mark that wheel present for this transaction.
   void OnRightESCStatusChanged(const DriveEscStatus& value) override {
     right_status_seen_ = true;
     esc_status(right_, value);
   }
+  /// Stage the left controller board temperature in degrees Celsius.
   void OnLeftESCTemperatureChanged(const float& value) override { left_.temperature_pcb = value; }
+  /// Stage the right controller board temperature in degrees Celsius.
   void OnRightESCTemperatureChanged(const float& value) override { right_.temperature_pcb = value; }
+  /// Stage the left controller current in amperes.
   void OnLeftESCCurrentChanged(const float& value) override { left_.current = value; }
+  /// Stage the right controller current in amperes.
   void OnRightESCCurrentChanged(const float& value) override { right_.current = value; }
+  /// Retain encoder counts only when the transaction supplies both wheels.
   void OnWheelTicksChanged(const uint32_t* values, uint32_t length) override {
     if (length == 2) ticks_ = {values[0], values[1]};
   }
+  /// Commit the wheels with status reports and timestamp any complete tick pair independently.
   void OnTransactionEnd() override {
     const std::scoped_lock lock(state_.mutex);
     auto& sample = state_.samples;
@@ -338,10 +375,12 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
       sample.wheel_ticks_time = wire::observation_time;
     }
   }
+  /// Classify idle and running drive controllers as healthy.
   static bool healthy(const EscTelemetry& observation) {
     return observation.status == static_cast<uint8_t>(DriveEscStatus::OK) ||
         observation.status == static_cast<uint8_t>(DriveEscStatus::RUNNING);
   }
+  /// Preserve the wire status and flag bytes outside the recognized ESC states.
   static void esc_status(EscTelemetry& reading, DriveEscStatus value) {
     reading.status = static_cast<uint8_t>(value);
     reading.status_valid = released_v2::valid_esc_state(reading.status);
@@ -355,33 +394,43 @@ class Drive final : public Channel<DiffDriveServiceInterfaceBase> {
 
 class Mower final : public Channel<MowerServiceInterfaceBase> {
  public:
+  /// Subscribe to blade and rain feedback with access to the board's advertised schema.
   Mower(const std::string& ns, Context ctx, ChannelState& state, const PeerDiscovery& discovery)
       : Channel(service_ids::MOWER, "blade", ns, ctx, state), discovery_(discovery) {}
 
  private:
+  /// Clear the blade sample so missing fields cannot reuse prior observations.
   void OnTransactionStart(uint64_t) override {
     reading_ = empty_esc();
     status_seen_ = false;
   }
+  /// Record the reported blade state and whether its wire value is recognized.
   void OnMowerStatusChanged(const MowerEscStatus& value) override {
     status_seen_ = true;
     reading_.status = static_cast<uint8_t>(value);
     reading_.status_valid = released_v2::valid_esc_state(reading_.status);
   }
+  /// Stage measured blade RPM for the current status report.
   void OnMowerMotorRPMChanged(const float& value) override { reading_.rpm = value; }
+  /// Stage motor temperature in degrees Celsius pending sensor availability checks.
   void OnMowerMotorTemperatureChanged(const float& value) override { reading_.temperature_motor = value; }
+  /// Stage the blade controller's PCB temperature in degrees Celsius.
   void OnMowerESCTemperatureChanged(const float& value) override { reading_.temperature_pcb = value; }
+  /// Stage blade motor current in amperes.
   void OnMowerMotorCurrentChanged(const float& value) override { reading_.current = value; }
+  /// Accept only binary values for the separate blade running indicator.
   void OnMowerRunningChanged(const uint8_t& value) override {
     reading_.running_valid = value <= 1;
     reading_.running = value == 1;
   }
+  /// Timestamp valid rain updates independently of blade telemetry.
   void OnRainDetectedChanged(const uint8_t& rain) override {
     if (rain > 1) return;
     const std::scoped_lock lock(state_.mutex);
     state_.samples.rain = rain != 0;
     state_.samples.rain_time = wire::observation_time;
   }
+  /// Commit blade health and timestamp only usable RPM and motor temperature measurements.
   void OnTransactionEnd() override {
     if (!status_seen_) return;
     const bool released = discovery_.uses_released_contract(service_ids::MOWER);
@@ -410,25 +459,33 @@ class Mower final : public Channel<MowerServiceInterfaceBase> {
 
 class V1Esc final : public Channel<V1EscServiceInterfaceBase> {
  public:
+  /// Connect the V1 bridge's optional raw controller telemetry service.
   V1Esc(const std::string& ns, Context ctx, ChannelState& state)
       : Channel(esc_service_id, "v1_esc", ns, ctx, state) {}
 
  private:
+  /// Require a fresh controller selection and clear all supplemental fields.
   void OnTransactionStart(uint64_t) override {
     controller_.reset();
     reading_ = empty_esc();
   }
+  /// Accept controller indices for the left wheel, right wheel or blade.
   void OnControllerChanged(const uint8_t& value) override { if (value < 3) controller_ = value; }
+  /// Mark the raw tick count present even when it is zero.
   void OnTicksChanged(const uint32_t& value) override {
     reading_.ticks_valid = true;
     reading_.ticks = value;
   }
+  /// Retain measured controller RPM for this V1 sample.
   void OnRPMChanged(const double& value) override { reading_.rpm = value; }
+  /// Stage the optional motor sensor reading in degrees Celsius.
   void OnMotorTemperatureChanged(const double& value) override { reading_.temperature_motor = value; }
+  /// Record the raw controller fault code, distinguishing zero from an absent field.
   void OnFaultChanged(const uint32_t& value) override {
     reading_.fault_valid = true;
     reading_.fault = value;
   }
+  /// Commit a controller sample only when its service matches the verified bridge.
   void OnTransactionEnd() override {
     if (!controller_) return;
     const std::scoped_lock lock(state_.mutex);
@@ -440,13 +497,14 @@ class V1Esc final : public Channel<V1EscServiceInterfaceBase> {
 
 class Power final : public Channel<PowerServiceInterfaceBase> {
  public:
+  /// Connect power transactions and charge settings to the ROS battery publisher.
   Power(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::POWER, "power", ns, ctx, state), config_(settings),
         battery_(node->create_publisher<sensor_msgs::msg::BatteryState>("hardware/battery", rclcpp::SensorDataQoS())) {}
 
  private:
+  /// Configure V2 charging limits while leaving V1 charge policy to the bridge.
   bool OnConfigurationRequested(uint16_t) override {
-    // V1 charge policy is entirely in the native validated board configuration.
     if (config_.profile == "v2" && !(config_.battery_critical_low > 0 && config_.battery_critical_high > config_.battery_critical_low &&
           config_.battery_empty > 0 && config_.battery_full > config_.battery_empty)) return false;
     StartTransaction(true);
@@ -467,7 +525,9 @@ class Power final : public Channel<PowerServiceInterfaceBase> {
     }
     return CommitTransaction();
   }
+  /// Clear optional power readings before receiving the next transaction.
   void OnTransactionStart(uint64_t) override { reading_ = {}; }
+  /// Drop failed charger data, select a voltage source and publish battery state.
   void OnTransactionEnd() override {
     reading_.time = wire::observation_time;
     if (config_.profile == "v2") discard_failed_charger(reading_);
@@ -494,20 +554,30 @@ class Power final : public Channel<PowerServiceInterfaceBase> {
     msg.power_supply_status = is_charging ? msg.POWER_SUPPLY_STATUS_CHARGING : msg.POWER_SUPPLY_STATUS_UNKNOWN;
     battery_->publish(msg);
   }
+  /// Stage charger-reported battery voltage separately from the board ADC.
   void OnBatteryVoltageChanged(const float& value) override { reading_.battery_charger = value; }
+  /// Stage the board ADC's independent battery measurement in volts.
   void OnBatteryVoltageADCChanged(const float& value) override { reading_.battery_adc = value; }
+  /// Record dock contact voltage reported by the charger.
   void OnChargeVoltageChanged(const float& value) override { reading_.contact_charger = value; }
+  /// Record dock contact voltage measured by the board ADC.
   void OnChargeVoltageADCChanged(const float& value) override { reading_.contact_adc = value; }
+  /// Stage charging current in amperes for charge detection.
   void OnChargeCurrentChanged(const float& value) override { reading_.charging_current = value; }
+  /// Accept a battery fraction in the closed interval from zero to one.
   void OnBatteryPercentageChanged(const float& value) override { reading_.percentage = value >= 0 && value <= 1 ? value : NAN; }
+  /// Distinguish a valid disabled charger from an invalid enable flag.
   void OnChargerEnabledChanged(const uint8_t& value) override {
     reading_.charger_enabled_valid = value <= 1;
     reading_.charger_enabled = value == 1;
   }
+  /// Copy the bounded status text used to detect charger communication faults.
   void OnChargingStatusChanged(const char* value, uint32_t length) override {
     reading_.charging_status.assign(value, strnlen(value, std::min<uint32_t>(length, 25)));
   }
+  /// Stage the independent DC/DC converter input current in amperes.
   void OnDCDCInputCurrentChanged(const float& value) override { reading_.dcdc_input_current = value; }
+  /// Stage the charger's input current in amperes.
   void OnChargerInputCurrentChanged(const float& value) override { reading_.charger_input_current = value; }
   const Settings& config_;
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_;
@@ -516,12 +586,14 @@ class Power final : public Channel<PowerServiceInterfaceBase> {
 
 class Imu final : public Channel<ImuServiceInterfaceBase> {
  public:
+  /// Connect a nine-axis sensor to ROS IMU and magnetic field publishers.
   Imu(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::IMU, "imu", ns, ctx, state), config_(settings),
         sensor_(node->create_publisher<sensor_msgs::msg::Imu>("hardware/imu", rclcpp::SensorDataQoS())),
         mag_(node->create_publisher<sensor_msgs::msg::MagneticField>("hardware/magnetic_field", rclcpp::SensorDataQoS())) {}
 
  private:
+  /// Program the signed axis mapping for all three sensor axes.
   bool OnConfigurationRequested(uint16_t) override {
     const int8_t mapping[]{static_cast<int8_t>(config_.axis_remap[0]), static_cast<int8_t>(config_.axis_remap[1]),
         static_cast<int8_t>(config_.axis_remap[2])};
@@ -529,6 +601,7 @@ class Imu final : public Channel<ImuServiceInterfaceBase> {
     SetRegisterAxisRemap(mapping, 3);
     return CommitTransaction();
   }
+  /// Publish finite inertial data and convert valid magnetic measurements from microtesla to tesla.
   void OnAxesChanged(const double* value, uint32_t length) override {
     if (length != 9 || !std::all_of(value, value + 6, [](double v) { return std::isfinite(v); })) return;
     sensor_msgs::msg::Imu msg;
@@ -551,6 +624,7 @@ class Imu final : public Channel<ImuServiceInterfaceBase> {
   rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr mag_;
 };
 
+/// Format decimal degrees, height and fix quality as a checksummed GGA sentence using current UTC.
 std::string gga(double lat, double lon, double height, int quality) {
   const auto coordinate = [](double value, int width) {
     const auto degrees = static_cast<int>(std::abs(value));
@@ -579,6 +653,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
   using Heading = openmower_interfaces::msg::GnssHeading;
 
  public:
+  /// Configure GPS publishers, correction input and optional map projection for the selected profile.
   Gps(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::GPS, "gps", ns, ctx, state), config_(settings),
         fix_(node->create_publisher<sensor_msgs::msg::NavSatFix>("hardware/fix", rclcpp::SensorDataQoS())),
@@ -598,15 +673,18 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
   }
 
  private:
+  /// Withdraw the current caster position when the GPS claim ends.
   void OnServiceDisconnected(uint16_t id) override {
     Channel::OnServiceDisconnected(id);
     invalidate_gga();
   }
+  /// Publish an empty sentence once to invalidate the previously advertised GGA.
   void invalidate_gga() {
     if (last_gga_ == Clock::time_point{}) return;
     gga_->publish(std_msgs::msg::String{});
     last_gga_ = {};
   }
+  /// Publish a valid geographic caster position at most every ten seconds or withdraw it on loss.
   void live_gga(bool position_valid, int quality) {
     if (!position_valid) {
       invalidate_gga();
@@ -635,6 +713,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     gga_->publish(sentence);
     last_gga_ = now;
   }
+  /// Apply grid convergence to vehicle yaw and publish map heading with variance in radians squared.
   void absolute_heading() {
     if (!heading_ || zone_ < 0 || !std::isfinite(yaw_) || !std::isfinite(yaw_accuracy_)) return;
     int zone;
@@ -653,6 +732,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     message.variance_rad2 = yaw_accuracy_ * yaw_accuracy_;
     heading_->publish(message);
   }
+  /// Forward an RTCM frame in chunks of at most 255 bytes and stop at the first send failure.
   void inject(const std::vector<uint8_t>& data) {
     // An RTCM frame has at most 1023 bytes of payload plus header and CRC.
     if (data.empty() || data.size() > 1029) return;
@@ -660,6 +740,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
       if (!SendRTCM(data.data() + i, std::min<size_t>(255, data.size() - i))) break;
     }
   }
+  /// Configure the UART, baud rate and receiver protocol as one transaction.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterBaudrate(config_.gps_baudrate);
@@ -667,6 +748,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     SetRegisterUart(config_.gps_uart);
     return CommitTransaction();
   }
+  /// Reset all GPS fields and assign a common ROS observation stamp.
   void OnTransactionStart(uint64_t) override {
     position_.fill(NAN);
     velocity_sample_.fill(NAN);
@@ -675,32 +757,38 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
     quality_.clear();
     stamp_ = sample_stamp(*node);
   }
+  /// Retain a complete three-component geographic or local position.
   void OnPositionChanged(const double* value, uint32_t length) override {
     if (length == position_.size()) std::copy_n(value, length, position_.begin());
   }
+  /// Stage a complete east, north and up velocity vector.
   void OnMotionVectorENUChanged(const double* value, uint32_t length) override {
     if (length == velocity_sample_.size()) std::copy_n(value, length, velocity_sample_.begin());
   }
+  /// Record course over ground only with a positive angular uncertainty.
   void OnMotionHeadingAndAccuracyChanged(const double* value, uint32_t length) override {
     if (length == 2 && std::isfinite(value[0]) && std::isfinite(value[1]) && value[1] > 0) {
       motion_heading_ = value[0];
       motion_heading_accuracy_ = value[1];
     }
   }
+  /// Record horizontal position uncertainty in metres.
   void OnPositionHorizontalAccuracyChanged(const double& value) override { horizontal_ = value; }
+  /// Record vertical position uncertainty in metres.
   void OnPositionVerticalAccuracyChanged(const double& value) override { vertical_ = value; }
+  /// Copy the bounded wire fix classification for end-of-transaction validation.
   void OnFixTypeChanged(const char* value, uint32_t length) override {
     quality_.assign(value, strnlen(value, length));
   }
+  /// Accept vehicle yaw and positive uncertainty when the optional validity flag permits it.
   void OnVehicleHeadingAndAccuracyChanged(const double* value, uint32_t length) override {
-    // Deployed clients accepted the original yaw/accuracy pair. The current
-    // schema permits a third validity field as emitted by the wire emulator.
     if ((length == 2 || (length == 3 && value[2] == 1.0)) &&
         std::isfinite(value[0]) && std::isfinite(value[1]) && value[1] > 0) {
       yaw_ = value[0];
       yaw_accuracy_ = value[1];
     }
   }
+  /// Publish fix or local pose, motion and caster updates using this transaction's quality evidence.
   void OnTransactionEnd() override {
     const bool finite_position = std::ranges::all_of(position_, [](double v) { return std::isfinite(v); });
     const bool finite_accuracy = std::isfinite(horizontal_) && std::isfinite(vertical_) && horizontal_ > 0 && vertical_ > 0;
@@ -786,6 +874,7 @@ class Gps final : public Channel<GpsServiceInterfaceBase> {
 
 class PanelCommands {
  public:
+  /// Create the mission client and a unique request ID prefix for this panel session.
   explicit PanelCommands(const rclcpp::Node::SharedPtr& node) : node_(node),
       client_(node->create_client<MissionCommand>("mission/command")),
       feedback_(node->create_publisher<std_msgs::msg::String>("hardware/panel_result", 10)) {
@@ -793,11 +882,13 @@ class PanelCommands {
     token_ = std::to_string(random()) + "-" + std::to_string(random());
   }
 
+  /// Set the mission context used to resolve the next gesture.
   void set_context(std::string_view context) {
     const std::scoped_lock lock(mutex_);
     context_ = context;
   }
 
+  /// Resolve and deduplicate gestures, then submit an asynchronous mission command.
   void send(std::string input) {
     if (input.empty()) return;
     const auto now = Clock::now();
@@ -822,6 +913,7 @@ class PanelCommands {
   }
 
  private:
+  /// Publish the panel command outcome or local rejection reason.
   void result(std::string text) {
     std_msgs::msg::String msg;
     msg.data = std::move(text);
@@ -839,6 +931,7 @@ class PanelCommands {
 
 class Panel final : public Channel<HighLevelServiceInterfaceBase> {
  public:
+  /// Mirror mission and localization state to the panel, clearing stale GPS quality.
   Panel(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings)
       : Channel(service_ids::HIGH_LEVEL, "panel", ns, ctx, state), commands_(node),
         max_accuracy_(settings.max_gps_accuracy),
@@ -859,10 +952,13 @@ class Panel final : public Channel<HighLevelServiceInterfaceBase> {
             last_gps_ = {};
           }
         })) {}
+  /// Share the same command deduplication state with the input service.
   PanelCommands& commands() { return commands_; }
 
  private:
+  /// Dispatch a bounded action string received through the high-level register.
   void OnActionChanged(const char* data, uint32_t count) override { commands_.send(std::string(data, strnlen(data, count))); }
+  /// Synchronize gesture context, display mode and path progress with the mission state.
   void display(const MissionState& msg) {
     const auto context = panel_context(msg.state);
     commands_.set_context(context);
@@ -890,6 +986,7 @@ class Panel final : public Channel<HighLevelServiceInterfaceBase> {
 
 class Input final : public Channel<InputServiceInterfaceBase> {
  public:
+  /// Validate ordered input definitions and compress the device settings while retaining host actions.
   Input(const std::string& ns, Context ctx, ChannelState& state, const Settings& settings, PanelCommands& commands)
       : Channel(service_ids::INPUT, "input", ns, ctx, state), commands_(commands),
         mission_(node->create_subscription<MissionState>("mission/state", rclcpp::QoS(1).transient_local(),
@@ -922,11 +1019,13 @@ class Input final : public Channel<InputServiceInterfaceBase> {
   }
 
  private:
+  /// Transfer the compressed input configuration in one transaction.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterInputConfigs(wire_.data(), wire_.size());
     return CommitTransaction();
   }
+  /// Resolve a short or long press against the current context, including emergency acknowledgement.
   void OnInputEventChanged(const uint8_t* data, uint32_t length) override {
     if (length != 2 || data[0] >= actions_.size()) return;
     const auto type = static_cast<InputEventType>(data[1]);
@@ -954,6 +1053,7 @@ class Input final : public Channel<InputServiceInterfaceBase> {
 
 class Bms final : public Channel<BmsServiceInterfaceBase> {
  public:
+  /// Connect smart pack telemetry, device identity and diagnostic publishers.
   Bms(const std::string& ns, Context ctx, ChannelState& state, const PeerDiscovery& discovery)
       : Channel(service_ids::BMS, "bms", ns, ctx, state), discovery_(discovery),
         identity_(node->create_publisher<std_msgs::msg::String>("hardware/bms_identity", rclcpp::QoS(1).transient_local())),
@@ -966,6 +1066,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     publish_identity();
   }
 
+  /// Refresh identity by RPC only for a live pack and discard replies after a generation change.
   void poll() {
     if (discovery_.uses_released_contract(service_ids::BMS)) return;
     std::optional<uint64_t> request;
@@ -1002,6 +1103,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
   }
 
  private:
+  /// Mirror the confirmed identity or its withdrawal into telemetry and the ROS topic.
   void publish_identity() {
     std_msgs::msg::String msg;
     msg.data = pack_identity_.value();
@@ -1011,10 +1113,12 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     }
     identity_->publish(msg);
   }
+  /// Withdraw stale pack data and expire identity on its own refresh deadline.
   void expire(Clock::time_point now) {
     if (pack_.expire(now)) invalidate_pack();
     else if (pack_identity_.expire(now)) publish_identity();
   }
+  /// Clear shared pack readings and publish unavailability, optionally retaining an identity candidate.
   void invalidate_pack(bool require_confirmation = false) {
     {
       const std::scoped_lock lock(state_.mutex);
@@ -1029,24 +1133,28 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     battery_->publish(unavailable);
     publish_diagnostics(unavailable, {}, {}, {});
   }
+  /// Begin a new pack generation with no readings on BMS claim.
   void OnServiceConnected(uint16_t id) override {
     Channel::OnServiceConnected(id);
     const std::scoped_lock lock(mutex_);
     pack_.claim(true);
     invalidate_pack();
   }
+  /// Withdraw pack readings and invalidate outstanding RPCs on loss of the BMS.
   void OnServiceDisconnected(uint16_t id) override {
     Channel::OnServiceDisconnected(id);
     const std::scoped_lock lock(mutex_);
     pack_.claim(false);
     invalidate_pack();
   }
+  /// Initialize absent pack measurements to NaN.
   static sensor_msgs::msg::BatteryState empty_battery() {
     sensor_msgs::msg::BatteryState sample;
     sample.voltage = sample.current = sample.percentage = sample.temperature = NAN;
     sample.capacity = sample.charge = sample.design_capacity = NAN;
     return sample;
   }
+  /// Start a stamped, empty pack sample and identify its wire schema.
   void OnTransactionStart(uint64_t) override {
     sample_ = empty_battery();
     released_ = discovery_.uses_released_contract(service_ids::BMS);
@@ -1055,6 +1163,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     status_bits_.reset();
     raw_status_.reset();
   }
+  /// Validate pack presence and publish only measurements with usable acquisition semantics.
   void OnTransactionEnd() override {
     // BMS v1 sends retained values after failed reads with no acquisition time.
     // A fresh xbot transaction cannot promote those values to live pack data.
@@ -1095,6 +1204,7 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     battery_->publish(sample_);
     publish_diagnostics(sample_, cycle_count_, status_bits_, raw_status_);
   }
+  /// Publish pack health, cycle count and interpreted alarm flags as ROS diagnostics.
   void publish_diagnostics(const sensor_msgs::msg::BatteryState& sample, std::optional<uint16_t> cycles,
                            std::optional<uint16_t> status, std::optional<uint16_t> raw) const {
     using Diagnostic = diagnostic_msgs::msg::DiagnosticStatus;
@@ -1139,17 +1249,27 @@ class Bms final : public Channel<BmsServiceInterfaceBase> {
     array.status.push_back(std::move(msg));
     diagnostics_->publish(array);
   }
+  /// Record pack voltage in volts for presence and freshness checks.
   void OnVoltageChanged(const float& value) override { sample_.voltage = value; }
+  /// Stage signed battery current in amperes.
   void OnCurrentChanged(const float& value) override { sample_.current = value; }
+  /// Convert out-of-range charge fractions to an unavailable reading.
   void OnRelativeStateOfChargeChanged(const float& value) override { sample_.percentage = value >= 0 && value <= 1 ? value : NAN; }
+  /// Stage remaining battery charge in ampere-hours.
   void OnRemainingCapacityChanged(const float& value) override { sample_.charge = value; }
+  /// Stage the pack's full-charge capacity in ampere-hours.
   void OnFullChargeCapacityChanged(const float& value) override { sample_.capacity = value; }
+  /// Preserve the optional cycle counter, including a reported zero.
   void OnCycleCountChanged(const uint16_t& value) override { cycle_count_ = value; }
+  /// Retain interpreted pack alarm and operating-state bits.
   void OnBatteryStatusChanged(const uint16_t& value) override { status_bits_ = value; }
+  /// Accept raw status only on schemas that define the field.
   void OnBatteryStatusRawChanged(const uint16_t& value) override {
     if (!released_) raw_status_ = value;
   }
+  /// Stage pack temperature in degrees Celsius.
   void OnTemperatureChanged(const float& value) override { sample_.temperature = value; }
+  /// Decode up to eight cell readings, retaining missing voltages as NaN.
   void OnCellVoltagesChanged(const float* value, uint32_t length) override {
     sample_.cell_voltage.clear();
     // Field 8 is opaque Extra Data in v1. It can have a length matching
@@ -1269,6 +1389,7 @@ Samples ChannelState::get() {
 }
 
 struct Channels::Impl {
+  /// Start the required and enabled optional clients with the supervisor's namespace and clock mode.
   Impl(rclcpp::Node& supervisor, const Settings& settings, ChannelState& state, Context context)
       : config(settings), shared(state), discovery(*context.serviceDiscovery, config.bind_ip, ip_address(config.peer_ip), config.profile == "v2"),
         ctx{.io = context.io, .serviceDiscovery = &discovery, .ctx = context.ctx},
@@ -1288,6 +1409,7 @@ struct Channels::Impl {
     if (input) input->Start();
   }
 
+  /// Collect ROS nodes for all instantiated channel clients.
   std::vector<rclcpp::Node::SharedPtr> nodes() const {
     std::vector<rclcpp::Node::SharedPtr> result{meta.node, emergency.node, drive.node, mower.node, power.node, imu.node, panel.node};
     if (v1_esc) result.push_back(v1_esc->node);
@@ -1297,6 +1419,7 @@ struct Channels::Impl {
     return result;
   }
 
+  /// Verify a single compatible service endpoint and invalidate samples when its port changes.
   bool verify_endpoints() {
     const auto anchor = discovery.advertised(service_ids::META);
     const bool released = discovery.uses_released_contract(service_ids::META);

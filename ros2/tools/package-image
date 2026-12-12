@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Package the native and ROS 2 install already built and tested on this architecture.
 set -euo pipefail
+## Tested colcon installation used as the Docker build context.
 install_dir="$(realpath "${1:?Usage: package-image COLCON_INSTALL IMAGE_TAG [TOOLCHAIN_IMAGE]}")"
+## Local name for the resulting runtime image.
 tag="${2:?Give the local image a tag}"
+## Source image for the companion binaries verified during packaging.
 toolchain="${3:-openmower-ros2-toolchain:local}"
+## Dockerfile, entry point and checksums captured with this installation.
 recipe="$install_dir/.openmower-package"
 if [[ ! -r "$recipe/Mower.Dockerfile" || ! -x "$recipe/mower-entrypoint" || ! -r "$recipe/companions.sha256" ||
       ! -r "$install_dir/.openmower-revision" || ! -r "$install_dir/setup.bash" || ! -x "$install_dir/openmower_bringup/bin/openmower-v1-bridge" ]]; then

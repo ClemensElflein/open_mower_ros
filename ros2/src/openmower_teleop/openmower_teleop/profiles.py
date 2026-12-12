@@ -4,17 +4,26 @@ from dataclasses import dataclass
 import math
 
 
+#: Mission command for toggling polygon recording.
 POLYGON = ('ToggleRecording', '')
+#: Mission command for sampling the dock pose.
 DOCK = ('RecordDock', 'sample')
+#: Save the current recording as a transit area.
 NAVIGATION = ('SaveRecording', 'nav')
+#: Save the current recording as a mowing area.
 MOWING = ('SaveRecording', 'mow')
+#: Request one gamepad-triggered point in the current recording.
 SAMPLE = ('SampleRecording', 'gamepad')
+#: Toggle automatic collection of recording points.
 AUTO = ('ToggleAutomaticCollection', '')
+#: Largest absolute normalized axis value treated as centred.
 NEUTRAL_AXIS = 0.05
 
 
 @dataclass(frozen=True)
 class Input:
+    """Decoded drive rates in m/s and rad/s, arming state and held recording commands."""
+
     linear: float
     angular: float
     deadman: bool
@@ -25,6 +34,8 @@ class Input:
 
 @dataclass(frozen=True)
 class Profile:
+    """Linux joystick axis, button and chord indices for one controller layout."""
+
     deadman: int
     polygon: int
     dock: int
@@ -35,6 +46,7 @@ class Profile:
     turbo: int | None = None
 
     def decode(self, axes, buttons):
+        """Validate a joystick report and derive drive rates, neutral state and commands."""
         xbox = self.turbo is not None
         last_axis = max(self.linear_axis, self.angular_axis, 7 if xbox else 0)
         last_button = max(self.deadman, self.polygon, self.dock, *self.navigation, *self.mowing, 5 if xbox else 0)
@@ -78,6 +90,7 @@ class Profile:
                      centered and not deadman and recording_released, frozenset(commands))
 
 
+#: Controller layouts indexed by the installation's gamepad profile name.
 PROFILES = {
     'xbox360': Profile(0, 1, 2, (3,), (3,), turbo=4),
     'ps3': Profile(0, 1, 2, (3, 13), (3, 14)),

@@ -18,7 +18,10 @@ from rclpy.qos import qos_profile_sensor_data
 
 
 class Fixture(Node):
+    """Model the receiver, board and vehicle motion used by the perimeter controller."""
+
     def __init__(self):
+        """Connect a simulated perimeter receiver and record controller commands."""
         super().__init__("perimeter_supplier_fixture")
         self.signal_pub = self.create_publisher(Perimeter, "/mower/perimeter", 10)
         self.hw_pub = self.create_publisher(HardwareStatus, "hardware/status", qos_profile_sensor_data)
@@ -35,9 +38,11 @@ class Fixture(Node):
         self.reset("dock")
 
     def open_listener(self):
+        """Expose the receiver service that selects a perimeter signal."""
         return self.create_service(PerimeterControl, "/mower_service/perimeter_listen", self.listen)
 
     def reset(self, scenario):
+        """Clear observations and select the next receiver scenario."""
         self.scenario = scenario
         self.x = self.y = self.yaw = 0.0
         self.latest = None
@@ -52,16 +57,19 @@ class Fixture(Node):
         self.turn_seen = False
 
     def listen(self, request, response):
+        """Record the requested channel and select it for subsequent samples."""
         self.requests.append(request.listen_on)
         self.selected = request.listen_on
         return response
 
     def velocity(self, msg):
+        """Track the latest command and its arrival time for stop checks."""
         self.latest = msg
         self.last_command = time.monotonic()
         self.commands.append(msg)
 
     def publish(self):
+        """Generate signal and motion observations for the active scenario."""
         current = time.monotonic()
         dt = min(current - self.last_tick, 0.075)
         self.last_tick = current
@@ -113,6 +121,7 @@ class Fixture(Node):
 
 
 def wait(node, predicate, timeout=5.0):
+    """Process callbacks until the predicate succeeds or the deadline expires."""
     deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() >= deadline:
@@ -121,11 +130,13 @@ def wait(node, predicate, timeout=5.0):
 
 
 def spin(node, seconds):
+    """Run the perimeter fixture for the specified number of seconds."""
     end = time.monotonic() + seconds
     wait(node, lambda: time.monotonic() >= end, timeout=seconds + 1)
 
 
 def goal(node, controller, distance=1.0, accepted=True):
+    """Send a path goal to the selected controller and check admission."""
     request = FollowPath.Goal()
     request.controller_id = controller
     request.path.header.frame_id = "map"
@@ -143,6 +154,7 @@ def goal(node, controller, distance=1.0, accepted=True):
 
 
 def result(node, future, status, timeout=5.0):
+    """Require the expected terminal action status and return the controller result."""
     wait(node, future.done, timeout)
     response = future.result()
     assert response.status == status, (response.status, response.result.error_msg)
@@ -150,6 +162,7 @@ def result(node, future, status, timeout=5.0):
 
 
 def stopped(node, expected_requests, since):
+    """Check listener cleanup and the final velocity commands after a goal."""
     wait(node, lambda: node.requests[since:] == expected_requests and node.latest is not None and
          node.latest.twist.linear.x == 0.0 and node.latest.twist.angular.z == 0.0)
     assert all(
@@ -160,6 +173,7 @@ def stopped(node, expected_requests, since):
 
 
 def main(binary):
+    """Exercise the installed perimeter supplier against simulated receiver inputs."""
     rclpy.init()
     fixture = Fixture()
     process = subprocess.Popen([binary])

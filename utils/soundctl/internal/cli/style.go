@@ -11,16 +11,16 @@ import (
 	"golang.org/x/term"
 )
 
-// ANSI SGR sequences. Only the ones the CLI actually needs: colour is a hint for
-// a human reading a terminal, never part of the data (see colorEnabled).
+// ANSI styles for terminal output. Keep each fragment on one line so that
+// a log prefix cannot interrupt its escape sequence.
 const (
-	colorReset  = "\x1b[0m"
-	colorRed    = "\x1b[31m"
-	colorGreen  = "\x1b[32m"
-	colorYellow = "\x1b[33m"
-	colorCyan   = "\x1b[36m"
-	colorGray   = "\x1b[90m"
-	colorBold   = "\x1b[1m"
+	colorReset  = "\x1b[0m"  // End the current fragment.
+	colorRed    = "\x1b[31m" // Errors and failed checks.
+	colorGreen  = "\x1b[32m" // Successful checks.
+	colorYellow = "\x1b[33m" // Warnings.
+	colorCyan   = "\x1b[36m" // Informational log levels.
+	colorGray   = "\x1b[90m" // Debug log levels.
+	colorBold   = "\x1b[1m"  // Section headings.
 )
 
 // levelColors colour the level token of a slog line. slog's default handler
@@ -47,14 +47,19 @@ type style struct {
 	err bool
 }
 
-// ok, warn, head and error paint a status marker or a heading. Nothing here may
-// span a newline: the prefix writer adds its prefix at every line start and would
-// end up inside an escape sequence.
-func (s style) ok(text string) string    { return s.paint(s.out, colorGreen, text) }
-func (s style) warn(text string) string  { return s.paint(s.out, colorYellow, text) }
-func (s style) head(text string) string  { return s.paint(s.out, colorBold, text) }
+// ok highlights a success marker when standard output supports colour.
+func (s style) ok(text string) string { return s.paint(s.out, colorGreen, text) }
+
+// warn highlights a warning on the command's output stream.
+func (s style) warn(text string) string { return s.paint(s.out, colorYellow, text) }
+
+// head emphasizes a section heading on standard output.
+func (s style) head(text string) string { return s.paint(s.out, colorBold, text) }
+
+// error styles a diagnostic according to the error stream's colour support.
 func (s style) error(text string) string { return s.paint(s.err, colorRed, text) }
 
+// paint wraps a single nonempty fragment in ANSI codes when colour is enabled.
 func (s style) paint(enabled bool, color, text string) string {
 	if !enabled || text == "" {
 		return text

@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// The base data directory can exist before the first sound render.
+// TestDataSoundsDir checks that an existing data partition is enough to select an overlay.
 func TestDataSoundsDir(t *testing.T) {
 	isData := func(p string) bool { return p == DataDir }
 	if got := DataSoundsDir(DataDir, isData); got != "/var/lib/openmower/data/sounds" {

@@ -22,7 +22,10 @@ from sensor_msgs.msg import Joy
 
 
 class Wiring(Node):
+    """Feed synthetic controller inputs and observe the resulting commands and map edits."""
+
     def __init__(self):
+        """Attach a gamepad and remote inputs to the simulated mission interfaces."""
         super().__init__('gamepad_test')
         self.state = MissionState()
         self.permits = []
@@ -55,14 +58,17 @@ class Wiring(Node):
         self.create_timer(0.025, self.publish_hardware)
 
     def set_state(self, value):
+        """Store the mission snapshot and optionally forward it to the selector."""
         self.state = value
         if self.share_mission:
             self.selector_state.publish(value)
 
     def set_samples(self, value):
+        """Record the planar points collected during map recording."""
         self.samples = [(sample.pose.position.x, sample.pose.position.y) for sample in value.poses]
 
     def publish_hardware(self):
+        """Publish timestamped hardware and pose inputs for the selected test state."""
         stamp = self.get_clock().now().to_msg()
         hardware = HardwareStatus(session_id='fixture', profile='v2', online=True, emergency_known=True, drive_ready=True)
         hardware.header.stamp = stamp
@@ -83,12 +89,14 @@ class Wiring(Node):
         self.pose.publish(pose)
 
     def joy(self, *buttons, drive=0.0, steer=0.0, hat=0.0):
+        """Send a joystick sample with explicit buttons, axes and directional pad."""
         joy = Joy(axes=[steer, drive, 0.0, 0.0, 0.0, 0.0, 0.0, hat],
                   buttons=[int(index in buttons) for index in range(11)])
         joy.header.stamp = self.get_clock().now().to_msg()
         self.joystick.publish(joy)
 
     def velocity(self, speed, publisher=None):
+        """Publish a stamped speed from the chosen remote source."""
         twist = TwistStamped()
         twist.header.frame_id = 'base_link'
         twist.header.stamp = self.get_clock().now().to_msg()
@@ -96,6 +104,7 @@ class Wiring(Node):
         (self.remote if publisher is None else publisher).publish(twist)
 
     def wait(self, predicate, name, emit=None, timeout=5.0):
+        """Process callbacks and optionally refresh input until a test condition holds."""
         deadline = time.monotonic() + timeout
         next_publish = 0.0
         while not predicate() and time.monotonic() < deadline:
@@ -106,6 +115,7 @@ class Wiring(Node):
         assert predicate(), (name, self.state, self.permits[-1:])
 
     def start_recording(self):
+        """Request a recording session and wait for the mission state change."""
         self.wait(lambda: self.control.service_is_ready() and 'StartRecording' in self.state.allowed_commands,
                   'recording readiness')
         # The mission only caches an available map on its next refresh.
@@ -120,12 +130,14 @@ class Wiring(Node):
         self.wait(lambda: self.state.state == 'Recording', 'recording session')
 
     def map_document(self):
+        """Read and decode the persisted map through its ROS service."""
         response = self.map.call_async(GetMap.Request())
         self.wait(response.done, 'map read')
         assert response.result().success
         return json.loads(response.result().map_json)
 
     def assert_stopped(self, emit):
+        """Require consecutive disabled permits while the test input remains active."""
         # Check multiple real guard updates for transient permits while input is held.
         first = len(self.permits)
         self.wait(lambda: len(self.permits) >= first + 6, 'continued stopped permits', emit)
@@ -133,6 +145,7 @@ class Wiring(Node):
                    permit.twist.linear.x == 0.0 for permit in self.permits[first:])
 
     def wait_drive(self, speed, emit=None):
+        """Require the requested drive speed with blade power disabled."""
         first = len(self.permits)
         self.wait(lambda: len(self.permits) > first and
                   self.permits[-1].enable_drive == (speed != 0.0) and
@@ -141,9 +154,11 @@ class Wiring(Node):
         assert not self.permits[-1].enable_blade
 
     def wait_selected(self, speed, emit, samples=1):
+        """Check new manual velocity samples from the selected input source."""
         start = self.get_clock().now().nanoseconds
 
         def observed():
+            """Ignore motion messages stamped before the current selection check."""
             return [move for move in self.moves if stamp_of(move) > start]
 
         self.wait(lambda: sum(move.twist.linear.x == pytest.approx(speed)
@@ -151,20 +166,24 @@ class Wiring(Node):
         return observed()
 
     def observe_joy(self, selector, emit, neutral):
+        """Wait for a new joystick packet with the expected neutral state."""
         start = self.get_clock().now().nanoseconds
 
         def received():
+            """Check the selector's observation stamp and neutral flag."""
             observation = selector.authority.inputs.get('joy')
             return observation and observation.stamp > start and observation.neutral == neutral
 
         self.wait(received, 'selector observed new Joy packet', emit)
 
     def sync_command(self, selector):
+        """Wait for the selector to observe the current mission state."""
         self.wait(lambda: selector.mission and selector.mission[0].revision == self.state.revision and
                   selector.pending is None,
                   'selector observed current command revision')
 
     def move_pose(self, point, emit=None):
+        """Change position between samples and wait for fresh localization."""
         # Require a fresh pose after moving, so a recording edge can't sample the
         # previous fixture pose before the mission receives the new one.
         self.publish_position = False
@@ -177,6 +196,7 @@ class Wiring(Node):
 
 @contextmanager
 def running(package, executable, *arguments):
+    """Keep an installed ROS executable alive for the scope of a test."""
     binary = Path(get_package_prefix(package)) / 'lib' / package / executable
     process = subprocess.Popen([str(binary), '--ros-args', *arguments])
     try:
@@ -194,6 +214,7 @@ def running(package, executable, *arguments):
 
 @pytest.fixture
 def graph(tmp_path):
+    """Provide an isolated map, mission and virtual controller for each test."""
     device = tmp_path / 'controller'
     device.symlink_to('/dev/null')
     rclpy.init(args=['--ros-args', *selector_args(device, 'openmower_teleop:')])
@@ -212,11 +233,13 @@ def graph(tmp_path):
 
 
 def selector_args(device, scope=''):
+    """Build scoped ROS parameter overrides for the test controller."""
     return ('-p', f'{scope}gamepad_profile:=xbox360', '-p', f'{scope}gamepad_device:={device}')
 
 
 @contextmanager
 def ready_selector(mower):
+    """Attach the selector to the fixture executor and wait for readiness."""
     node = Teleop()
     mower.test_executor.add_node(node)
     try:
@@ -233,6 +256,7 @@ def ready_selector(mower):
 
 
 def test_deadman_rearm_and_exclusive_remote_handoff(graph):
+    """Check neutral rearming and exclusive control during source changes."""
     mower, device = graph
     mower.start_recording()
     with ready_selector(mower) as node:
@@ -244,6 +268,7 @@ def test_deadman_rearm_and_exclusive_remote_handoff(graph):
         mower.wait_drive(0.25, held)
 
         def competing_remote():
+            """Send remote velocity updates while the joystick requests motion."""
             mower.joy(0, drive=0.5)
             mower.velocity(0.0 if len(mower.moves) % 2 else -0.3)
 
@@ -255,6 +280,7 @@ def test_deadman_rearm_and_exclusive_remote_handoff(graph):
         mower.wait_drive(-0.3, lambda: mower.velocity(-0.3))
 
         def competing_publishers():
+            """Exercise overlapping remote publishers during an active joystick request."""
             mower.velocity(0.0 if len(mower.moves) % 2 else 0.3, mower.other_remote)
             mower.velocity(-0.3)
             held()
@@ -284,6 +310,7 @@ def test_deadman_rearm_and_exclusive_remote_handoff(graph):
 
 
 def test_installed_selector_waits_for_a_fresh_epoch_and_neutral(graph):
+    """Require fresh neutral input after the installed selector starts."""
     mower, device = graph
     mower.start_recording()
     with running('openmower_teleop', 'teleop_node', *selector_args(device),
@@ -295,6 +322,7 @@ def test_installed_selector_waits_for_a_fresh_epoch_and_neutral(graph):
                   mower.count_publishers('teleop/selected_cmd_vel') == 1, 'installed selector discovery')
 
         def held():
+            """Keep both input sources active across selector startup."""
             mower.joy(0, drive=0.5)
             mower.velocity(0.4)
 
@@ -317,6 +345,7 @@ def test_installed_selector_waits_for_a_fresh_epoch_and_neutral(graph):
 
 
 def test_recording_edges_collect_polygon_and_dock_over_guarded_service(graph):
+    """Check that button edges record one polygon and dock through mission commands."""
     mower, _ = graph
     mower.start_recording()
     with ready_selector(mower) as node:

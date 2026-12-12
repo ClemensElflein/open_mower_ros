@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// TestConfigBlob checks firmware field names and omission of host-only settings.
 func TestConfigBlob(t *testing.T) {
 	cfg := &Config{
 		Version:   1,

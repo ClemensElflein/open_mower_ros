@@ -112,6 +112,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
           # 0 = pulled, 1 = does not exist, 2 = could not be read (after retries)
+          ## Restore a language archive and distinguish a missing tag from a failed transfer.
           pull() {
             local tag="$1" out="$2" err attempt
             for attempt in 1 2 3; do
@@ -201,6 +202,7 @@ jobs:
           failed=0
           mkdir -p "${STORE_STATE}/rendered"
 
+          ## Publish one compressed language archive under the supplied registry tag.
           push() { # <tag> <lang>: the tarball in RUNNER_TEMP, by relative name (oras rejects
                    # absolute paths, the name becomes the blob title)
             ( cd "${RUNNER_TEMP}" && oras push --annotation "${STORE_CREATED}" "${STORE_REPO}:$1" \
@@ -211,6 +213,7 @@ jobs:
           # The tar is byte-identical for identical content (sorted, zeroed timestamps and
           # ownership, gzip without a name) and so is the manifest (STORE_CREATED), so an
           # unchanged stand uploads nothing and adds no package version.
+          ## Reuse matching content and keep branch-specific replacements under the owner tag.
           store() { # <lang> <restored tag> <restored sha256> <content tag>
             local lang="$1" from="$2" sha="$3" storetag="$4" own_tag now
             own_tag="${lang}${STORE_OWN}"

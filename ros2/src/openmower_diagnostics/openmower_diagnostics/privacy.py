@@ -17,23 +17,33 @@ from .full import MAX_REPORT_BYTES, decode_report, make_report
 from .local import atomic_write, json_bytes, parse_json, read_config, read_limited, sync_directory
 from .low_policy import CATEGORIES, LOW_CODEC, MIN_BATCH, MIN_CELL, WINDOW, low_deployment, root_deployment
 
+#: Telemetry preferences ordered by increasing disclosure.
 LEVELS = ('NONE', 'LOW', 'FULL')
+#: Root-managed policy for the FULL receiver and relay.
 DEPLOYMENT = Path('/etc/openmower/telemetry-deployment.json')
+#: Private Unix socket for handing prepared payloads to the delivery worker.
 SENDER_SOCKET = Path('/run/openmower-telemetry/worker.sock')
+#: Maximum number of pending FULL reports for one consent epoch.
 QUEUE_LIMIT = 4
+#: Maximum file age in seconds for either local delivery queue.
 QUEUE_LIFETIME = 24 * 60 * 60
+#: Receiver retention period in days for individual FULL reports.
 FULL_RETENTION_DAYS = 14
+#: Retention period in days disclosed for aggregated LOW data.
 LOW_RETENTION_DAYS = 90
+#: Validity of a local review confirmation in seconds.
 PREVIEW_LIFETIME = 15 * 60
 
 
 def preference(config):
+    """Return the configured level, falling back to NONE for missing or unknown values."""
     setting = config.get('telemetry', {})
     level = setting.get('level') if isinstance(setting, dict) else None
     return level if level in LEVELS else 'NONE'
 
 
 def _read_record(path, limit=2048):
+    """Load a bounded local JSON object or return an empty record on failure."""
     try:
         value = parse_json(read_limited(path, limit))
         return value if isinstance(value, dict) else {}
@@ -42,6 +52,7 @@ def _read_record(path, limit=2048):
 
 
 def _https_address(text):
+    """Parse an HTTPS deployment URL with a fixed path and a valid host and port."""
     if not isinstance(text, str) or not re.fullmatch(r'https://[A-Za-z0-9.:-]+/[a-zA-Z0-9_/.-]+', text):
         raise ValueError('The deployment needs an HTTPS destination and fixed path')
     address = urlsplit(text)
@@ -71,7 +82,10 @@ def deployment(path=DEPLOYMENT):
 
 
 class Privacy:
+    """Coordinate local preferences, reviewed deployments and per-grant delivery queues."""
+
     def __init__(self, config_path, data_dir, map_path=None):
+        """Locate settings, preview records, consent and queues without creating state."""
         self.config = Path(config_path)
         self.root = Path(data_dir) / 'run'
         self.map = Path(map_path) if map_path else Path(data_dir) / 'map.json'
@@ -82,6 +96,7 @@ class Privacy:
 
     @contextmanager
     def lock(self):
+        """Serialize consent, queue and send operations with configuration writes."""
         # The configuration writer uses this same lock. Hold it across a send
         # grant so completion of an opt-out orders after any in-flight send.
         with self.config.with_name('.' + self.config.name + '.lock').open('a') as lock:
@@ -89,6 +104,7 @@ class Privacy:
             yield
 
     def _settings(self):
+        """Return the level and file identity used to bind a preview to current settings."""
         try:
             raw, config = read_config(self.config)
             metadata = self.config.stat()
@@ -99,6 +115,7 @@ class Privacy:
             return 'NONE', None
 
     def _profile(self, level):
+        """Resolve the deployment policy for the requested sharing level."""
         if level == 'FULL':
             return deployment()
         if level == 'LOW':
@@ -124,12 +141,15 @@ class Privacy:
         return epoch, profile
 
     def grant(self):
+        """Check whether FULL capture and delivery have a current consent epoch."""
         return self._grant('FULL')
 
     def low_grant(self):
+        """Check LOW consent, deployment policy and local encoder availability."""
         return self._grant('LOW')
 
     def describe(self):
+        """Summarize configured and effective sharing levels, destinations and retention."""
         level, _ = self._settings()
         epoch, profile = self._grant(level) if level != 'NONE' else (None, {})
         return {'schema': 1, 'level': level, 'outbound_level': level if epoch else 'NONE',
@@ -140,6 +160,7 @@ class Privacy:
                            'aggregate_low_days': LOW_RETENTION_DAYS}}
 
     def preview(self, level):
+        """Show what a level can share and issue a time-limited review token for opt-in."""
         if level not in LEVELS:
             raise ValueError('Choose NONE, LOW or FULL')
         profile = self._profile(level)
@@ -182,6 +203,7 @@ class Privacy:
         return status
 
     def pending_preview(self, epoch):
+        """Return the first queued FULL report for this epoch if it passes validation."""
         if epoch is None:
             return None
         try:
@@ -192,6 +214,7 @@ class Privacy:
         return None
 
     def set_level(self, level, confirmation=None):
+        """Apply a reviewed preference change and discard data tied to superseded consent."""
         if level not in LEVELS:
             raise ValueError('Choose NONE, LOW or FULL')
         with self.lock():
@@ -230,6 +253,7 @@ class Privacy:
             return self.describe()
 
     def _revoke(self):
+        """Remove the consent record and sync the deletion before further queue changes."""
         try:
             self.consent.unlink()
         except FileNotFoundError:
@@ -237,6 +261,7 @@ class Privacy:
         sync_directory(self.root)
 
     def reports(self, epoch):
+        """List unexpired regular FULL report files with remaining attempts for this epoch."""
         if epoch is None or not self.queue.is_dir():
             return []
         now = time.time()
@@ -252,6 +277,7 @@ class Privacy:
         return sorted(files, key=lambda path: path.name)
 
     def purge(self, epoch=None):
+        """Remove ineligible FULL files, clearing the queue entirely when no epoch is given."""
         if not self.queue.is_dir():
             return
         keep = set(self.reports(epoch))
@@ -262,6 +288,7 @@ class Privacy:
             self.queue.rmdir()
 
     def prepare(self, epoch, report):
+        """Validate and queue a FULL report only if its grant remains active and space allows."""
         data = json_bytes(report)
         decode_report(data)
         with self.lock():
@@ -275,6 +302,7 @@ class Privacy:
             return True
 
     def purge_low(self, epoch=None):
+        """Drop expired LOW files and packets outside the supplied consent epoch."""
         if not self.low_queue.is_dir():
             return
         now = time.time()
@@ -293,6 +321,7 @@ class Privacy:
             self.low_queue.rmdir()
 
     def reconcile(self):
+        """Remove queued data and consent no longer covered by an active grant."""
         # Default NONE is read-only and creates no spool directory or worker.
         if self.queue.exists() or self.low_queue.exists() or self.consent.exists():
             with self.lock():

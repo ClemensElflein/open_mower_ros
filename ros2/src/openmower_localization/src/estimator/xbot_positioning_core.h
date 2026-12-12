@@ -38,16 +38,26 @@ namespace xbot {
 
 
         public:
+            /// Initialize the EKF at rest at the origin with identity covariance.
             xbot_positioning_core();
 
+            /// Advance the estimate by dt seconds using forward speed in m/s and yaw rate in rad/s.
             const StateT &predict(double vx, double vr, double dt);
+            /// Fuse antenna position in metres using the same variance on both map axes.
             const StateT &updatePosition(double x, double y, double covariance = 500.0);
+            /// Fuse unwrapped yaw in radians with its angular variance.
             const StateT &updateOrientation(double theta, double covariance);
+            /// Correct heading from map-frame antenna velocity with equal variance on both axes.
             const StateT &updateOrientation2(double vx, double vy, double covariance);
+            /// Fuse speed and yaw rate using the model's covariance. The covariance argument is ignored.
             const StateT &updateSpeed(double vx, double vr, double covariance);
+            /// Borrow the filter's current five-component state.
             const StateT &getState();
+            /// Reset the filter to the supplied pose and rates with identity covariance.
             void setState(double px, double py, double theta, double vx, double vr);
+            /// Borrow the covariance of the current EKF estimate.
             const Kalman::Covariance<StateT> &getCovariance();
+            /// Set the body-frame antenna offset in metres for position and velocity observations.
             void setAntennaOffset(double offset_x, double offset_y);
 
         public:

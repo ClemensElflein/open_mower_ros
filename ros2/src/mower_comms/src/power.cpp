@@ -5,11 +5,16 @@
 
 namespace mower_comms {
 namespace {
+/// Freshness limit for board and charger measurements.
 constexpr auto power_age = 3s;
+/// Maximum interval without a live pack voltage before the pack generation expires.
 constexpr auto pack_age = 5s;
+/// Lifetime of a confirmed battery identity without a successful RPC refresh.
 constexpr auto identity_age = 5s;
+/// Interval over which even the highest voltage must stay below the empty threshold.
 constexpr auto battery_window = 20s;
 
+/// Check a recorded timestamp against the current steady time and a strict age limit.
 bool fresh(Clock::time_point time, Clock::time_point now, Clock::duration age) {
   return time != Clock::time_point{} && time <= now && now - time < age;
 }

@@ -23,7 +23,10 @@ from mission_ros_test import Fixture, until
 
 
 class ResultFaultServer(ActionServer):
+    """Separate action completion from delivery of the result to the client."""
+
     def __init__(self, fixture, reply_to_retry):
+        """Intercept action result requests and optionally answer a retry."""
         self.reply_to_retry = reply_to_retry
         self.fault_cut = fixture.fault_cut
         self.requests = []
@@ -35,6 +38,7 @@ class ResultFaultServer(ActionServer):
                                      ServiceIntrospectionState.CONTENTS)
 
     async def _execute_get_result_request(self, request_header_and_message):
+        """Hold the first result request and distinguish retries by goal UUID."""
         _, request = request_header_and_message
         identity = bytes(request.goal_id.uuid).hex()
         self.requests.append(identity)
@@ -50,11 +54,15 @@ class ResultFaultServer(ActionServer):
             await super()._execute_get_result_request(request_header_and_message)
 
     async def send_delayed_original(self):
+        """Release the original response after the retry path has run."""
         await super()._execute_get_result_request(self.original_request)
 
 
 class ResultFixture(Fixture):
+    """Control the order of undock completion, cancellation and result delivery."""
+
     def __init__(self, reply_to_retry, fault_cut=False):
+        """Replace the path server with one that can delay or corrupt a result."""
         super().__init__()
         self.fault_cut = fault_cut
         self.cut_id = None
@@ -68,11 +76,13 @@ class ResultFixture(Fixture):
         self.servers[1] = self.result_server = ResultFaultServer(self, reply_to_retry)
 
     def blade_evidence(self, hardware, output, active):
+        """Retain the last hardware observation available to the mission."""
         super().blade_evidence(hardware, output, active)
         if self.publish_hardware:
             self.observed_hardware = hardware
 
     def stopped_after_discovery(self, stop):
+        """Require fresh, matching session data and disabled outputs after discovery."""
         hardware = self.observed_hardware
         output, received = self._permit
         if hardware is None or output.session_id != hardware.session_id or not hardware.session_id:
@@ -90,6 +100,7 @@ class ResultFixture(Fixture):
                 and self.enabled_drive_count == self.enabled_blade_count == 0)
 
     def follow(self, goal):
+        """Simulate delayed undock cancellation or a controller error after a cut."""
         first_undock = self.undock_id is None and goal.request.controller_id == "DockPath"
         if first_undock:
             self.undock_id = bytes(goal.goal_id.uuid).hex()
@@ -115,10 +126,12 @@ class ResultFixture(Fixture):
 
 
 def saved_checkpoint(checkpoint):
+    """Decode the quoted fields of the stored job record."""
     return shlex.split(checkpoint.read_text().splitlines()[1])
 
 
 def start_undock(fixture, checkpoint, *, force_discovery_stop=False):
+    """Capture the first undock goal and its durable job identity."""
     if force_discovery_stop:
         # Hold the feed through the real startup interlock before the cut-error case.
         stop = fixture.await_state(lambda value: value.state == "Emergency", "cold hardware discovery stop")
@@ -127,6 +140,7 @@ def start_undock(fixture, checkpoint, *, force_discovery_stop=False):
         fixture.publish_hardware = True
 
     def docked(value):
+        """Require both docked state and permission to start a new mowing job."""
         return (value.state == "Docked" and "StartMowing" in value.allowed_commands
                 and fixture.command_client.service_is_ready())
 
@@ -154,6 +168,7 @@ def start_undock(fixture, checkpoint, *, force_discovery_stop=False):
 
 
 def scenario(fixture, executor, executable, graph, checkpoint, reply_to_retry):
+    """Check resolution of a missing result and handling of a late duplicate."""
     with mission(executable, graph, checkpoint, "mode:=auto"):
         uuid, job = start_undock(fixture, checkpoint)
         until(fixture.first_undock_done.is_set, "terminal action status published")
@@ -188,6 +203,7 @@ def scenario(fixture, executor, executable, graph, checkpoint, reply_to_retry):
 
 
 def cut_error_scenario(fixture, executable, graph, checkpoint):
+    """Require the mission to honor a controller error despite successful action status."""
     with mission(executable, graph, checkpoint):
         _, job = start_undock(fixture, checkpoint, force_discovery_stop=True)
         fixture.await_state(lambda value: value.state == "Cutting", "cut with live blade confirmation")
@@ -204,6 +220,7 @@ def cut_error_scenario(fixture, executable, graph, checkpoint):
 
 
 def emergency_scenario(fixture, executable, graph, checkpoint, terminal_before_trip):
+    """Prevent a late action completion from overriding a hardware emergency."""
     fixture.hold_cancel_undock = not terminal_before_trip
     with mission(executable, graph, checkpoint):
         if not terminal_before_trip:
@@ -251,6 +268,7 @@ def emergency_scenario(fixture, executable, graph, checkpoint, terminal_before_t
 
 
 def main():
+    """Exercise result retries, missing responses and emergency races in separate runs."""
     executable, graph = map(Path, sys.argv[1:])
     rclpy.init()
     try:

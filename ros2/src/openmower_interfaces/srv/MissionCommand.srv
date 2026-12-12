@@ -1,9 +1,12 @@
+# Use a unique ID per operation. Retry with the same ID and payload to read its saved reply.
 string request_id
 string command
 string argument
+# Set this flag to reject a command if the observed mission revision has changed.
 bool check_revision
 uint64 expected_revision
 ---
+# Acceptance confirms the decision. Monitor mission/state for the outcome.
 bool accepted
 uint64 revision
 string reason_code

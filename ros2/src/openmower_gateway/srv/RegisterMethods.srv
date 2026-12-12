@@ -1,3 +1,4 @@
+# Register methods for one provider and renew before the returned lease expires.
 string node_id
 string[] methods
 ---

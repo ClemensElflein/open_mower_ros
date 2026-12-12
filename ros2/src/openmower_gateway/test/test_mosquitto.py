@@ -31,19 +31,26 @@ from std_srvs.srv import SetBool, Trigger
 
 from openmower_gateway_runtime.node import Gateway, LATCHED
 
+#: BSON joystick frame with both axes centered.
 TELEOP_NEUTRAL = bytes.fromhex('15000000107678000000000010767a000000000000')
+#: Fractional forward and turn inputs encoded as BSON doubles.
 TELEOP_MOVE = bytes.fromhex('1d00000001767800000000000000e03f01767a00000000000000e8bf00')
+#: Full forward and negative turn inputs encoded as BSON integers.
 TELEOP_FULL = bytes.fromhex('15000000107678000100000010767a00ffffffff00')
 
 
 def available_port():
+    """Ask the loopback interface for an ephemeral test port."""
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
 
 
 class Broker:
+    """Own a loopback Mosquitto process that the test can stop and restart."""
+
     def __init__(self, path, port, extra=None):
+        """Write an isolated broker configuration and start Mosquitto."""
         self.path = path
         self.port = port
         self.path.write_text(f'listener {port} 127.0.0.1\n' +
@@ -52,6 +59,7 @@ class Broker:
         self.start()
 
     def start(self):
+        """Wait for the broker to accept loopback connections."""
         self.process = subprocess.Popen(['mosquitto', '-c', str(self.path)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 4
@@ -64,6 +72,7 @@ class Broker:
         raise AssertionError('Mosquitto did not start')
 
     def stop(self):
+        """Terminate the broker and wait for the listener to close."""
         if self.process is not None:
             self.process.terminate()
             self.process.wait(timeout=4)
@@ -71,7 +80,10 @@ class Broker:
 
 
 class Mqtt:
+    """Collect broker replies independently for each test client and topic prefix."""
+
     def __init__(self, port, prefix='', credentials=None):
+        """Connect a test MQTT client and collect incoming messages in arrival order."""
         self.prefix = prefix
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311)
         if credentials:
@@ -84,23 +96,29 @@ class Mqtt:
         self.client.loop_start()
 
     def send(self, topic, payload, retain=False, *, qos=1):
+        """Publish under the mower prefix and wait for local transmission."""
         result = self.client.publish(self.prefix + topic, payload, qos=qos, retain=retain)
         result.wait_for_publish(timeout=1)
         assert result.is_published()
 
     def rpc(self, method, request_id, params=None, retain=False, private=False):
+        """Send a JSON-RPC request on the public or private owner channel."""
         request = {'jsonrpc': '2.0', 'id': request_id, 'method': method}
         if params is not None:
             request['params'] = params
         self.send('owner/rpc/request' if private else 'rpc/request', json.dumps(request), retain=retain)
 
     def close(self):
+        """Disconnect the client and stop its network thread."""
         self.client.disconnect()
         self.client.loop_stop()
 
 
 class Mower(Node):
+    """Stand in for the mission, map and hardware nodes behind a real gateway."""
+
     def __init__(self):
+        """Expose the ROS mission, hardware and map interfaces used by the gateway."""
         super().__init__('openmower_mission')
         self.state = 'Ready'
         self.allowed = ['StartMowing', 'Dock']
@@ -164,33 +182,39 @@ class Mower(Node):
         self.timer = self.create_timer(0.05, self.tick)
 
     def sim_stuck(self, request, response):
+        """Record the fault request and publish the resulting movement permission."""
         self.sim_requests.append(request.data)
         self.movement.publish(Bool(data=not request.data))
         response.success = True
         return response
 
     def sim_stop(self, request, response):
+        """Update the stop input and keep the emergency latched after release."""
         self.stop_active = request.data
         self.stop_latched |= request.data
         response.success = True
         return response
 
     def sim_voltage(self, request, response):
+        """Set the voltage for the next battery sample."""
         self.voltage = request.voltage
         response.success = True
         return response
 
     def sim_displace(self, request, response):
+        """Capture the requested displacement and heading change."""
         self.sim_requests.append((request.dx, request.dy, request.dheading))
         response.success = True
         return response
 
     def sim_dock(self, _request, response):
+        """Record a request to place the simulated mower at the dock."""
         self.sim_requests.append('dock')
         response.success = True
         return response
 
     def publish_telemetry(self, stamp):
+        """Publish enabled controller and custom sensor samples with one timestamp."""
         if self.telemetry_online:
             observation = HardwareTelemetry(
                 charger=ChargerTelemetry(available=True, status='Charging', charge_voltage=31.5, charge_current=0.5),
@@ -208,6 +232,7 @@ class Mower(Node):
             self.sensor.publish(custom)
 
     def plan(self, handle):
+        """Save the preview request and return a fixed outline segment."""
         self.preview_goals.append(handle.request)
         segment = CoverageSegment(outline_classification=CoverageSegment.OUTLINE)
         for x, y in ((1.0, 1.0), (1.5, 1.0), (2.0, 1.0), (2.0, 2.0)):
@@ -218,6 +243,7 @@ class Mower(Node):
         return PlanCoverage.Result(success=True, plan_id='preview:test', segments=[segment])
 
     def tick(self):
+        """Publish a consistent set of mission, hardware and position observations."""
         stamp = self.get_clock().now().to_msg()
         msg = MissionState(state=self.state, revision=self.revision, allowed_commands=self.allowed,
                            command_rejections=['AcknowledgeEmergency=EMERGENCY_CAUSE_NOT_CLEAR'],
@@ -250,6 +276,7 @@ class Mower(Node):
         self.battery.publish(battery)
 
     def command(self, req, res):
+        """Record the request and apply the fixture's command acceptance rules."""
         self.commands.append(req)
         res.accepted = req.check_revision and req.expected_revision == self.revision
         res.revision = self.revision
@@ -257,10 +284,12 @@ class Mower(Node):
         return res
 
     def get_map(self, _req, res):
+        """Return the current map document with its revision."""
         res.success, res.revision, res.map_json = True, self.saved_revision, json.dumps(self.document)
         return res
 
     def save_map(self, req, res):
+        """Accept a replacement only if the expected revision matches."""
         if req.expected_revision == self.saved_revision:
             self.saved_revision = 'r2'
             self.document = json.loads(req.map_json)
@@ -271,11 +300,13 @@ class Mower(Node):
         return res
 
     def provider(self, msg):
+        """Reply on the ROS RPC channel using the caller's correlation fields."""
         self.rpc.publish(RpcResponse(node_id=msg.node_id, call_id=msg.call_id, result=msg.params))
 
 
 @pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
 def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
+    """Check broker state, command permissions and the ROS effects of client actions."""
     port, owner_port = available_port(), available_port()
     local_broker, owner_broker = Broker(tmp_path / 'local.conf', port), Broker(tmp_path / 'owner.conf', owner_port)
     local, owner = Mqtt(port), Mqtt(owner_port, 'garden/')
@@ -297,6 +328,7 @@ def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
     executor.add_node(fixture)
 
     def spin_until(condition, seconds=5):
+        """Process ROS work until a condition returns a value or times out."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.025)
@@ -305,12 +337,15 @@ def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
         raise AssertionError('condition not reached')
 
     def pump(seconds):
+        """Service ROS callbacks for a fixed interval in seconds."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.025)
 
     def message(client, topic, predicate=lambda _msg: True):
+        """Wait for a matching packet without discarding unrelated messages."""
         def receive():
+            """Move queued packets into the backlog and remove only the first match."""
             while not client.messages.empty():
                 client.backlog.append(client.messages.get_nowait())
             for index, msg in enumerate(client.backlog):
@@ -320,6 +355,7 @@ def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
         return spin_until(receive)
 
     def reply(client, request_id):
+        """Decode the response for a specific JSON-RPC identifier."""
         return json.loads(message(client, 'rpc/response',
                                   lambda msg: json.loads(msg.payload)['id'] == request_id).payload)
 
@@ -335,6 +371,7 @@ def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
         assert not started.retain
         assert not fixture.commands
         def has_start(msg):
+            """Check whether the published action list offers a mowing start."""
             return any(row['action_id'] == 'mower_logic:idle/start_mowing' and row['enabled']
                        for row in json.loads(msg.payload))
 
@@ -640,6 +677,7 @@ def test_leaf_brokers_publish_state_and_guard_ros_commands(tmp_path):
 
 @pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
 def test_outing_survives_gateway_process_restart_and_rotates_after_docking(tmp_path):
+    """Keep one outing across a gateway crash and start another after docking."""
     port = available_port()
     broker = Broker(tmp_path / 'restart-broker.conf', port)
     client = Mqtt(port)
@@ -651,12 +689,14 @@ def test_outing_survives_gateway_process_restart_and_rotates_after_docking(tmp_p
     process = None
 
     def launch():
+        """Start a gateway process against the persistent test database."""
         return subprocess.Popen([
             sys.executable, '-c', 'from openmower_gateway_runtime.node import main; main()',
             '--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "gateway.sqlite3"}',
         ], stdout=log, stderr=subprocess.STDOUT)
 
     def receive(topic, predicate):
+        """Wait for a matching JSON payload while spinning the fixture."""
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.025)
@@ -671,10 +711,12 @@ def test_outing_survives_gateway_process_restart_and_rotates_after_docking(tmp_p
         raise AssertionError(f'No matching {topic} packet')
 
     def track_at(x, job='test-job'):
+        """Publish one job position and wait for its MQTT observation."""
         fixture.pose_x = x
         return receive('position/json', lambda value: value['x'] == x and value['attributes']['job_id'] == job)
 
     def crash():
+        """Stop the gateway abruptly to test recovery without orderly shutdown."""
         process.kill()
         process.wait(timeout=3)
 
@@ -738,6 +780,7 @@ def test_outing_survives_gateway_process_restart_and_rotates_after_docking(tmp_p
 
 @pytest.mark.skipif(shutil.which('mosquitto') is None, reason='Mosquitto executable required')
 def test_mqtt3_owner_is_read_only(tmp_path):
+    """Verify that an MQTT 3 owner can read state but cannot change it."""
     port, owner_port = available_port(), available_port()
     local_broker, owner_broker = Broker(tmp_path / 'local-ro.conf', port), Broker(tmp_path / 'owner-ro.conf', owner_port)
     owner = Mqtt(owner_port, 'observer/')
@@ -751,6 +794,7 @@ def test_mqtt3_owner_is_read_only(tmp_path):
     executor.add_node(fixture)
 
     def wait(topic, predicate=lambda _msg: True):
+        """Collect the requested topic while servicing gateway callbacks."""
         until = time.monotonic() + 6
         while time.monotonic() < until:
             executor.spin_once(timeout_sec=0.025)
@@ -793,6 +837,7 @@ def test_mqtt3_owner_is_read_only(tmp_path):
     ('simulation', 'simulation_enabled:=true'),
 ])
 def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_path, profile, console_option):
+    """Check access to private settings and telemetry from local and external clients."""
     port, external_port = available_port(), available_port()
     acl = tmp_path / 'acls'
     acl.write_text('user gateway\ntopic readwrite #\nuser ordinary\ntopic readwrite rpc/#\n'
@@ -831,6 +876,7 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
     executor.add_node(fixture)
 
     def recv(client, topic, test=lambda _value: True):
+        """Decode the next matching reply from the selected client."""
         until = time.monotonic() + 5
         while time.monotonic() < until:
             executor.spin_once(timeout_sec=0.025)
@@ -846,6 +892,7 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         raise AssertionError(f'No {topic} response')
 
     def request(client, method, tag, params=None, private=False, retained=False):
+        """Send a tagged RPC and read its response from the corresponding channel."""
         client.rpc(method, tag, params, retain=retained, private=private)
         return recv(client, 'owner/rpc/response' if private else 'rpc/response',
                     lambda value: value.get('id') == tag)
@@ -857,7 +904,9 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
     http = ThreadPoolExecutor(max_workers=1)
 
     def browser(endpoint, body, *, cookie=None, origin=None):
+        """Keep ROS callbacks running while the HTTP request is in flight."""
         def send():
+            """Send the owner request with the specified browser origin and session."""
             headers = {'Content-Type': 'application/json',
                        'Origin': origin or gateway.owner_ui.origin}
             if cookie:

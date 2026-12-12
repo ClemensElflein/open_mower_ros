@@ -24,6 +24,7 @@ import yaml
 from openmower_interfaces.msg import ActuatorCommand, GnssCourse, GnssHeading, MissionState
 
 
+#: GNSS topics and message types that must survive recording and replay.
 GPS_TYPES = {
     "/hardware/fix": NavSatFix,
     "/hardware/gnss_local": PoseWithCovarianceStamped,
@@ -63,6 +64,7 @@ def write_recorded_sim_clock_bag(path):
 
 
 def stop(process):
+    """Interrupt the launch process and wait for its children to exit."""
     if process.poll() is None:
         os.killpg(process.pid, signal.SIGINT)
         try:
@@ -73,6 +75,7 @@ def stop(process):
 
 
 def main():
+    """Record a simulated mission and check replay isolation and clock alignment."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--artifacts", type=Path, required=True)
     work = p.parse_args().artifacts
@@ -90,6 +93,7 @@ def main():
     snap = node.create_client(Snapshot, "openmower_snapshot/snapshot")
 
     def wait(predicate, message, process):
+        """Process observations until the check passes or the launch fails or times out."""
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=0.1)
@@ -100,17 +104,21 @@ def main():
         raise RuntimeError(f"{message}. See {work}")
 
     def launch(kind, command):
+        """Capture each launch in a separate log for the current test run."""
         with (work / f"{kind}.log").open("w") as log:
             return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
     def launch_mower(kind):
+        """Start the simulation with the test recording configuration."""
         return launch(kind, ["ros2", "launch", "openmower_bringup", "mower.launch.py", f"config:={path}",
                              f"data_dir:={work / 'data'}", "start_gateway:=false"])
 
     def replay(kind, path):
+        """Play a recorded session without opening RViz."""
         return launch(kind, ["ros2", "launch", "openmower_bringup", "replay.launch.py", f"bag:={path}"])
 
     def wait_for_publishers_to_leave(*topics):
+        """Drain queued samples after the live publishers disappear."""
         deadline = time.monotonic() + 10
         while any(node.count_publishers(topic) for topic in topics):
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -120,6 +128,7 @@ def main():
             rclpy.spin_once(node, timeout_sec=0)
 
     def verify_isolation(*observations):
+        """Check that replay exposes only observations on the replay topics."""
         assert not samples
         forbidden = ("/hardware/command", "/replay/hardware/command", "/teleop/joy", "/replay/teleop/joy",
                      "/clock", *observations)
@@ -168,6 +177,7 @@ def main():
         node.create_subscription(TFMessage, "/replay/tf", transforms.append, qos_profile_sensor_data)
 
         def have_matching_clock_and_observations():
+            """Require replay clock samples that match the recorded observation stamps."""
             stamps = {(msg.clock.sec, msg.clock.nanosec) for msg in clocks}
             groups = (*fixes.values(), [transform for msg in transforms for transform in msg.transforms])
             for messages in groups:

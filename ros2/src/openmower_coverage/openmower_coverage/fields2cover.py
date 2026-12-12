@@ -9,10 +9,12 @@ from .geometry import MAX_SAMPLES, MAX_SEGMENTS, polygons
 from .planners import check_running, prepare_area, run_worker
 
 
+#: Library and swath adapter version included in coverage plan identities.
 VERSION = '2.1.1/openmower-swaths-1'
 
 
 def plan_fields2cover(worker, outline, holes, settings, canceled, deadline):
+    """Validate linear swaths from the worker and order them in alternating field rows."""
     settings.validate()
     if settings.fill_type != 0 or settings.skip_fill:
         raise ValueError('Fields2Cover trial supports linear fill only')

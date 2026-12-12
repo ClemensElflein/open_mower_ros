@@ -50,6 +50,7 @@ template <typename Action>
 class JournaledClient final : public rclcpp_action::Client<Action> {
  public:
   using BeforeSend = std::function<void(const std::string&, const rclcpp_action::GoalUUID&)>;
+  /// Attach the pre-send journal callback to a ROS action client.
   JournaledClient(rclcpp::Node& node, const std::string& action, BeforeSend before_send)
       : rclcpp_action::Client<Action>(node.get_node_base_interface(), node.get_node_graph_interface(),
                                       node.get_node_logging_interface(), action),
@@ -57,13 +58,16 @@ class JournaledClient final : public rclcpp_action::Client<Action> {
         before_send_(std::move(before_send)) {
   }
 
+  /// Allocate the next goal's UUID in advance for asynchronous checkpointing.
   rclcpp_action::GoalUUID reserve_goal_id() {
     return prepared_id_.emplace(rclcpp_action::Client<Action>::generate_goal_id());
   }
 
+  /// Abandon an unsent reservation so the next goal receives a different UUID.
   void discard_reserved_goal() { prepared_id_.reset(); }
 
  private:
+  /// Consume a pre-journaled UUID or invoke the journal callback before returning a fresh one.
   rclcpp_action::GoalUUID generate_goal_id() override {
     if (prepared_id_) return *std::exchange(prepared_id_, std::nullopt);
     auto uuid = rclcpp_action::Client<Action>::generate_goal_id();
@@ -77,8 +81,11 @@ class JournaledClient final : public rclcpp_action::Client<Action> {
 
 class MissionNode final : public rclcpp::Node {
  public:
+  /// Restore checkpoint ownership and configure mission services, clients and periodic processing.
   MissionNode();
+  /// Release the graph, storage and ROS resources owned by the mission.
   ~MissionNode() override;
+  /// Attach optional chart visualization and register live parameter callbacks.
   void attach_viewer();
 
  private:
@@ -155,96 +162,182 @@ class MissionNode final : public rclcpp::Node {
     bool has_closed_polygon{false};
   };
 
+  /// Advance the mission after servicing pending storage, recovery, feedback and interlock checks.
   void tick();
+  /// Derive command and transition prerequisites from the current observations and checkpoint.
   Conditions conditions() const;
+  /// Check both ROS stamp age and steady time since receipt against a timeout in seconds.
   bool fresh(const builtin_interfaces::msg::Time& stamp, Clock::time_point received, double seconds) const;
+  /// Require recent online hardware status with a session identifier.
   bool hardware_fresh() const;
+  /// Check that the independent pose is at most one second old on both clocks.
   bool pose_fresh() const;
+  /// Require qualifying RPM measured after the active blade request.
   bool blade_running() const;
+  /// Explain missing blade motion evidence or return an empty view when confirmed.
   std::string_view blade_running_issue() const;
+  /// Require fresh, valid feedback at or below 5 RPM in either direction.
   bool blade_stopped() const;
+  /// Check the stored rest obligation and reject blade-off travel if measured rotation persists.
   bool blade_off_motion_ready() const;
+  /// Match fresh blade feedback to a nonzero request ID and expected hardware state.
   bool blade_status_matches(std::uint64_t request, std::uint8_t evidence) const;
+  /// Clear the rest obligation only after matching feedback both before and after the write.
   bool advance_blade_rest_clear();
+  /// Combine the configured spin-up interval with any required hardware power hold.
   Clock::duration blade_rest_timeout() const;
+  /// Check whether hardware is waiting for standstill before switching direction.
   bool blade_direction_waiting() const;
+  /// Verify the requested direction is supported and the powered blade has reached speed.
   bool blade_spinup_confirmed() const;
+  /// Track direction and power acknowledgement timing and return a fault code on timeout.
   std::string_view blade_spinup_fault();
+  /// Choose a supported direction, retaining the job's choice across resumes.
   void choose_blade_direction(bool new_job, bool manual);
+  /// Publish current drive and blade permissions, forcing zero demand when inhibited.
   void publish_outputs(bool inhibit = false);
+  /// End manual blade operation and report the reason in the mission state.
   void stop_manual_mowing(std::string code);
+  /// Publish the selected station as a localization reference.
   void publish_dock_reference();
+  /// Publish the mission snapshot and optionally a transition event with the completed job ID.
   void publish_state(bool event = false, std::string_view completed_job = {});
+  /// Assemble the public mission state, progress and command availability.
   Snapshot snapshot() const;
+  /// Apply entry bookkeeping, reset obsolete motion state and publish the transition.
   void transition_to(State next, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
+  /// Resolve a mission event against current conditions and dispatch its chart outcome.
   void advance(Event event, std::string code = {}, std::string detail = {}, std::string_view completed_job = {});
+  /// Commit a chart outcome while managing motion permissions across the transition.
   void dispatch_outcome(std::string_view outcome, std::string code = {}, std::string detail = {},
                         std::string_view completed_job = {});
+  /// Translate a chart ID into its built-in behavior or a passive extension state.
   void enter_graph_state(std::string id, std::string code, std::string detail, std::string_view completed_job = {});
+  /// Drain asynchronous chart entries and handle plugin completion or failure.
   void observe_graph();
+  /// Record a chart failure once and enter emergency handling if needed.
   void chart_fault(const std::string& detail);
+  /// Inhibit motion, cancel the owned goal and save progress before dispatching a fault.
   void pause(std::string code, std::string detail);
+  /// Latch an emergency, disarm automatic work, cancel motion and interrupt the chart.
   void trip(std::string code, std::string detail);
   enum class CheckpointWrite { Current, ClearBladeRest };
+  /// Finish earlier writes before synchronously saving the current checkpoint.
   bool persist();
+  /// Queue one checkpoint copy for background writing if storage is healthy and idle.
   bool persist_async(CheckpointWrite kind = CheckpointWrite::Current);
+  /// Wait for the pending write and record when fresh blade-rest confirmation may begin.
   bool finish_checkpoint_write();
+  /// Mark storage unavailable, log the exception and inhibit outputs.
   void checkpoint_write_failed(const std::exception& error);
+  /// Track advancing hardware status and revoke outstanding permissions on a session change.
   void receive_hardware(const Hardware& status);
+  /// Validate and limit velocity commands from the selected motion source.
   void receive_velocity(const Velocity& velocity, VelocitySource source);
+  /// Request the current vector map and track the revision observed by the mission.
   void request_map();
+  /// Poll Nav2 lifecycle readiness without blocking mission callbacks.
   void poll_navigation();
+  /// Require a recent active Nav2 reply when lifecycle checks are enabled.
   bool navigation_ready() const;
+  /// Explain why Nav2 is unavailable and include the diagnostic reason token.
   std::string navigation_detail() const;
+  /// Request hardware latch release and wait for independent status confirmation.
   void acknowledge();
+  /// Deduplicate requests through durable receipts and return the recorded command outcome.
   void handle(const Control::Request& request, Control::Response& response);
+  /// Apply an admitted command and return a reason code on rejection.
   std::string_view command(Command command, const std::string& argument);
+  /// Prepare a new job, resume or navigation test and recheck readiness after persistence.
   std::string_view start(Command command, const std::string& area);
+  /// Handle automatic return and require sustained charging readiness before starting or resuming.
   void tick_schedule();
+  /// Start the next state-specific operation when no action or recovery is outstanding.
   void tick_run();
+  /// Append a sufficiently separated map pose and publish the current draft path.
   void record_sample();
+  /// Validate and append a completed polygon or dock pair to the draft map.
   void finish_recording_part();
+  /// Start or stop collection, closing a pending boundary before collecting obstacles.
   void toggle_recording();
+  /// Record the approach then the charging pose and save the completed station.
   void sample_dock();
+  /// Reload the map draft while preserving collection mode and joystick neutral evidence.
   void reset_recording_draft();
+  /// Classify and submit the recording, restoring the editable draft on preparation failure.
   void save_recording(const std::string& kind, bool keep_recording = false);
+  /// Submit a map write against the expected revision and handle its asynchronous result.
   void commit_map(std::string revision, std::string data, bool clearing, bool keep_recording = false);
+  /// Clear plan identity and progress while preserving the surrounding job.
   void reset_plan(Checkpoint& checkpoint);
 
+  /// Register validation and post-commit handlers for live mission parameters.
   void initialize_live_tuning();
+  /// Request coverage for the selected area only if the saved map revision still matches.
   void request_plan();
+  /// Validate planner output and match saved plan identity and progress before use.
   void accept_plan(const Coverage::Result& result);
+  /// Publish the current coverage segments for inspection, including an empty plan on reset.
   void publish_plan(const std::vector<Segment>& segments);
+  /// Hash planning inputs and returned segment geometry in a deterministic representation.
   std::string canonical_digest(const Coverage::Result& result) const;
+  /// Send a navigation goal for a stamped pose in the map frame.
   void start_navigation(const geometry_msgs::msg::Pose& goal);
+  /// Test position and yaw at the next uncompleted path suffix.
   bool segment_start_aligned() const;
+  /// Detect a shared outline vertex eligible for an in-place turn.
   bool is_outline_corner() const;
+  /// Handle a nearby outline corner by confirming alignment or requesting a checked spin.
   bool align_outline_corner();
+  /// Start a bounded backup or forward maneuver subject to dock, odometry and blade checks.
   void start_recovery_motion();
+  /// Request approach recovery if retries and current conditions permit it, otherwise pause.
   void retry_approach(const std::string& detail);
+  /// Stop on global localization loss and report whether recovery or a pause consumed this tick.
   bool wait_for_global_fix();
+  /// Refresh or withdraw the temporary costmap obstacle for outline entry.
   void publish_outline_approach();
+  /// Handle dock contact, limiting any remaining motion to the active ingress goal.
   bool hold_for_contact();
+  /// Submit the remaining path with the selected controller and optionally verify cutting progress.
   void start_follow(nav_msgs::msg::Path path, const std::string& controller, bool verify_cut);
+  /// Build an ingress path along the dock axis including the bounded contact search.
   nav_msgs::msg::Path dock_path() const;
+  /// Generate a departure from the measured pose and retain its endpoints for verification.
   nav_msgs::msg::Path undock_path();
+  /// Stop the active goal and defer a segment or area skip pending map validation.
   void skip(bool area);
+  /// Commit a skip only after goal ownership clears and a subsequent map read confirms the area.
   void finish_pending_skip(Clock::time_point current);
+  /// Advance verified progress to the next segment, area or completed job and persist it.
   void finish_segment();
+  /// Handle an unsuccessful docking attempt under the configured retry policy.
   void dock_failed(const std::string& detail);
+  /// Validate tracking feedback against current localization and blade evidence before queueing it.
   void verify_progress(const Follow::Feedback& feedback);
+  /// Resolve queued poses in order and advance only independently verified progress.
   void drain_tracking_observations();
+  /// Pair the independent map pose and timestamp with a controller suffix index.
   Observation pose_observation(std::size_t controller_index) const;
+  /// Add segment, next sample and observed pose context to a tracking failure.
   std::string tracking_detail(std::string_view reason) const;
+  /// Inhibit output and cancel the owned goal or discard an unsent reservation.
   void cancel_goal(bool reached_contact = false);
+  /// Enter stopped recovery if the checkpoint records an unresolved action.
   bool begin_recovery();
+  /// Retry cancellation only for the validated action name and nonzero journaled UUID.
   void recover_goal();
+  /// Retire the recovery client after durably clearing terminal goal ownership.
   void finish_recovery();
+  /// Detect terminal status, retry a missing result and stop waiting at the result deadline.
   bool await_terminal_result(Clock::time_point current);
+  /// Resolve the recorded UUID on terminal status or renew retries on a new execution phase.
   void check_recovery_status(const GoalStatus& status);
+  /// Reconcile a completed action with its owning state and the evidence required for success.
   void goal_finished(State owner, bool success, bool reached_contact, const std::string& detail,
                      bool blade_confirmed = false);
 
+  /// Track a single action with journaled ownership, bounded execution and scoped result callbacks.
   template <typename Action>
   bool send(const typename rclcpp_action::Client<Action>::SharedPtr& client, const typename Action::Goal& request,
             const std::string& action, double timeout);

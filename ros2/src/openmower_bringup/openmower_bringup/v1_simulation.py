@@ -4,12 +4,14 @@ from tempfile import NamedTemporaryFile
 
 from .bridge_log import BridgeLog
 
-# Synthetic coordinates at the central meridian of UTM zone 32.
+#: Latitude in degrees of the simulated V1 GNSS origin.
 DATUM_LAT = 50.0
+#: Longitude in degrees on the central meridian of UTM zone 32.
 DATUM_LONG = 9.0
 
 
 def apply_v1_profile(params):
+    """Configure loopback V1 communications and the matching localization datum in place."""
     params['mower_comms'].update(
         profile='v1', firmware_variant='Simulation', gps_absolute=True,
         gps_baudrate=921600, gps_uart=0, enable_gps=True, bind_ip='127.0.0.1', peer_ip='127.0.0.1',
@@ -24,6 +26,7 @@ def apply_v1_profile(params):
 
 
 def v1_simulation_actions(params, data, bridge_binary, backend="fast"):
+    """Connect the serial emulator and bridge through a per-run configuration file."""
     from launch.actions import ExecuteProcess, RegisterEventHandler
     from launch.event_handlers import OnProcessIO
     from launch_ros.actions import Node
@@ -46,6 +49,7 @@ def v1_simulation_actions(params, data, bridge_binary, backend="fast"):
     started = False
 
     def start_bridge(event):
+        """Launch the bridge once the emulator emits a complete readiness line."""
         nonlocal partial, started
         if started:
             return []

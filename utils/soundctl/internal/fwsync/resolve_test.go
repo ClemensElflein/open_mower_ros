@@ -40,6 +40,8 @@ func newLayoutDirs(t *testing.T) (Layout, string, string) {
 	return NewLayout(&Config{SoundPath: sound, Language: "en"}, overlay), sound, overlay
 }
 
+// TestLayoutCandidatesOrder checks language priority and overlay precedence within each
+// tier.
 func TestLayoutCandidatesOrder(t *testing.T) {
 	layout, sound, overlay := newLayoutDirs(t)
 	want := []string{
@@ -53,6 +55,7 @@ func TestLayoutCandidatesOrder(t *testing.T) {
 	}
 }
 
+// TestLayoutCandidatesWithoutOverlay limits the search to the two installed locations.
 func TestLayoutCandidatesWithoutOverlay(t *testing.T) {
 	sound := t.TempDir()
 	layout := NewLayout(&Config{SoundPath: sound, Language: "de"}, "")
@@ -62,6 +65,8 @@ func TestLayoutCandidatesWithoutOverlay(t *testing.T) {
 	}
 }
 
+// TestLayoutFindPrecedence checks that a customized copy wins over its installed
+// counterpart.
 func TestLayoutFindPrecedence(t *testing.T) {
 	layout, sound, overlay := newLayoutDirs(t)
 
@@ -97,14 +102,13 @@ func TestLayoutFindPrecedence(t *testing.T) {
 	}
 }
 
+// TestLayoutFindMissing checks that the error lists every candidate path.
 func TestLayoutFindMissing(t *testing.T) {
 	layout, sound, overlay := newLayoutDirs(t)
 	_, err := layout.Find("nope.mp3")
 	if err == nil {
 		t.Fatal("Find returned no error for a missing file")
 	}
-	// The message has to name every place that was searched, otherwise a user
-	// cannot tell why a file "is there" but is not found.
 	for _, p := range []string{
 		filepath.Join(overlay, "en", "nope.mp3"),
 		filepath.Join(sound, "en", "nope.mp3"),
@@ -117,6 +121,8 @@ func TestLayoutFindMissing(t *testing.T) {
 	}
 }
 
+// TestLayoutOutDir checks render destinations with optional language and overlay
+// directories.
 func TestLayoutOutDir(t *testing.T) {
 	cases := []struct {
 		overlay, sound, lang, want string
@@ -164,8 +170,8 @@ func renderFixture(t *testing.T, dir, name string, id TTSIdentity) string {
 	return mp3
 }
 
-// TestLayoutFindRenderUsesTheValidCopy: an overlay render of an older definition
-// (other engine, other text) must not hide the render the image ships.
+// TestLayoutFindRenderUsesTheValidCopy checks that a mismatched overlay
+// leaves a valid installed render available.
 func TestLayoutFindRenderUsesTheValidCopy(t *testing.T) {
 	sound, overlay := t.TempDir(), t.TempDir()
 	old := renderIdentity

@@ -10,10 +10,12 @@ from openmower_bringup.gazebo_yard import prepare_gazebo_yard
 
 
 def outline(xmin, ymin, xmax, ymax):
+    """Express an axis-aligned rectangle as map vertices."""
     return [{"x": x, "y": y} for x, y in box(xmin, ymin, xmax, ymax).exterior.coords[:-1]]
 
 
 def top_of_mesh(path):
+    """Project the highest triangles of an OBJ mesh onto the ground plane."""
     vertices = [tuple(map(float, line.split()[1:])) for line in path.read_text().splitlines()
                 if line.lstrip().startswith("vertex ")]
     height = max(point[2] for point in vertices)
@@ -22,6 +24,7 @@ def top_of_mesh(path):
 
 
 def test_world_shows_mowing_access_and_obstacle_topology(tmp_path):
+    """Compare Gazebo mesh surfaces with the map polygons and their holes."""
     map_path = tmp_path / "map.json"
     map_path.write_text(json.dumps({
         "areas": [
@@ -49,6 +52,7 @@ def test_world_shows_mowing_access_and_obstacle_topology(tmp_path):
 
 
 def test_world_initial_pose_preserves_recorded_dock_and_centers_camera(tmp_path):
+    """Check dock placement and camera position for each starting pose."""
     map_path = tmp_path / "map.json"
     map_path.write_text(json.dumps({
         "areas": [],

@@ -26,7 +26,10 @@ from .sender import Outbox
 
 
 class Diagnostics(Node):
+    """Publish operator readiness and manage optional capture under current consent."""
+
     def __init__(self):
+        """Subscribe to local status sources and schedule checks on a steady clock."""
         super().__init__('openmower_diagnostics')
         config_path = self.declare_parameter('config_path', 'mower_params.yaml').value
         self.data = Path(self.declare_parameter('data_dir', '.').value)
@@ -63,10 +66,12 @@ class Diagnostics(Node):
         self.create_timer(1, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def observe(self, source, message, fields):
+        """Copy selected message fields into a source snapshot with wall-clock receipt time."""
         self.observations[source] = {**{field: getattr(message, field) for field in fields}, 'at': time.time()}
         return self.observations[source]
 
     def log_code(self, source, value):
+        """Normalize status codes and warn locally when an unknown value changes."""
         code = safe_code(value)
         if code == 'COMPONENT_ERROR' and value != self.unknown_codes.get(source):
             self.unknown_codes[source] = value
@@ -74,6 +79,7 @@ class Diagnostics(Node):
         return code
 
     def hardware(self, message):
+        """Update hardware readiness and pass measured blade motion to active FULL capture."""
         value = self.observe('hardware', message, ('online', 'emergency_known', 'emergency_active', 'emergency_latched',
                                                    'drive_ready', 'blade_feedback_valid', 'dock_contact', 'charging',
                                                    'battery_low', 'motor_hot', 'rain'))
@@ -82,10 +88,12 @@ class Diagnostics(Node):
             self.capture.blade(message.blade_feedback_valid and math.isfinite(message.blade_rpm), message.blade_rpm)
 
     def localization(self, message):
+        """Record pose validity flags and the normalized localization fault code."""
         value = self.observe('localization', message, ('position_valid', 'heading_valid', 'odometry_valid', 'dock_pose_valid'))
         value['code'] = self.log_code('localization', message.fault_code)
 
     def mission(self, message):
+        """Record start prerequisites and offer any completed run to the FULL outbox."""
         value = self.observe('mission', message, ('state', 'blade_off_test'))
         value.update(code=self.log_code('mission', message.reason_code), has_job=bool(message.job_id),
                      start_allowed='StartMowing' in message.allowed_commands,
@@ -102,16 +110,19 @@ class Diagnostics(Node):
                 self.outbox.offer(report)
 
     def ntrip(self, message):
+        """Track recognized stream states and clear correction freshness on interruption."""
         if message.data in NTRIP_CODES:
             self.last_ntrip = message.data
             if message.data not in {'STREAM_ACTIVE', 'STREAM_RECOVERED', 'RTCM_CRC_ERROR', 'RTCM_BUFFER_TRIMMED'}:
                 self.last_rtcm = None
 
     def rtcm(self, message):
+        """Mark the steady arrival time of each nonempty corrections packet."""
         if message.data:
             self.last_rtcm = time.monotonic()
 
     def gateway(self, message):
+        """Retain connection flags from bounded gateway status messages."""
         try:
             candidate = parse_json(message.data) if len(message.data) < 4096 else None
             if isinstance(candidate, dict) and candidate.get('schema', candidate.get('schema_version')) == 1:
@@ -121,14 +132,17 @@ class Diagnostics(Node):
             return
 
     def plan(self, message):
+        """Forward active plan JSON only while a FULL capture is configured."""
         if self.capture:
             self.capture.plan(message.data)
 
     def motion(self, message):
+        """Cache finite forward speed and receipt time for trace velocity estimates."""
         if message.header.frame_id == 'base_link' and math.isfinite(message.twist.linear.x):
             self.last_motion = (message.twist.linear.x, time.monotonic())
 
     def pose(self, message):
+        """Sample a qualified map pose with optional velocity projected from recent motion."""
         if self.capture is None or message.header.frame_id != 'map':
             return
         previous = self.observations.get('localization', {})
@@ -149,6 +163,7 @@ class Diagnostics(Node):
         self.capture.pose(p.x, p.y, yaw, velocity)
 
     def telemetry_tick(self):
+        """Rebuild capture subscriptions and outboxes when their consent epochs change."""
         epoch, _ = self.privacy.grant()
         if epoch != self.epoch:
             for subscription in self.full_subscribers:
@@ -182,6 +197,7 @@ class Diagnostics(Node):
             self.privacy.reconcile()
 
     def tick(self):
+        """Reconcile consent, assess health and publish and persist the operator snapshot."""
         try:
             self.telemetry_tick()
         except COLLECTION_ERRORS:
@@ -212,6 +228,7 @@ class Diagnostics(Node):
         self.publisher.publish(String(data=json_bytes(status).decode()))
 
     def diagnostic(self, diagnostic):
+        """Populate ROS diagnostic severity and guidance from the highest-priority fault."""
         if self.status is None:
             diagnostic.summary(diagnostic.STALE, 'Waiting for first operator status')
             return diagnostic
@@ -229,9 +246,11 @@ class Diagnostics(Node):
 
 
 def main():
+    """Run diagnostics and signal active telemetry workers to stop during cleanup."""
     stopping = False
 
     def request_stop(*_):
+        """Ask the executor loop to exit without interrupting cleanup."""
         nonlocal stopping
         stopping = True
 

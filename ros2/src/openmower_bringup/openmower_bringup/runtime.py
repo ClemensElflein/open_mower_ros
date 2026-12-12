@@ -10,12 +10,14 @@ import re
 from .configuration import ConfigError, gamepad_settings, merge, v1_motor_temperature, validate
 
 
+#: Fast simulator chassis corners in metres relative to its centred base_link.
 SIM_FOOTPRINT = [[-0.30, -0.22], [0.30, -0.22], [0.30, 0.22], [-0.30, 0.22]]
-# The Gazebo chassis extends forward from the rear axle, which defines base_link.
+#: Gazebo chassis corners in metres relative to base_link at the rear axle.
 GAZEBO_FOOTPRINT = [[-0.175, -0.22], [0.425, -0.22], [0.425, 0.22], [-0.175, 0.22]]
 
 
 def _copy_params(source, specification):
+    """Rename and convert present settings according to (source, destination, type) triples."""
     result = {}
     for key, name, kind in specification:
         if key not in source:
@@ -32,7 +34,7 @@ def _copy_params(source, specification):
 
 
 def sensor_limits(comms, power, drive):
-    """Use configured limits rather than guesses for optional ESC and power channels."""
+    """Encode finite, positive sensor thresholds for the gateway as JSON."""
     left, right, blade = (drive.get(key, {}) for key in ("left_xesc", "right_xesc", "mower_xesc"))
     limits = {
         "om_v_battery": dict(min_value=comms.get("battery_empty_voltage"),
@@ -57,6 +59,7 @@ def sensor_limits(comms, power, drive):
 
 
 def runtime(config, data_dir, *, plant_backend="fast"):
+    """Merge node overrides with hardware settings and enforce shared commissioning limits."""
     validate(config, strict_telemetry=False)
     data = Path(data_dir).absolute()
     hardware = config["hardware"]
@@ -205,7 +208,7 @@ def runtime(config, data_dir, *, plant_backend="fast"):
         },
         overrides,
     )
-    # Hardware identity, persistent state and actuator authorization are single-owner values.
+    # Node overrides must agree on hardware identity, storage and actuator permissions.
     result["mower_comms"].update(
         profile=comms["profile"],
         commissioned=commissioned,
@@ -222,6 +225,8 @@ def runtime(config, data_dir, *, plant_backend="fast"):
         raise ConfigError("nodes.mission.mode must be manual, semi_auto or auto")
     result["gateway"]["simulation_enabled"] = simulated
     result["gateway"].setdefault("sensor_limits_json", sensor_limits(result["mower_comms"], power, drive))
+    # Clearance must cover the entire chassis at every heading plus the tracking error
+    # the mission allows along a path and at its endpoint.
     if footprint:
         result["navigation"]["footprint"] = json.dumps(footprint)
         result["mission"]["clearance_radius"] = max(
@@ -268,6 +273,7 @@ def runtime(config, data_dir, *, plant_backend="fast"):
             val = result["mower_comms"].get(key)
             if type(val) not in (int, float) or not math.isfinite(val) or val <= 0:
                 raise ConfigError(f"Commissioning needs calibrated mower_comms.{key}")
+        # Keep motion limits within the speeds the calibrated drive can deliver.
         for limit, scale, default in [
             ("max_drive_speed", "linear_mps_per_duty", 0.75),
             ("max_turn_speed", "angular_rps_per_duty", 1.5),

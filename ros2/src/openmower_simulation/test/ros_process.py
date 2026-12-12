@@ -6,6 +6,7 @@ import subprocess
 
 
 def start_process(command, log):
+    """Start a logged session and disable interactive signal handling for ROS launch."""
     args = list(command)
     if args[:2] == ["ros2", "launch"]:
         args.insert(2, "--noninteractive")
@@ -14,6 +15,7 @@ def start_process(command, log):
 
 
 def interrupt_process(process):
+    """Let ROS launch forward the interrupt or signal the process group directly."""
     if process.poll() is not None:
         return
     if process.args[:2] == ["ros2", "launch"]:

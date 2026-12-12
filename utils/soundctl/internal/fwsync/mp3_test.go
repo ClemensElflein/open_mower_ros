@@ -35,8 +35,7 @@ func TestParseMP3SampleRatesAndChannels(t *testing.T) {
 	}
 }
 
-// A leading ID3v2 tag must not stop the frame walk. Editors and every ffmpeg
-// build can write one, and the firmware skips it too.
+// TestParseMP3SkipsID3v2Tag checks that audio frames following a leading tag are counted.
 func TestParseMP3SkipsID3v2Tag(t *testing.T) {
 	// 10-byte ID3v2 header with a 10-byte synchsafe size, then a 16 kHz mono frame.
 	id3 := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 10}
@@ -66,6 +65,8 @@ type synthFrame struct {
 	tag     string // "Xing", "Info", "VBRI" or "" for a plain audio frame
 }
 
+// bytes builds a correctly sized synthetic frame with an optional tag after the side
+// information.
 func (s synthFrame) bytes() []byte {
 	var bitrates []int
 	var factor, rate int
@@ -113,6 +114,7 @@ func mpeg2Frame16k(bitrateKbps int, tag string) synthFrame {
 	return synthFrame{version: 2, brIdx: idx, srIdx: 2, mono: true, tag: tag}
 }
 
+// joinFrames concatenates audio frames and optional metadata into one parser input.
 func joinFrames(frames ...[]byte) []byte {
 	var out []byte
 	for _, f := range frames {
@@ -121,9 +123,8 @@ func joinFrames(frames ...[]byte) []byte {
 	return out
 }
 
-// LAME writes a Xing/Info metadata frame as the very first frame of every
-// stream, encoded at a different bitrate and carrying no audio. Counting it would
-// report every CBR file as VBR, so it is skipped.
+// TestParseMP3SkipsLeadingInfoFrame excludes metadata from bitrate and duration
+// calculations.
 func TestParseMP3SkipsLeadingInfoFrame(t *testing.T) {
 	// Info frame at 24 kbps, then four 32 kbps audio frames.
 	data := joinFrames(
@@ -155,8 +156,8 @@ func TestParseMP3SkipsLeadingInfoFrame(t *testing.T) {
 	}
 }
 
-// The Xing tag sits after the side info, whose length depends on the MPEG
-// version and the channel count - MPEG-1 mono is 17 bytes, not 9.
+// TestParseMP3SkipsLeadingXingFrameMPEG1Mono checks the tag offset after 17 bytes of side
+// information.
 func TestParseMP3SkipsLeadingXingFrameMPEG1Mono(t *testing.T) {
 	tag := synthFrame{version: 3, brIdx: 5, srIdx: 0, mono: true, tag: "Xing"} // 64 kbps 44.1 kHz
 	frame := synthFrame{version: 3, brIdx: 9, srIdx: 0, mono: true}            // 128 kbps 44.1 kHz
@@ -175,6 +176,8 @@ func TestParseMP3SkipsLeadingXingFrameMPEG1Mono(t *testing.T) {
 	}
 }
 
+// TestParseMP3DetectsVBR checks that an interior bitrate change marks the stream as
+// variable.
 func TestParseMP3DetectsVBR(t *testing.T) {
 	data := joinFrames(
 		mpeg2Frame16k(32, "").bytes(),
@@ -193,6 +196,8 @@ func TestParseMP3DetectsVBR(t *testing.T) {
 	}
 }
 
+// TestParseMP3ToleratesTruncatedTail counts only complete frames when the last one is
+// partial.
 func TestParseMP3ToleratesTruncatedTail(t *testing.T) {
 	frame := mpeg2Frame16k(32, "").bytes()
 	data := joinFrames(frame, frame, frame[:len(frame)/2]) // last frame cut in half
@@ -205,6 +210,7 @@ func TestParseMP3ToleratesTruncatedTail(t *testing.T) {
 	}
 }
 
+// TestParseMP3MPEG25SampleRate distinguishes an 8 kHz mono stream from the 16 kHz target.
 func TestParseMP3MPEG25SampleRate(t *testing.T) {
 	// 8 kHz is MPEG-2.5, which the firmware can decode as well.
 	frame := synthFrame{version: 0, brIdx: 4, srIdx: 2, mono: true}.bytes() // 32 kbps 8 kHz
@@ -220,6 +226,7 @@ func TestParseMP3MPEG25SampleRate(t *testing.T) {
 	}
 }
 
+// TestParseMP3NoFrame rejects data without a valid MPEG frame.
 func TestParseMP3NoFrame(t *testing.T) {
 	if _, err := ParseMP3(bytes.Repeat([]byte{0x00}, 4096)); err == nil {
 		t.Fatal("ParseMP3 accepted 4 KiB of zeros")

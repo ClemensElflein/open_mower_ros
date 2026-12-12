@@ -32,6 +32,7 @@ enum class State {
   Extension
 };
 
+/// Built-in states considered during chart lookup and transition validation.
 constexpr std::array states{State::Ready,        State::Docked,         State::Recording,      State::Undocking,
                             State::Acquire,      State::Planning,       State::Transit,        State::SpinUp,
                             State::Cutting,      State::Transfer,       State::NavigationTest, State::DockTransit,
@@ -69,6 +70,7 @@ enum class Command {
   Unknown
 };
 
+/// Recognized mission commands used for parsing and availability checks.
 constexpr std::array commands{Command::Start,
                               Command::Resume,
                               Command::Pause,
@@ -159,19 +161,33 @@ struct Conditions {
   bool recording_polygon{false};
 };
 
+/// Return the chart and snapshot identifier for a mission state.
 std::string_view name(State state);
+/// Return the public service spelling for a command.
 std::string_view name(Command command);
+/// Resolve an exact command name or return Command::Unknown.
 Command parse_command(std::string_view value);
+/// Identify job and navigation-test phases, including approach recovery.
 bool is_job_state(State state);
+/// Check whether this phase can own a navigation or recovery motion.
 bool is_navigation_state(State state);
+/// Identify the backup and forward legs of approach recovery.
 bool is_recovery_state(State state);
+/// Identify phases of return, final approach, settling and dock reacquisition.
 bool is_dock_state(State state);
+/// Determine whether this phase requires qualified global position and heading.
 bool needs_global_fix(State state);
+/// Return the first unmet command prerequisite as a reason code, or an empty view if permitted.
 std::string_view rejection(State state, Command command, const Conditions& conditions);
+/// Resolve an admitted command to a chart signal, leaving local or rejected commands unmapped.
 std::string_view outcome(State state, Command command, const Conditions& conditions);
+/// Translate an internal event into a chart signal for the current state and conditions.
 std::string_view outcome(State state, Event event, const Conditions& conditions);
+/// Resolve a built-in chart identifier without interpreting plugin names.
 std::optional<State> builtin_state(std::string_view id);
+/// Check that an XML edge enters an authorized behavior or an explicitly allowed passive hold.
 bool allowed_destination(std::string_view outcome, State target);
+/// Collect all recognized chart outcomes, including shutdown, for YASMIN registration.
 std::set<std::string> mission_outcomes();
 
 }  // namespace openmower_mission

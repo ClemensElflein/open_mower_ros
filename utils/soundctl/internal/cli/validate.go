@@ -8,6 +8,7 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
+// newValidateCmd checks YAML against firmware IDs and optionally verifies the MP3 files.
 func newValidateCmd() *cobra.Command {
 	var (
 		config      string

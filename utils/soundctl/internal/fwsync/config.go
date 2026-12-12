@@ -11,32 +11,28 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// TTS defaults. They are part of the render cache key (see TTSIdentity), so
-// changing one of them re-renders every announcement on the next tts run.
+// Speech synthesis defaults feed the render identity for each language file.
 const (
-	// DefaultTTSEngine is what a definition gets when it does not name one: the
-	// ElevenLabs cloud API.
+	// DefaultTTSEngine applies when a YAML definition omits the engine.
 	DefaultTTSEngine = TTSEngineElevenLabs
-	// TTSEngineElevenLabs and TTSEngineCartesia are the cloud engines. The engine is
-	// chosen per file (sounds_<lang>.yaml), so one language can use ElevenLabs and
-	// another Cartesia.
+	// TTSEngineElevenLabs selects the ElevenLabs voice and stability settings.
 	TTSEngineElevenLabs = "elevenlabs"
-	TTSEngineCartesia   = "cartesia"
-	// DefaultCartesiaModel is the Cartesia release alias: it follows the newest
-	// stable 3.6 build. A dated id (sonic-3.6-2026-08-27) pins one build instead;
-	// the API accepts those, `GET /models` only lists the aliases.
+	// TTSEngineCartesia selects the Cartesia voice and model settings.
+	TTSEngineCartesia = "cartesia"
+	// DefaultCartesiaModel follows the Sonic 3.6 release alias.
 	DefaultCartesiaModel = "sonic-3.6"
-	// DefaultTTSModel is the ElevenLabs model id. eleven_v4 is the quality
-	// model; eleven_multilingual_v2 is the more conservative alternative and
-	// eleven_flash_v2_5 the cheap/fast one (see the ElevenLabs model list).
-	DefaultTTSModel   = "eleven_v4"
+	// DefaultTTSModel is the ElevenLabs model used for an unspecified voice model.
+	DefaultTTSModel = "eleven_v4"
+	// DefaultTTSBitrate sets the MP3 encoder's output rate.
 	DefaultTTSBitrate = "32k"
 
-	// DefaultTTSSettings are ElevenLabs' own defaults for a voice; the YAML can
-	// override each of them.
-	DefaultTTSStability       = 0.5
+	// DefaultTTSStability controls variation between ElevenLabs utterances.
+	DefaultTTSStability = 0.5
+	// DefaultTTSSimilarityBoost sets the target similarity to the reference voice.
 	DefaultTTSSimilarityBoost = 0.75
-	DefaultTTSStyle           = 0.0
+	// DefaultTTSStyle controls the emphasis of the reference speaking style.
+	DefaultTTSStyle = 0.0
+	// DefaultTTSUseSpeakerBoost enables speaker enhancement unless YAML overrides it.
 	DefaultTTSUseSpeakerBoost = true
 
 	// MaxMP3NameLen is the firmware limit for a file name in /sounds/

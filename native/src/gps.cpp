@@ -11,29 +11,37 @@
 
 namespace openmower::v1 {
 namespace {
+/// Rollover period of NMEA time of day, in milliseconds.
 constexpr uint32_t day_millis = 86'400'000;
+/// Rollover period of UBX GPS time of week, in milliseconds.
 constexpr uint32_t week_millis = 7 * day_millis;
+/// Maximum wait for a matching GGA position and GST accuracy report.
 constexpr auto pairing_limit = std::chrono::milliseconds(400);
 
+/// Return forward elapsed time across rollover, rejecting repeats and ambiguous half-period jumps.
 std::optional<uint32_t> epoch_delta(uint32_t value, uint32_t previous, uint32_t period) {
   const auto delta = (value + period - previous) % period;
   if (delta == 0 || delta >= period / 2) return std::nullopt;
   return delta;
 }
 
+/// Record the first or next advancing receiver epoch within its period.
 bool new_epoch(uint32_t value, uint32_t period, std::optional<uint32_t>& previous) {
   if (value >= period || (previous && !epoch_delta(value, *previous, period))) return false;
   previous = value;
   return true;
 }
 
+/// Read a little-endian word at a validated UBX payload offset.
 uint32_t le32(Bytes bytes, size_t offset) {
   return bytes[offset] | (uint32_t(bytes[offset + 1]) << 8) | (uint32_t(bytes[offset + 2]) << 16) |
       (uint32_t(bytes[offset + 3]) << 24);
 }
 
+/// Interpret the four payload bytes at the given offset as a signed little-endian value.
 int32_t signed_le32(Bytes bytes, size_t offset) { return std::bit_cast<int32_t>(le32(bytes, offset)); }
 
+/// Parse a complete finite numeric NMEA field.
 std::optional<double> number(const std::string& value) {
   char* end = nullptr;
   const auto number = std::strtod(value.c_str(), &end);
@@ -41,6 +49,7 @@ std::optional<double> number(const std::string& value) {
   return number;
 }
 
+/// Convert an NMEA UTC field to milliseconds since midnight.
 std::optional<uint32_t> utc_millis(const std::string& value) {
   const auto raw = number(value);
   if (!raw || *raw < 0 || *raw >= 240000) return std::nullopt;
@@ -53,6 +62,7 @@ std::optional<uint32_t> utc_millis(const std::string& value) {
   return millis < day_millis ? std::optional<uint32_t>(millis) : std::nullopt;
 }
 
+/// Convert degrees, minutes and hemisphere to signed decimal degrees within geographic bounds.
 std::optional<double> coordinate(const std::string& field, const std::string& direction, bool latitude) {
   const auto raw = number(field);
   const auto positive = latitude ? "N" : "E";
@@ -295,7 +305,7 @@ std::array<uint8_t, 24> ubx_wheel_ticks(uint32_t millis, uint32_t left, bool lef
     return (ticks & 0x7fffff) | (static_cast<uint32_t>(reverse) << 23) | (wheel << 24);
   };
   write_word(6, millis);
-  // Match the deployed legacy receiver writer (zero flags and data provider ID).
+  // Bytes 10 through 13 leave the flags and data provider ID at zero.
   write_word(14, measure(left, left_reverse, 8));
   write_word(18, measure(right, right_reverse, 9));
   for (size_t i = 2; i < frame.size() - 2; ++i) {

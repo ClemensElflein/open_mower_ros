@@ -10,9 +10,10 @@ import (
 	"github.com/xtech/xbot_framework/xbot_service_interface_go/xbot"
 )
 
+// FileService retry limits apply only to temporary BUSY responses.
 const (
-	busyRetries    = 3
-	busyRetryDelay = 2 * time.Millisecond
+	busyRetries    = 3                    // Maximum calls including the initial attempt.
+	busyRetryDelay = 2 * time.Millisecond // Pause after a BUSY reply.
 )
 
 // busyRetry repeats an RPC a few times while the low level answers BUSY. A large return

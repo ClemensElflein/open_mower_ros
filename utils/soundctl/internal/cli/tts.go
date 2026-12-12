@@ -34,6 +34,7 @@ type ttsFlags struct {
 	storeKey    bool
 }
 
+// register binds rendering, cache inspection and engine options to the TTS command.
 func (f *ttsFlags) register(cmd *cobra.Command) {
 	fl := cmd.Flags()
 	fl.StringVar(&f.config, "config", defaultConfigPath, "path to sounds_*.yaml")
@@ -57,6 +58,7 @@ func (f *ttsFlags) engineFor(set fwsync.TTSSettings) (tts.Engine, error) {
 	return settings.NewEngine(set, f.apiKey, f.apiKeyFile, f.apiURL)
 }
 
+// run prints the registry tag, checks cached files or renders the selected definition.
 func (f *ttsFlags) run(cmd *cobra.Command) error {
 	cfg, err := fwsync.LoadConfig(f.config)
 	if err != nil {
@@ -331,6 +333,7 @@ func voiceLabels(v tts.Voice) string {
 	return strings.Join(parts, ", ")
 }
 
+// newTTSCmd builds the announcement renderer and its voice-listing subcommand.
 func newTTSCmd() *cobra.Command {
 	f := &ttsFlags{}
 	cmd := &cobra.Command{

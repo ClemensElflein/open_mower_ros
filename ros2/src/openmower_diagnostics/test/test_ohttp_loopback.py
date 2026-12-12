@@ -27,6 +27,7 @@ from openmower_diagnostics.sender import (OHTTP_REQUEST, OHTTP_RESPONSE, post_ob
 
 @contextmanager
 def serve(tls, address, handler_type):
+    """Run a temporary TLS endpoint for the duration of a wire test."""
     with LimitedGateway(address, handler_type) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever)
@@ -40,6 +41,7 @@ def serve(tls, address, handler_type):
 
 @contextmanager
 def receiver_cli(tmp_path, cert, key, seed, codec):
+    """Start the installed receiver on a local port for the integration test."""
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.2', 0))
         port = reservation.getsockname()[1]
@@ -68,6 +70,7 @@ def receiver_cli(tmp_path, cert, key, seed, codec):
 
 
 def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
+    """Check that only the receiver sees and validates the report contents."""
     codec = os.environ.get('OPENMOWER_TEST_OHTTP_CODEC')
     if not codec:
         pytest.skip('Build the optional codec and set OPENMOWER_TEST_OHTTP_CODEC')
@@ -92,10 +95,14 @@ def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
     raw = json_bytes(report)
 
     class Relay(http.server.BaseHTTPRequestHandler):
+        """Forward encrypted requests and retain the view available to the relay."""
+
         def log_message(self, *_):
+            """Suppress HTTP server logs in the test output."""
             pass
 
         def do_POST(self):
+            """Forward the opaque request to the receiver and return its reply."""
             assert self.path == '/relay'
             assert self.headers['Content-Type'] == OHTTP_REQUEST
             body = self.rfile.read(int(self.headers['Content-Length']))
@@ -128,6 +135,7 @@ def test_ciphertext_only_at_relay_and_receiver_schema(tmp_path, capsys):
 
 
 def test_low_dap_wire_uses_ciphertext_only_relay(tmp_path):
+    """Check that the relay sees neither the metric name nor its contribution."""
     codec = os.environ.get('OPENMOWER_TEST_OHTTP_CODEC')
     low = os.environ.get('OPENMOWER_TEST_LOW_CODEC')
     if not codec or not low:
@@ -149,6 +157,7 @@ def test_low_dap_wire_uses_ciphertext_only_relay(tmp_path):
     received = []
 
     def reply(handler, answer):
+        """Return a framed gateway response to the test client."""
         handler.send_response_only(200)
         handler.send_header('Content-Type', OHTTP_RESPONSE)
         handler.send_header('Content-Length', str(len(answer)))
@@ -156,10 +165,14 @@ def test_low_dap_wire_uses_ciphertext_only_relay(tmp_path):
         handler.wfile.write(answer)
 
     class Leader(http.server.BaseHTTPRequestHandler):
+        """Terminate the test exchange and inspect the DAP upload at the receiver."""
+
         def log_message(self, *_):
+            """Keep the gateway quiet during the loopback exchange."""
             pass
 
         def do_POST(self):
+            """Process the encapsulated DAP request at the test gateway."""
             assert self.path == '/dap/oblivious'
             body = self.rfile.read(int(self.headers['Content-Length']))
             inner_path = f'/dap/tasks/{task["task"]}/reports'
@@ -173,10 +186,14 @@ def test_low_dap_wire_uses_ciphertext_only_relay(tmp_path):
             reply(self, answer)
 
     class Relay(http.server.BaseHTTPRequestHandler):
+        """Capture the headers and body visible between the client and the DAP gateway."""
+
         def log_message(self, *_):
+            """Suppress request logs from the test relay."""
             pass
 
         def do_POST(self):
+            """Record the relay view and forward the body without decoding it."""
             body = self.rfile.read(int(self.headers['Content-Length']))
             captured.append((dict(self.headers), body))
             reply(self, post_oblivious(gateway, body, tls=trust))

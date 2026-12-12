@@ -11,11 +11,14 @@ from shapely.ops import unary_union
 from .storage import ring_points
 
 
+#: Active area types whose outlines contribute to free space.
 DRIVABLE_TYPES = ('mow', 'nav')
+#: Cell budget checked before allocating the occupancy grid.
 MAX_GRID_CELLS = 8_000_000
 
 
 def checked_polygon(points, name):
+    """Build a valid polygon with positive area or raise an error naming the feature."""
     if len(points) < 3:
         raise ValueError(f'{name}: polygon requires at least three vertices')
     polygon = Polygon(points)
@@ -25,6 +28,7 @@ def checked_polygon(points, name):
 
 
 def _map_polygon(points, name, exclusion, diagnostics):
+    """In diagnostic mode, omit invalid free space and enclose malformed obstacles."""
     try:
         return checked_polygon(points, name)
     except ValueError as error:
@@ -41,6 +45,7 @@ def _map_polygon(points, name, exclusion, diagnostics):
 
 
 def active_shapes(document, diagnostics=None):
+    """Collect active driving polygons and exclusions, treating holes by parent type."""
     driving = []
     obstacles = []
     for area in document['areas']:
@@ -67,6 +72,7 @@ def active_shapes(document, diagnostics=None):
 
 
 def approach_obstacle(x, y, yaw):
+    """Transform the temporary approach barrier into map coordinates using yaw in radians."""
     cosine = math.cos(yaw)
     sine = math.sin(yaw)
     vertices = ((0.25, 0.1), (-0.1, 0.2), (-0.1, 0.6), (0.7, 0.6),
@@ -77,6 +83,8 @@ def approach_obstacle(x, y, yaw):
 
 @dataclass(frozen=True)
 class Raster:
+    """Grid origin in metres, cell dimensions, occupancy values and geometry warnings."""
+
     x: float
     y: float
     width: int
@@ -86,6 +94,7 @@ class Raster:
 
 
 def rasterize(document, resolution=0.05, overlay=None):
+    """Build a conservative occupancy grid at the given metres per cell, including the overlay."""
     if not math.isfinite(resolution) or not 0.02 <= resolution <= 0.25:
         raise ValueError('map resolution must be between 0.02 and 0.25 metres')
     diagnostics = []
@@ -124,6 +133,7 @@ def rasterize(document, resolution=0.05, overlay=None):
 
 
 def validate_changed_geometry(document, previous):
+    """Strictly check geometry for new or edited active features before saving."""
     old_areas = {area['id']: area for area in previous['areas']}
     changed = [area for area in document['areas'] if old_areas.get(area['id']) != area]
     active_shapes({'areas': changed})

@@ -27,6 +27,7 @@ using Voltage = openmower_interfaces::srv::SetSimulationVoltage;
 using Displace = openmower_interfaces::srv::DisplaceSimulation;
 using SetPose = ros_gz_interfaces::srv::SetEntityPose;
 
+/// Convert a simulation timestamp to signed nanoseconds.
 int64_t stamp(const builtin_interfaces::msg::Time& value) {
   return rclcpp::Time(value).nanoseconds();
 }
@@ -50,6 +51,7 @@ Plant plant_from_parameters(rclcpp::Node& node) {
 
 class PlantIO::Impl {
  public:
+  /// Connect the plant to fault and placement services and optional Gazebo sensor streams.
   Impl(rclcpp::Node& node, Plant& plant) : node_(node), plant_(plant) {
     truth_ = node_.create_publisher<Odometry>("simulation/observed_odom", 10);
     movement_ = node_.create_publisher<std_msgs::msg::Bool>(
@@ -114,6 +116,7 @@ class PlantIO::Impl {
     });
   }
 
+  /// Forward Gazebo demand and publish observed chassis motion once per live physics sample.
   void publish(const Target& target, const Observation& sample) {
     if (drive_) {
       Twist command;
@@ -138,6 +141,7 @@ class PlantIO::Impl {
   }
 
  private:
+  /// Expose a boolean plant setting as a named ROS simulation service.
   void toggle(const std::string& name, void (Plant::*setter)(bool)) {
     faults_.push_back(node_.create_service<Toggle>("simulation/" + name,
         [this, setter](const Toggle::Request::SharedPtr req, Toggle::Response::SharedPtr res) {
@@ -145,11 +149,13 @@ class PlantIO::Impl {
           res->success = true;
         }));
   }
+  /// Publish the retained movement permission associated with the simulated stuck state.
   void report_movement(bool allowed) {
     std_msgs::msg::Bool msg;
     msg.data = allowed;
     movement_->publish(msg);
   }
+  /// Validate the pose and move the internal model or await a bounded Gazebo acknowledgement.
   bool place(const Placement& target, std::string& message) {
     if (!(std::isfinite(target.x) && std::isfinite(target.y) && std::isfinite(target.yaw))) {
       message = "Use finite coordinates in metres and a heading in radians.";

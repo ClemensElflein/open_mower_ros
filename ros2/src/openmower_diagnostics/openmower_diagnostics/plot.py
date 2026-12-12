@@ -4,6 +4,7 @@ from math import cos, sin
 
 
 def footprint_svg(report):
+    """Return an SVG preview of the report map, plan, measured trace and dock headings."""
     areas = report['map']['areas']
     docks = report['map']['docks']
     plan = report['plan']
@@ -16,12 +17,15 @@ def footprint_svg(report):
     left, top = min(xs), max(ys)
 
     def xy(p):
+        """Scale a map point into the preview and invert the vertical axis for SVG."""
         return f'{20 + (p[0] - left)*scale:.2f},{20 + (top - p[1])*scale:.2f}'
 
     def polygon(run):
+        """Encode a boundary or hole as a closed SVG subpath."""
         return 'M ' + ' L '.join(xy(point) for point in run) + ' Z'
 
     def line(run, color):
+        """Draw an open polyline for a planned path, trace or dock heading."""
         point_list = ' '.join(xy(point) for point in run)
         return f'<polyline points="{point_list}" fill="none" stroke="{color}" stroke-width="2"/>'
 

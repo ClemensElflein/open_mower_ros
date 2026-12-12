@@ -29,15 +29,20 @@ from std_srvs.srv import Trigger
 import yaml
 
 
+#: Startup and recovery scenarios accepted by the launch test.
 CASES = ('frozen-clock', 'manual-frozen-clock', 'invalid-planner', 'host-recovery')
+#: Deliver the last published map to newly activated costmaps.
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+#: ROS namespace reserved for the host restart test.
 RECOVERY_NAMESPACE = '/recovery_mower'
+#: Remapped odometry topic that must survive host replacement.
 RECOVERY_ODOM = f'{RECOVERY_NAMESPACE}/recovery_odom'
 
 
 def generate_launch_description():
     """Wrap production bringup and record child statuses independently of its logs."""
     def launch_case(context):
+        """Configure the requested failure and register launch process observers."""
         case = LaunchConfiguration('case').perform(context)
         work = Path(LaunchConfiguration('artifacts').perform(context))
         if case == 'invalid-planner':
@@ -51,11 +56,13 @@ def generate_launch_description():
                             params_file=str(work / 'nav2.yaml'))
 
         def record_start(event, _context):
+            """Append the process name and PID to the test evidence."""
             with (work / 'process-starts.jsonl').open('a') as records:
                 name = event.process_name.rsplit('-', 1)[0]
                 records.write(json.dumps({'name': name, 'pid': event.pid}) + '\n')
 
         def record_exit(event, _context):
+            """Record each exit status before a replacement process can start."""
             with (work / 'process-exits.jsonl').open('a') as records:
                 name = event.process_name.rsplit('-', 1)[0]
                 records.write(json.dumps({'name': name, 'code': event.returncode}) + '\n')
@@ -75,10 +82,12 @@ def generate_launch_description():
 
 
 def launch_command(case, work):
+    """Invoke this file as a ROS launch description for one case."""
     return ['ros2', 'launch', str(Path(__file__).resolve()), f'case:={case}', f'artifacts:={work}']
 
 
 def process_records(work, kind):
+    """Load recorded launch events, including partial startup histories."""
     path = work / f'process-{kind}.jsonl'
     if path.exists():
         return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith('\n')]
@@ -86,10 +95,12 @@ def process_records(work, kind):
 
 
 def exit_codes(work):
+    """Index the most recent process exit codes by launch name."""
     return {entry['name']: entry['code'] for entry in process_records(work, 'exits')}
 
 
 def publish_map(plant, topic):
+    """Supply a retained grid on the topic used by this test."""
     occupancy = plant.create_publisher(OccupancyGrid, topic, LATCHED)
     grid = OccupancyGrid()
     grid.header.frame_id = 'map'
@@ -101,6 +112,7 @@ def publish_map(plant, topic):
 
 
 def frozen_clock(case, work):
+    """Check lifecycle access and orderly shutdown while simulation time is stopped."""
     from smoke_navigation import Plant
 
     plant = Plant()
@@ -152,6 +164,7 @@ def frozen_clock(case, work):
 
 
 def host_recovery(case, work):
+    """Verify that a replacement navigation host recovers its namespace and settings."""
     from smoke_navigation import Plant, spin_until
 
     stock = Path(get_package_share_directory('openmower_navigation')) / 'config' / 'nav2.yaml'
@@ -173,9 +186,11 @@ def host_recovery(case, work):
                                 start_new_session=True)
 
     def host_pids():
+        """List navigation host process IDs in launch order."""
         return [entry['pid'] for entry in process_records(work, 'starts') if entry['name'] == 'navigation_host']
 
     def verify_active(startup_exits):
+        """Check helper completion, lifecycle state and parameters after each start."""
         spin_until(plant, lambda: sum(entry['name'] == 'activate_navigation'
                                       for entry in process_records(work, 'exits')) == startup_exits,
                    'recovered startup helper exit', 20)
@@ -221,6 +236,7 @@ def host_recovery(case, work):
 
 
 def invalid_planner(case, work):
+    """Require a clear startup error and no motion when planner selection fails."""
     from mission_roundtrip import Scenario, prepare
 
     scenario = Scenario(work, 'v2', '', 'fast')
@@ -270,6 +286,7 @@ def invalid_planner(case, work):
 
 
 def main():
+    """Run the requested regression case and retain its launch evidence."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case', choices=CASES)
     parser.add_argument('--artifacts', type=Path, required=True)

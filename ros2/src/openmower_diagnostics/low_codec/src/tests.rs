@@ -12,6 +12,7 @@ type Message = <Prio3Histogram as Aggregator<16, 16>>::PrepareMessage;
 type Output = <Prio3Histogram as Vdaf>::OutputShare;
 type Aggregate = <Prio3Histogram as Vdaf>::AggregateShare;
 
+/// One aggregator with its own decryption key and accepted report IDs.
 struct AggregatorFixture {
     key: HpkeKeypair,
     index: usize,
@@ -20,6 +21,7 @@ struct AggregatorFixture {
 }
 
 impl AggregatorFixture {
+    /// Create a leader or helper with an empty set of output shares.
     fn new(index: usize) -> Self {
         Self {
             key: HpkeKeypair::generate(
@@ -35,6 +37,7 @@ impl AggregatorFixture {
         }
     }
 
+    /// Ignore duplicates and other windows before verifying this aggregator's share.
     fn prepare(
         &self,
         task: TaskId,
@@ -65,6 +68,7 @@ impl AggregatorFixture {
         Ok(Some(vdaf.prepare_init(verify_key, self.index, &(), nonce, &public, &share)?))
     }
 
+    /// Retain an output share and mark its report as seen only after verification.
     fn finish(&mut self, nonce: ReportId, state: State, message: Message) -> Result<()> {
         let PrepareTransition::Finish(output) = histogram()?.prepare_next(state, message)? else {
             return Err("unexpected extra Prio3 round".into());
@@ -74,6 +78,7 @@ impl AggregatorFixture {
         Ok(())
     }
 
+    /// Combine the local shares once the minimum batch size is met.
     fn collect(&self) -> Result<Option<Aggregate>> {
         if self.outputs.len() < MIN_BATCH as usize {
             return Ok(None);
@@ -82,6 +87,7 @@ impl AggregatorFixture {
     }
 }
 
+/// Pair two independent test aggregators for one task and time window.
 struct CohortFixture {
     leader: AggregatorFixture,
     helper: AggregatorFixture,
@@ -91,6 +97,7 @@ struct CohortFixture {
 }
 
 impl CohortFixture {
+    /// Create a fresh task and verification key for both participants.
     fn new() -> Self {
         Self {
             leader: AggregatorFixture::new(0),
@@ -101,6 +108,7 @@ impl CohortFixture {
         }
     }
 
+    /// Encode a category using the public configurations of this pair.
     fn contribution(&self, bin: usize) -> Vec<u8> {
         encode(Contribution {
             task: self.task,
@@ -112,6 +120,7 @@ impl CohortFixture {
         .unwrap()
     }
 
+    /// Commit a report only when both participants accept its proof.
     fn add(&mut self, wire: &[u8]) -> Result<bool> {
         let report = Report::get_decoded(wire)?;
         let leader = self.leader.prepare(self.task, &self.verify_key, self.start, &report)?;
@@ -126,6 +135,7 @@ impl CohortFixture {
         }
     }
 
+    /// Combine matching aggregate shares and apply the publication thresholds.
     fn result(&self) -> Option<serde_json::Value> {
         assert_eq!(self.leader.seen, self.helper.seen);
         let count = self.leader.seen.len();
@@ -138,6 +148,7 @@ impl CohortFixture {
     }
 }
 
+/// Verify that duplicate or invalid shares cannot inflate the batch count.
 #[test]
 fn separate_aggregators_verify_dap_shares_deduplicate_and_threshold() {
     let mut cohort = CohortFixture::new();
@@ -171,6 +182,7 @@ fn separate_aggregators_verify_dap_shares_deduplicate_and_threshold() {
     );
 }
 
+/// Withhold both counts when one category falls below the release threshold.
 #[test]
 fn rare_cell_withholds_correlated_total() {
     let mut cohort = CohortFixture::new();
@@ -182,6 +194,7 @@ fn rare_cell_withholds_correlated_total() {
     assert!(release(Metric::EscHeat, 100, &[60, 59]).is_none());
 }
 
+/// Check that the Janus collector receives aggregate shares for the requested interval.
 #[tokio::test]
 async fn authenticated_janus_collector_reads_only_final_aggregate_shares() {
     use janus_messages::{

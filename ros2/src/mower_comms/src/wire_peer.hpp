@@ -13,6 +13,7 @@ using namespace std::chrono_literals;
 struct Endpoint {
   uint32_t ip{};
   uint16_t port{};
+  /// Match a UDP endpoint by both address and port.
   bool operator==(const Endpoint&) const = default;
 };
 
@@ -20,11 +21,13 @@ struct Endpoint {
 // outstanding claim. The device's 16-bit sequence and 32-bit uptime can wrap.
 class PeerGate {
  public:
+  /// Set the permitted peer and optional service whose transactions carry capture time.
   void allow(uint32_t peer, uint16_t capture_service = UINT16_MAX) {
     peer_ = peer;
     capture_service_ = capture_service;
   }
 
+  /// Record an outgoing claim or verify the active service endpoint for ordinary traffic.
   bool send(uint16_t id, Endpoint peer, bool claim, Clock::time_point now) {
     const std::scoped_lock lock(mutex_);
     if (peer.ip != peer_ || !peer.ip || !peer.port || id >= epochs_.size()) return false;
@@ -36,6 +39,7 @@ class PeerGate {
     return true;
   }
 
+  /// Validate claim replies and ordered data. On success, optionally return local observation time.
   bool receive(uint16_t id, Endpoint peer, bool ack, uint16_t sequence, uint64_t timestamp, Clock::time_point now,
                Clock::time_point* observed = nullptr, bool data_transaction = false) {
     const std::scoped_lock lock(mutex_);
@@ -90,6 +94,7 @@ class PeerGate {
     return true;
   }
 
+  /// Cancel an active or pending claim while retaining the last sequence and timing evidence.
   void revoke(uint16_t id) {
     const std::scoped_lock lock(mutex_);
     if (id >= epochs_.size()) return;
@@ -107,11 +112,13 @@ class PeerGate {
     bool active{};
   };
 
+  /// Test forward sequence progress across 16-bit rollover.
   static bool sequence_advances(uint16_t before, uint16_t after) {
     const auto packets = static_cast<uint16_t>(after - before);
     return packets != 0 && packets < 0x8000;
   }
 
+  /// Require a new sequence and a plausible advance of the device's wrapping microsecond counter.
   static bool advances(const Epoch& epoch, uint16_t sequence, uint32_t timestamp, Clock::time_point now) {
     const auto micros = static_cast<uint32_t>(timestamp - epoch.timestamp);
     const auto max_gap = std::chrono::duration_cast<std::chrono::microseconds>(now - epoch.received + 2s).count();
@@ -123,7 +130,8 @@ class PeerGate {
   uint32_t peer_{};
   uint16_t capture_service_{UINT16_MAX};
 };
+/// Process-wide claim and timing state shared by the xbot send and receive paths.
 inline PeerGate peers;
-// The pinned dispatcher invokes each callback synchronously on the IO thread.
+/// Local sample time available to synchronous callbacks on the dispatching I/O thread.
 inline thread_local Clock::time_point observation_time{};
 }  // namespace mower_comms::wire

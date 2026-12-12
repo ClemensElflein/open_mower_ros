@@ -14,6 +14,7 @@ struct Point {
   double y{};
 };
 
+/// Return the Euclidean separation of two planar points.
 double distance(Point first, Point second);
 
 struct Observation {
@@ -24,11 +25,16 @@ struct Observation {
 
 class Progress {
  public:
+  /// Start tracking at the submitted suffix and validate its first pose and sample spacing.
   Progress(std::vector<Point> samples, std::size_t suffix, Observation start, double corridor, double sample_tolerance,
            double max_speed);
+  /// Check pose continuity and path crossings in order, preserving the first failure.
   [[nodiscard]] bool observe(const Observation& observation);
+  /// Require a verified endpoint and no tracking failure.
   [[nodiscard]] bool complete() const;
+  /// Return the first rejected observation's reason, or an empty view while valid.
   [[nodiscard]] std::string_view failure() const;
+  /// Return the last independently verified index in the full path.
   [[nodiscard]] std::size_t confirmed() const {
     return confirmed_;
   }

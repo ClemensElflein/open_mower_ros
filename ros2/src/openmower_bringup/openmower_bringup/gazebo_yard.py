@@ -16,6 +16,7 @@ from .configuration import atomic_write
 
 
 def _set_text(element, tag, value):
+    """Set a child element's text, creating a missing tag in the SDF template."""
     child = element.find(tag)
     if child is None:
         child = ET.SubElement(element, tag)
@@ -23,10 +24,12 @@ def _set_text(element, tag, value):
 
 
 def _coordinates(*values):
+    """Format an SDF pose or STL vector as space-separated components."""
     return " ".join(str(value) for value in values)
 
 
 def _facets(shape, height, solid):
+    """Yield triangle normals and vertices, adding walls and a base for solid obstacles."""
     # Constrained triangulation (GEOS 3.10+) keeps every area boundary and hole.
     triangles = orient_polygons(constrained_delaunay_triangles(shape))
     for triangle in triangles.geoms:
@@ -48,6 +51,7 @@ def _facets(shape, height, solid):
 
 
 def _add_mesh(world, directory, name, shape, color, height, *, solid=False):
+    """Write a static STL model and enable collisions only for solid geometry."""
     if shape.is_empty:
         return
     lines = [f"solid {name}"]
@@ -75,6 +79,7 @@ def _add_mesh(world, directory, name, shape, color, height, *, solid=False):
 
 
 def _place_dock(world, dock, simulation):
+    """Align the charging plate with the mapped dock or remove it and return the fallback pose."""
     model = world.find("model[@name='dock']")
     if dock is None:
         world.remove(model)
@@ -90,7 +95,7 @@ def _place_dock(world, dock, simulation):
 
 
 def _configure_camera(world, x, y):
-    # Frame the mower and nearby lawn while retaining Gazebo's standard controls.
+    """Aim the Gazebo view at the mower's starting coordinates."""
     gui = ET.SubElement(world, "gui")
     view = ET.SubElement(gui, "plugin", filename="MinimalScene", name="3D View")
     layout = ET.SubElement(view, "gz-gui")

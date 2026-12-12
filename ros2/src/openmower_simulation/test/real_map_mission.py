@@ -36,6 +36,7 @@ from swept_footprint import verify_physical_travel, verify_stationary_start
 
 
 def dock_geometry(field, footprint):
+    """Return the selected dock pose and the chassis polygon at that pose."""
     dock = selected_dock(field)
     if dock is None:
         raise ValueError("A real-map fixture needs a recorded docking station")
@@ -46,6 +47,7 @@ def dock_geometry(field, footprint):
 
 
 def select_area(field, profile, initial_pose=None):
+    """Choose a test lawn and derive its drivable and excluded regions."""
     notes = []
     driving, obstacles = active_shapes(field, notes)
     exclusions = unary_union(obstacles)
@@ -89,6 +91,7 @@ def select_area(field, profile, initial_pose=None):
 
 
 def save_view(work, lawn, travel=()):
+    """Save plot bounds that include the selected lawn and measured approach."""
     focus = lawn.union(unary_union([Point(x, y) for x, y, _, _ in travel]))
     x0, y0, x1, y1 = focus.bounds
     bounds = [x0 - 0.6, y0 - 0.6, x1 + 0.6, y1 + 0.6]
@@ -96,12 +99,14 @@ def save_view(work, lawn, travel=()):
 
 
 def wait_for_footprint(scenario, pose, chassis_footprint, location):
+    """Wait for the global costmap footprint to reach the expected start position."""
     center_x = sum(x for x, _ in chassis_footprint) / len(chassis_footprint)
     center_y = sum(y for _, y in chassis_footprint) / len(chassis_footprint)
     c, s = math.cos(pose[2]), math.sin(pose[2])
     expected = pose[0] + c * center_x - s * center_y, pose[1] + s * center_x + c * center_y
 
     def published_center():
+        """Compute the mean vertex position of the published footprint."""
         message = scenario.global_footprint
         if not message or message.header.frame_id != "map" or not message.polygon.points:
             return None
@@ -109,6 +114,7 @@ def wait_for_footprint(scenario, pose, chassis_footprint, location):
         return sum(point.x for point in points) / len(points), sum(point.y for point in points) / len(points)
 
     def at_expected_pose():
+        """Compare the published center with the transformed chassis center."""
         center = published_center()
         return center is not None and math.dist(center, expected) < 0.08
 
@@ -119,6 +125,7 @@ def wait_for_footprint(scenario, pose, chassis_footprint, location):
 
 
 def matches_pose(scenario, target, *, position_tolerance=0.04, heading_tolerance=0.08):
+    """Check the latest physical position and wrapped heading against the target."""
     if not scenario.physical_trace:
         return False
     x, y, heading, _ = scenario.physical_trace[-1]
@@ -127,10 +134,12 @@ def matches_pose(scenario, target, *, position_tolerance=0.04, heading_tolerance
 
 
 def write_metrics(work, metrics):
+    """Write the clearance report and reject nonfinite JSON values."""
     (work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
 
 
 def check_navigator_response(scenario, client):
+    """Probe the navigator result service without sending a motion goal."""
     # Lifecycle readiness alone does not establish that the action server can reply.
     # Query an unused goal ID so this check cannot start or cancel any motion.
     try:
@@ -146,6 +155,7 @@ def check_navigator_response(scenario, client):
 
 
 def follow_mower(work):
+    """Ask the Gazebo camera to follow the mower during a graphical test."""
     log_path = work / "gazebo-camera.log"
     request = ('track_mode: FOLLOW follow_target {name: "mower"} '
                'follow_offset {x: -1.25 y: -0.8 z: 1.25} follow_pgain: 0.08 track_pgain: 0.08')
@@ -158,6 +168,7 @@ def follow_mower(work):
 
 
 def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, *, gui, initial_pose):
+    """Verify the initial pose, measured passes and stopping conditions on a saved map."""
     area, lawn, drivable, exclusions, geometry = selection
     dock = geometry["recorded_dock_pose"]
     from_dock = initial_pose is None
@@ -237,10 +248,12 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
     job = scenario.state.job_id
 
     def check_running():
+        """Fail early if the mission pauses or enters an emergency."""
         if scenario.state.state in ("Paused", "Emergency"):
             raise RuntimeError(f"Mowing stopped before verification. {scenario.state.reason_code} {scenario.state.detail}")
 
     def plan_accepted():
+        """Wait for an active plan that belongs to the authorized job."""
         check_running()
         return (scenario.active_plan and scenario.active_plan["job_id"] == job
                 and scenario.active_plan["area_id"] == area["id"])
@@ -259,6 +272,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
     write_metrics(scenario.work, metrics)
 
     def verified_segments():
+        """Index verified cutting passes by segment and confirmed sample."""
         passes = {
             event.segment_index: event.confirmed_index for event in scenario.transitions
             if event.reason_code == "SEGMENT_CUT" and event.job_id == job and event.plan_id == plan["plan_id"]
@@ -279,6 +293,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
     finished = None
     if set(verified) == planned:
         def all_passes_committed():
+            """Find the transition that confirms the required passes are complete."""
             return next((event for event in scenario.transitions if event.job_id == job
                          and event.reason_code in ("JOB_VERIFIED_COMPLETE", "NEXT_AREA")), None)
 
@@ -343,6 +358,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass
 
 
 def run_case(map_path, work, backend, *, gui=False, use_fixture_start=False):
+    """Apply map-specific test limits and verify the recorded drive after shutdown."""
     raw = map_path.read_bytes()
     field = parse_json(raw)
     validate_document(field)
@@ -404,6 +420,7 @@ def run_case(map_path, work, backend, *, gui=False, use_fixture_start=False):
 
 
 def publish_attempt(case, attempt):
+    """Replace summary files with the latest attempt and remove stale reports."""
     for name in ("mowing-path.png", "mowing-coverage.json", "measured-clearance.json"):
         source = attempt / name
         if source.is_file():
@@ -416,6 +433,7 @@ def publish_attempt(case, attempt):
 
 
 def main():
+    """Test one saved yard or a collection and report all failed drives."""
     parser = argparse.ArgumentParser(description=__doc__)
     maps = parser.add_mutually_exclusive_group(required=True)
     maps.add_argument("--maps", type=Path, help="Directory containing one map.json per yard")

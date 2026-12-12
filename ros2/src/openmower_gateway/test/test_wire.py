@@ -7,6 +7,7 @@ from openmower_gateway_runtime.wire import RpcError, parse_rpc, parse_teleop
 
 
 def test_json_rpc_validates_ids():
+    """Check which request identifiers the JSON-RPC decoder accepts."""
     with pytest.raises(RpcError) as error:
         parse_rpc(b'{"id":"a","id":"b"}')
     assert error.value.code == -32700
@@ -17,6 +18,7 @@ def test_json_rpc_validates_ids():
 
 
 def test_joystick_requires_two_numeric_axes_within_unit_range():
+    """Reject malformed BSON, extra data and invalid joystick values."""
     move = bytes.fromhex('1d00000001767800000000000000e03f01767a00000000000000e8bf00')
     assert parse_teleop(move) == (0.5, -0.75)
     for malformed in (
@@ -29,6 +31,7 @@ def test_joystick_requires_two_numeric_axes_within_unit_range():
 
 
 def test_history_and_mutation_replay_survive_reopening(tmp_path):
+    """Check persisted history and duplicate request handling across a database reopen."""
     path = tmp_path / 'history.sqlite3'
     attrs = {'job_id': 'job', 'session_id': 'session', 'blades': False}
     history = History(path)

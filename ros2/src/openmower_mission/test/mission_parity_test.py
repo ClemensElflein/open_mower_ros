@@ -25,7 +25,10 @@ from mission_ros_test import Fixture, stop, until
 
 
 class ParityFixture(Fixture):
+    """Exercise approach recovery and recording against configurable navigation outcomes."""
+
     def __init__(self):
+        """Add recovery action servers and record navigation attempts."""
         super().__init__()
         self.x = 0.55
         self.position_variance = 1.0004
@@ -48,17 +51,20 @@ class ParityFixture(Fixture):
                                              cancel_callback=self.cancel_goal))
 
     def receive(self, message):
+        """Track blade use across recovery and manual control."""
         super().receive(message)
         if message.enable_blade:
             self.blade_directions.append(message.reverse_blade)
 
     def plant(self):
+        """Apply dock contact for the selected phase of the approach."""
         if self.state.state == "DockApproach" and self.dock_contact_override is None and self.x >= self.dock - 0.025:
             self.contact_x = self.x
             self.dock_contact_override = True
         super().plant()
 
     def follow(self, goal):
+        """Simulate dock path outcomes independently of ordinary path following."""
         if goal.request.controller_id != "DockPath":
             return super().follow(goal)
         deadline = time.monotonic() + 8
@@ -76,6 +82,7 @@ class ParityFixture(Fixture):
         return FollowPath.Result()
 
     def navigate(self, goal):
+        """Record each target and exercise recovery on the first attempt."""
         self.navigate_goals.append(goal.request.pose.pose.position.x)
         if len(self.navigate_goals) == 1:
             goal.abort()
@@ -83,11 +90,13 @@ class ParityFixture(Fixture):
         return super().navigate(goal)
 
     def backup(self, goal):
+        """Return a collision result for the requested reverse maneuver."""
         self.backup_goals.append(goal.request)
         goal.abort()
         return BackUp.Result(error_code=BackUp.Result.COLLISION_AHEAD, error_msg="obstacle behind")
 
     def forward(self, goal):
+        """Record the forward recovery request and return the test outcome."""
         self.forward_goals.append(goal.request)
         start = self.x
         deadline = time.monotonic() + 4
@@ -107,6 +116,7 @@ class ParityFixture(Fixture):
         return DriveOnHeading.Result(error_msg="recovery drive timed out")
 
     def pause_setting(self, enabled):
+        """Apply the manual mowing hold through the live parameter service."""
         future = self.set_parameters.call_async(SetParametersAtomically.Request(parameters=[
             Parameter(name="manual_pause_mowing", value=ParameterValue(
                 type=ParameterType.PARAMETER_BOOL, bool_value=enabled)),
@@ -117,6 +127,7 @@ class ParityFixture(Fixture):
 
 @contextmanager
 def mission(executable, chart, path, *settings, env=None):
+    """Start the mission with a private checkpoint and stop it on exit."""
     args = [executable, "--ros-args", "-p", f"chart_path:={chart}", "-p", f"checkpoint_path:={path}",
             "-p", "publish_yasmin_viewer:=false", "-p", "enable_mower:=true", "-p", "dock_settle_seconds:=0.20",
             "-p", "gps_timeout:=3.0", "-p", "docking_extra_time:=0.5",
@@ -132,6 +143,7 @@ def mission(executable, chart, path, *settings, env=None):
 
 
 def recovery(fixture):
+    """Check bounded recovery and the job state after an unsuccessful attempt."""
     fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                         "authorized fixture start")
     assert fixture.send("StartMowing", "recovery-start").accepted
@@ -172,6 +184,7 @@ def recovery(fixture):
 
 
 def native_recording_modes(fixture):
+    """Verify supported recording modes and reject unknown mode names."""
     for mode in ("legacy", "unknown"):
         assert not fixture.send("StartRecording", f"reject-recording-{mode}", mode).accepted
     assert fixture.send("StartRecording", "default-recording").accepted
@@ -210,6 +223,7 @@ def native_recording_modes(fixture):
 
 
 def recording(fixture):
+    """Check manual control and map operations within a recording session."""
     assert fixture.send("StartRecording", "record-mode", "paused").accepted
     entered = fixture.await_state(lambda value: value.state == "Recording", "paused recording ready")
     assert entered.recording_automatic and not entered.recording_collecting
@@ -256,6 +270,7 @@ def recording(fixture):
 
 
 def unrelated_checkpoint_files(fixture, executable, chart, directory):
+    """Verify how startup handles files outside the active job record."""
     fixture.x, fixture.y = 0.55, 0.0
     fixture.dock_contact_override = None
     path = directory / "new-mission"
@@ -269,6 +284,7 @@ def unrelated_checkpoint_files(fixture, executable, chart, directory):
 
 
 def composed_chart(source, path):
+    """Prepare an edited XML graph for the composition checks."""
     document = ElementTree.parse(source)
     root = document.getroot()
     transit = root.find("./State[@name='Transit']")
@@ -282,6 +298,7 @@ def composed_chart(source, path):
 
 
 def rejects_unauthorized_composition(executable, chart, directory):
+    """Require startup to reject unsafe or duplicate graph composition."""
     path = directory / "unsafe-graph.xml"
     document = composed_chart(chart, path)
     alias = document.getroot().find("./State[@name='ApproachFirstSample']")
@@ -294,6 +311,7 @@ def rejects_unauthorized_composition(executable, chart, directory):
 
 
 def main():
+    """Exercise recovery, recording and graph validation with the installed mission."""
     executable, chart = map(Path, sys.argv[1:])
     rclpy.init()
     fixture = ParityFixture()

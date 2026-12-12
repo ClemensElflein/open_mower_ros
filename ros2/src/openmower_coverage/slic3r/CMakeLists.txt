@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(openmower_slic3r LANGUAGES CXX)
 
 include(FetchContent)
+## Required Slic3r revision for both fetched and local sources.
 set(OPENMOWER_SLIC3R_COMMIT 026c1380e0ad12176dd2fc8cdf8f6f181deeb071)
 set(OPENMOWER_SLIC3R_SOURCE_DIR "" CACHE PATH "Local checkout of the pinned Slic3r source")
 if(OPENMOWER_SLIC3R_SOURCE_DIR)
@@ -24,8 +25,11 @@ endif()
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(OPENMOWER_SLIC3R_LICENSE "${slic3r_SOURCE_DIR}/LICENSE" PARENT_SCOPE)
 endif()
+## Root of the C++ geometry code and bundled clipping library.
 set(slic3r_xs "${slic3r_SOURCE_DIR}/xs/src")
+## Library source directory used to resolve the fill implementation.
 set(slic3r_source "${slic3r_xs}/libslic3r")
+## Subset of Slic3r needed to build the standalone coverage worker.
 set(slic3r_files
   BoundingBox.cpp ClipperUtils.cpp ExPolygon.cpp ExPolygonCollection.cpp Flow.cpp
   Geometry.cpp Line.cpp Log.cpp MultiPoint.cpp Point.cpp Polygon.cpp Polyline.cpp

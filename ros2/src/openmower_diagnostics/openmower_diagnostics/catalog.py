@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Fault:
+    """Operator-facing impact, checks and recovery criteria for a diagnostic code."""
+
     severity: str
     message: str
     capability: str
@@ -12,11 +14,14 @@ class Fault:
     recovery: str
 
 
+#: Catalog revision included in local status and support exports.
 CATALOG_VERSION = 1
+#: Shared lookup from machine-readable fault codes to operator guidance.
 FAULTS = {}
 
 
 def _register(codes, severity, message, capability, check, recovery):
+    """Associate whitespace-separated codes with one immutable guidance entry."""
     entry = Fault(severity, message, capability, check, recovery)
     for code in codes.split():
         FAULTS[code] = entry
@@ -274,6 +279,7 @@ _register("COMPONENT_ERROR MISSION_INTERNAL_ERROR", "operator", "A mower compone
           "component availability", "Inspect the component's local journal for the diagnostic detail.",
           "The component reports healthy status again.")
 
+#: Recognized mission outcomes and transient states that need no fault guidance.
 WAITING_CODES = {"READY", "IDLE", "COMMAND_ACCEPTED", "ACCEPTED", "DOCK_REQUESTED", "DOCK_CONTACT", "DOCK_ALIGNED",
                  "DOCK_CHARGING_CONFIRMED", "DOCK_RETRY_LOCALIZATION_READY", "LOCALIZATION_ACQUIRED", "UNDOCKED",
                  "PREVIOUS_ACTION_IDLE", "RETURN_TO_DOCK", "RETURN_TO_DOCK_PENDING", "AT_SEGMENT_START",

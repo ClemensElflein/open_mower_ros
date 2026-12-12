@@ -15,6 +15,7 @@ from sensor_msgs.msg import Imu
 
 
 def main():
+    """Check position loss and yaw recovery during forward and reverse travel."""
     rclpy.init()
     node = rclpy.create_node("sensor_replay", namespace="/qualification")
     fixes = node.create_publisher(PoseWithCovarianceStamped, "hardware/gnss_local", qos_profile_sensor_data)
@@ -42,6 +43,7 @@ def main():
     x = 0.0
 
     def emit(duration, speed, fix=None, heading=False, repeat_stamp=None):
+        """Advance the virtual rover with independently selected fix and heading data."""
         nonlocal x
         last = time.monotonic()
         end = last + duration

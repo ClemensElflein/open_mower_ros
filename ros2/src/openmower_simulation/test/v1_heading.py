@@ -20,6 +20,7 @@ from openmower_interfaces.msg import ActuatorCommand, GnssCourse, LocalizationSt
 
 
 def prove_heading(scenario):
+    """Verify V1 heading from reverse travel without a dock pose reference."""
     source, data = prepare(scenario.work, scenario.firmware)
     config = yaml.safe_load(source.read_text())
     initial_yaw = 0.65
@@ -47,6 +48,7 @@ def prove_heading(scenario):
         node.create_subscription(message, topic, samples.append, qos_profile_sensor_data)
 
     def record(stage):
+        """Save observation counts and the latest values for a test stage."""
         latest = {
             topic: (len(samples), samples[-1] if samples else None) for _, topic, samples in observations
         }
@@ -86,6 +88,7 @@ def prove_heading(scenario):
         return report
 
     def wait(test, what, timeout):
+        """Capture diagnostics if the expected sensor evidence does not arrive."""
         try:
             scenario.wait(test, what, timeout=timeout)
         except RuntimeError as error:
@@ -123,6 +126,7 @@ def prove_heading(scenario):
     drive_until = time.monotonic() + 6
 
     def send():
+        """Publish a fresh, sequenced permit for the simulated reverse maneuver."""
         nonlocal sequence
         sequence += 1
         permit = ActuatorCommand(session_id=session_id, sequence=sequence)
@@ -167,6 +171,7 @@ def prove_heading(scenario):
 
 
 def main():
+    """Run the V1 bridge and retain evidence of heading acquisition."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--bridge', default='openmower-v1-bridge')

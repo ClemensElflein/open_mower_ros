@@ -12,9 +12,12 @@ using namespace std::chrono_literals;
 // packets. Remote monotonic epochs may differ, so use observed heartbeat skew.
 class CommandWireClock {
  public:
+  /// Select a common steady clock for local peers or estimate the remote clock offset.
   explicit CommandWireClock(bool shared_clock = false) : shared_clock_(shared_clock) {}
+  /// Forget the previous lease's timing evidence while preserving the clock mode.
   void clear() { *this = CommandWireClock(shared_clock_); }
 
+  /// Accept advancing heartbeats in microseconds and track the smallest observed clock offset.
   bool heartbeat(uint64_t stamp, Clock::time_point arrival) {
     if (stamp == 0 || stamp <= heartbeat_stamp_ || stamp > INT64_MAX / 1000) return false;
     const auto raw = std::chrono::microseconds(stamp);
@@ -31,6 +34,7 @@ class CommandWireClock {
     return true;
   }
 
+  /// Project a command into local steady time only within the active heartbeat and age limits.
   std::optional<Clock::time_point> issued(uint64_t stamp, Clock::time_point arrival) const {
     if (!heartbeat_stamp_ || stamp < heartbeat_stamp_ || stamp > INT64_MAX / 1000 || stamp - heartbeat_stamp_ > 1'050'000ULL || arrival - last_heartbeat_ >= 1s) return {};
     const auto time = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(stamp) + skew_));

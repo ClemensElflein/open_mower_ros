@@ -5,6 +5,7 @@
 using namespace std::chrono_literals;
 using openmower_navigation::ChargeObservation;
 
+/// Test contact, charging settle time, stale feedback and session changes independently.
 int main()
 {
   const auto start = ChargeObservation::Clock::now();

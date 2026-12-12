@@ -4,6 +4,7 @@
 set(_xbot_interface_dir "${XBOT_FRAMEWORK_DIR}/libxbot-service-interface/src")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_xbot_interface_dir}/ServiceIO.cpp")
 file(READ "${_xbot_interface_dir}/ServiceIO.cpp" _xbot_io)
+## Patch the private dispatcher copy only when the pinned source matches the anchor.
 function(_openmower_xbot_insert anchor replacement)
   string(FIND "${_xbot_io}" "${anchor}" _index)
   if(_index EQUAL -1)
@@ -43,6 +44,7 @@ _openmower_xbot_insert([=[    endpoint_map_.erase(service_id);
   }
 
   EnsureServiceState(service_id);]=])
+## Compiled dispatcher copy in the build tree. The submodule stays unchanged.
 set(_guarded_service_io "${CMAKE_CURRENT_BINARY_DIR}/guarded/ServiceIO.cpp")
 file(CONFIGURE OUTPUT "${_guarded_service_io}" CONTENT "${_xbot_io}" @ONLY)
 get_property(_xbot_interface_sources TARGET xbot-service-interface PROPERTY SOURCES)

@@ -13,6 +13,7 @@ import tempfile
 import yaml
 
 
+#: Gamepad profile names accepted by the hardware configuration and teleop node.
 GAMEPAD_PROFILES = ("xbox360", "ps3", "shield", "steam_stick", "steam_touch", "switch_pro")
 
 
@@ -21,16 +22,19 @@ class ConfigError(ValueError):
 
 
 def mapping(value, name):
+    """Require a dictionary with string keys and identify the offending section by name."""
     if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
         raise ConfigError(f"{name} must be a mapping with text keys")
     return value
 
 
 class UniqueKeys(yaml.SafeLoader):
+    """Restrict configuration mappings without changing the process-wide YAML loader."""
     pass
 
 
 def _construct_map(loader, node):
+    """Reject duplicate or non-text keys at their source line before building the mapping."""
     result = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node)
@@ -44,6 +48,7 @@ UniqueKeys.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _cons
 
 
 def read_yaml(path):
+    """Load a settings mapping, reporting syntax errors without exposing file contents."""
     try:
         data = yaml.load(Path(path).read_text(), Loader=UniqueKeys)
     except yaml.YAMLError as exc:
@@ -54,6 +59,7 @@ def read_yaml(path):
 
 
 def merge(base, overlay):
+    """Return a deep copy with nested dictionaries merged and other values replaced."""
     result = copy.deepcopy(base)
     for k, v in overlay.items():
         if isinstance(v, dict) and isinstance(result.get(k), dict):
@@ -64,6 +70,7 @@ def merge(base, overlay):
 
 
 def fsync_directory(path):
+    """Flush directory entry changes after publishing a file or directory."""
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -72,6 +79,7 @@ def fsync_directory(path):
 
 
 def atomic_write(path, data):
+    """Replace a file with private, fully written bytes and sync its parent directory."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -87,6 +95,7 @@ def atomic_write(path, data):
 
 
 def gamepad_settings(config):
+    """Validate joystick settings and enable an explicitly supplied section by default."""
     hardware = config["hardware"]
     settings = mapping(hardware.get("gamepad", {}), "hardware.gamepad")
     enabled = settings.get("enabled", "gamepad" in hardware)
@@ -103,6 +112,7 @@ def gamepad_settings(config):
 
 
 def validated_initial_pose(value):
+    """Return finite simulation coordinates [x, y, yaw] in metres and radians as floats."""
     try:
         if (
             isinstance(value, list) and len(value) == 3
@@ -130,6 +140,7 @@ def v1_motor_temperature(config):
 
 
 def validate(config, *, strict_telemetry=True):
+    """Return the checked configuration or raise ConfigError for invalid settings."""
     if type(config.get("schema_version")) is not int or config["schema_version"] != 3:
         raise ConfigError("Expected configuration schema_version 3. Start with mower_config init and review the new settings.")
     hardware = mapping(config.get("hardware"), "hardware")
@@ -236,6 +247,7 @@ def write_config(path, config, expected=None):
 
 
 def native_bridge_settings(config):
+    """Render validated firmware and hardware settings as V1 bridge key=value lines."""
     validate(config, strict_telemetry=False)
     services = config.get("firmware", {}).get("services", {})
     drive = services.get("diff_drive", {})

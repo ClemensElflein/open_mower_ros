@@ -1,3 +1,4 @@
+# Read the saved map and its revision together. Use that revision for edits and plans.
 ---
 bool success
 string revision

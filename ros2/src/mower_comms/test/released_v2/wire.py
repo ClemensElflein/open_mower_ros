@@ -19,12 +19,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wire_telemetry import args as ros_args, child, wait
 
 
+#: Robot variant shared by the firmware fixture and the ROS supervisor.
 ROBOT = "YardForce-V4"
+#: Distance between the two drive wheels, in meters.
 TRACK_METERS = 0.46
+#: Retain the latest hardware sample for late subscribers.
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
 def run(fixture, comms, release, artifacts, *, major=True, supported=True):
+    """Check telemetry and command acceptance against one released firmware schema."""
     work = Path(tempfile.mkdtemp(prefix=f"{release}-", dir=artifacts))
     malformed = work / "malformed"
     voltage_missing = work / "voltage-missing"
@@ -54,14 +58,17 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
         })], work / "comms.log")
 
         def await_wire(predicate, seconds=17):
+            """Wait for ROS evidence while checking that both peers are still running."""
             assert firmware.poll() is None, fixture_log
             wait(predicate, node, supervisor, work, seconds=seconds)
 
         def hardware_diagnostic():
+            """Return the newest hardware report, or None before the first update."""
             return next((report for item in reversed(diagnostics) for report in item.status
                          if report.name == "OpenMower hardware"), None)
 
         def observed_firmware():
+            """Read the board ID and advertised version from the hardware report."""
             report = hardware_diagnostic()
             if report:
                 return report.hardware_id, {kv.key: kv.value for kv in report.values}.get("firmware")
@@ -120,6 +127,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
         blade_request_id = 1 if enable_blade else 0
 
         def send_command():
+            """Publish the next drive sample for the active session and blade request."""
             nonlocal tick
             tick += 1
             request = ActuatorCommand(session_id=session, sequence=tick, enable_drive=True,
@@ -130,6 +138,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
             command.publish(request)
 
         def observed_duty():
+            """Read the blade duty commands received by the firmware fixture."""
             return [record for record in fixture_log.read_text().splitlines() if record.startswith("Mower duty ")]
 
         assert observed_duty() == []
@@ -198,6 +207,7 @@ def run(fixture, comms, release, artifacts, *, major=True, supported=True):
 
 
 def main():
+    """Exercise supported releases and verify that unknown versions inhibit motion."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--v14", required=True, type=Path)
     parser.add_argument("--v15", required=True, type=Path)

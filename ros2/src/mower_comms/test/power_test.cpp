@@ -6,10 +6,12 @@
 namespace {
 using namespace mower_comms;
 
+/// Report the failing power invariant to the test runner.
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+/// Check voltage source priority and fallback when readings expire or become invalid.
 void voltage_precedence(Clock::time_point now) {
   PowerReading board{.time = now, .battery_adc = 21, .battery_charger = 30,
       .contact_adc = 2, .contact_charger = 32, .charging_current = 0, .charger_enabled = true};
@@ -56,6 +58,7 @@ void voltage_precedence(Clock::time_point now) {
       !valid_voltage(contact_voltage(board, now + 5s, true).value), "V1 filled a missing ADC value with an unsupported source");
 }
 
+/// Verify the sustained low-voltage window and immediate threshold behavior.
 void voltage_window(Clock::time_point now) {
   BatteryGuard condition(21.5, 23, 28);
   const auto status = [&](double volts, Clock::duration age) { return condition.update({volts, PowerSource::BoardAdc}, now + age); };
@@ -74,6 +77,7 @@ void voltage_window(Clock::time_point now) {
   require(status(22, 100s).low, "fresh sustained low voltage did not establish a new window");
 }
 
+/// Ensure charger faults discard cached values while preserving independent sensors.
 void charger_fault(Clock::time_point now) {
   for (const auto* failure : {"Charger Not Found", "Comms Error"}) {
     PowerReading failed{.time = now, .battery_adc = 26.4, .battery_charger = 29.0,
@@ -95,6 +99,7 @@ void charger_fault(Clock::time_point now) {
   }
 }
 
+/// Check that identity RPCs cannot cross pack replacement or disconnection.
 void pack_generations(Clock::time_point now) {
   PackEpoch pack;
   require(!pack.request(now), "unclaimed pack yielded an identity request");
@@ -115,6 +120,7 @@ void pack_generations(Clock::time_point now) {
   require(pack_c && !pack.accepts(*pack_b, now + 6s), "RPC result from before a telemetry gap was accepted");
   require(pack.observe(0, now + 7s) && !pack.accepts(*pack_c, now + 7s), "zero voltage kept old identity current");
 }
+/// Verify identity confirmation, replacement and expiry without successful refreshes.
 void pack_identity_lifetime(Clock::time_point now) {
   PackEpoch pack;
   PackIdentity identity;
@@ -149,6 +155,7 @@ void pack_identity_lifetime(Clock::time_point now) {
 
 }  // namespace
 
+/// Run the power selection, filtering and smart battery checks.
 int main() {
   const auto now = Clock::now();
   voltage_precedence(now);

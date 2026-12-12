@@ -15,8 +15,10 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
+// testCartesiaKey is a placeholder for checking headers against the local test server.
 const testCartesiaKey = "sk_car_test_not_a_real_key"
 
+// cartesiaIdentity supplies a fixed German announcement for synthesis requests.
 func cartesiaIdentity() fwsync.TTSIdentity {
 	return fwsync.TTSIdentity{
 		Engine:   fwsync.TTSEngineCartesia,
@@ -29,6 +31,7 @@ func cartesiaIdentity() fwsync.TTSIdentity {
 	}
 }
 
+// TestCartesiaSynthesizeRequest verifies the versioned payload and 16 kHz WAV output.
 func TestCartesiaSynthesizeRequest(t *testing.T) {
 	var gotPath, gotAuth, gotVersion, gotContentType string
 	var gotBody cartesiaRequest
@@ -78,6 +81,7 @@ func TestCartesiaSynthesizeRequest(t *testing.T) {
 	}
 }
 
+// TestCartesiaRetriesOn429 checks recovery after a single rate limit response.
 func TestCartesiaRetriesOn429(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +104,8 @@ func TestCartesiaRetriesOn429(t *testing.T) {
 	}
 }
 
+// TestCartesiaDoesNotRetryPaymentRequired checks that a credit error is surfaced
+// immediately.
 func TestCartesiaDoesNotRetryPaymentRequired(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +127,8 @@ func TestCartesiaDoesNotRetryPaymentRequired(t *testing.T) {
 	}
 }
 
+// TestCartesiaRejectsNonWAV rejects a successful HTTP response containing JSON in place of
+// audio.
 func TestCartesiaRejectsNonWAV(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"not audio"}`))
@@ -133,6 +141,7 @@ func TestCartesiaRejectsNonWAV(t *testing.T) {
 	}
 }
 
+// TestCartesiaAvailableNeedsAKey checks local configuration without contacting the service.
 func TestCartesiaAvailableNeedsAKey(t *testing.T) {
 	if err := (Cartesia{}).Available(); err == nil {
 		t.Fatal("an empty key must be reported")
@@ -142,6 +151,7 @@ func TestCartesiaAvailableNeedsAKey(t *testing.T) {
 	}
 }
 
+// TestCartesiaVoicesPaginate checks that voice listings follow the server's cursor.
 func TestCartesiaVoicesPaginate(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +184,7 @@ func TestCartesiaVoicesPaginate(t *testing.T) {
 	}
 }
 
+// TestCartesiaVoicesRejectBadStatus surfaces a refused voice listing as an error.
 func TestCartesiaVoicesRejectBadStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)

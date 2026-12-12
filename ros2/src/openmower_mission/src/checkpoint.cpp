@@ -18,9 +18,12 @@
 namespace openmower_mission {
 namespace {
 
+/// Readable checkpoint format in which blade-rest obligations must be inferred.
 constexpr char kPreviousSchema[] = "openmower-mission-1";
+/// Checkpoint format with an explicit persisted blade-rest requirement.
 constexpr char kSchema[] = "openmower-mission-2";
 
+/// Throw a system error carrying the failed filesystem operation's errno.
 void check(bool success, const char* message) {
   if (!success) throw std::system_error(errno, std::generic_category(), message);
 }

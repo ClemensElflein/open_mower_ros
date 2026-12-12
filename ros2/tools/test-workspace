@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Configure in a networked build environment, then test on isolated loopback.
 set -eo pipefail
+## Source tree shared by standalone and ROS builds.
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+## Destination for the build, install tree and test evidence.
 work_dir="${1:?Usage: test-workspace BUILD_DIRECTORY [build|test|all]}"
+## Select a build, a test of an existing install or both phases.
 mode="${2:-all}"
 case "$mode" in build|test|all) ;; *) echo 'Choose build, test or all' >&2; exit 2 ;; esac
 mkdir -p "$work_dir"
 work_dir="$(cd "$work_dir" && pwd)"
 source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"
 cd "$work_dir"
+## Bound compiler concurrency inside each package.
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 if [[ "$mode" != test ]]; then
+    ## Common release flags and optional local dependency overrides.
     cmake_options=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10)
     for name in XBOT_FRAMEWORK_DIR OPENMOWER_SERVICES_DIR OPENMOWER_SLIC3R_SOURCE_DIR OPENMOWER_BUILD_FIELDS2COVER; do
         if [[ -n "${!name:-}" ]]; then cmake_options+=("-D$name=${!name}"); fi
@@ -24,6 +29,7 @@ if [[ "$mode" != test ]]; then
     cmake --build native-build
     colcon build --base-paths "$repo_dir/ros2/src" --parallel-workers 2 --cmake-args "${cmake_options[@]}"
     cmake --install native-build --prefix "$work_dir/install/openmower_bringup"
+    ## Source identifier stored with the package and qualification results.
     revision="$(git -C "$repo_dir" rev-parse --verify HEAD 2>/dev/null || true)"
     if [[ -n "$revision" ]]; then
         if [[ -n "${OPENMOWER_SOURCE_REVISION:-}" && "$revision" != "$OPENMOWER_SOURCE_REVISION" ]]; then
@@ -39,6 +45,7 @@ if [[ "$mode" != test ]]; then
     printf '%s\n' "$revision" > "$work_dir/install/.openmower-revision"
     # Freeze the runtime recipe and gate the companion tools taken from the
     # build image. Packaging an older install must use its own entry point.
+    ## Files and digests needed to reproduce the runtime image.
     recipe="$work_dir/install/.openmower-package"
     install -d "$recipe"
     install -m 0644 "$repo_dir/ros2/docker/Mower.Dockerfile" "$recipe/Mower.Dockerfile"
@@ -52,12 +59,16 @@ if [[ "$mode" != test ]]; then
 fi
 if [[ "$mode" == build ]]; then exit 0; fi
 source install/setup.bash
+## Keep the test graph local to this host.
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+## Confine Gazebo transport to loopback.
 export GZ_IP=127.0.0.1
+## Test reports paired with the source revision.
 results="$work_dir/artifacts/results"
 mkdir -p "$results"
 cp "$work_dir/install/.openmower-revision" "$results/source-revision.txt"
 # Publish the saved garden reports even if a later package or simulation test fails.
+## Remember a failed saved-yard check while other scenarios run.
 map_result=0
 python3 -m pytest -q -p no:cacheprovider --junitxml="$results/saved-map-qualification.xml" \
   "$repo_dir/ros2/test/maps/test_qualify.py" || map_result=1
@@ -65,13 +76,16 @@ ROS_DOMAIN_ID=71 python3 "$repo_dir/ros2/test/maps/qualify.py" \
   --artifacts "$work_dir/artifacts/real-maps" || map_result=1
 ROS_DOMAIN_ID=72 python3 "$repo_dir/ros2/src/openmower_simulation/test/real_map_mission.py" \
   --maps "$repo_dir/ros2/test/maps" --artifacts "$work_dir/artifacts/real-maps" || map_result=1
+## Preserve a failing native or colcon status until the reports are complete.
 result=0
 ctest --test-dir native-build --output-on-failure --timeout 120 --output-junit "$results/standalone-v1.xml" || result=$?
 colcon test --base-paths "$repo_dir/ros2/src" --executor sequential --return-code-on-test-failure || result=$?
 colcon test-result --verbose > "$results/colcon.txt" || result=$?
 cat "$results/colcon.txt"
 # Each graph gets an independent DDS domain, including discovery after teardown.
+## Starting point for the per-scenario ROS domain IDs.
 scenario_domain=30
+## Installed planners to include in navigation smoke tests.
 providers=(slic3r example)
 if [[ "${OPENMOWER_BUILD_FIELDS2COVER:-OFF}" == ON ]]; then providers+=(fields2cover); fi
 for provider in "${providers[@]}"; do

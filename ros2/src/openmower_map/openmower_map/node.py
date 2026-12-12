@@ -17,11 +17,15 @@ from .geometry import approach_obstacle, rasterize, validate_changed_geometry
 from .storage import EMPTY_MAP, MapStore, RevisionConflict, encode_map, parse_json, selected_dock
 
 
+#: Storage and geometry failures that the server reports to clients or logs locally.
 MAP_ERRORS = (ValueError, OSError, TypeError, OverflowError, GEOSException)
 
 
 class MapServer(Node):
+    """Expose revisioned map edits and publish latched navigation, vector and dock data."""
+
     def __init__(self):
+        """Set up map endpoints and publish the initial snapshot or a blocked grid."""
         super().__init__('openmower_map')
         self.store = MapStore(self.declare_parameter('path', 'map.json').value)
         self.resolution = self.declare_parameter('resolution', 0.05).value
@@ -43,6 +47,7 @@ class MapServer(Node):
         self.refresh()
 
     def publish_grid(self, raster):
+        """Publish row-major occupancy values with the raster origin and map resolution."""
         message = OccupancyGrid()
         message.header.frame_id = self.frame
         message.header.stamp = self.get_clock().now().to_msg()
@@ -57,6 +62,7 @@ class MapServer(Node):
         self.grid.publish(message)
 
     def publish_snapshot(self, document, raster):
+        """Publish matching grid and vector data, clearing the dock pose if none is saved."""
         self.publish_grid(raster)
         self.vector.publish(String(data=encode_map(document)))
         station = selected_dock(document)
@@ -74,6 +80,7 @@ class MapServer(Node):
             self.get_logger().warning(self.issue)
 
     def refresh(self):
+        """Reload the saved map and block navigation on a read or rasterization failure."""
         try:
             document, _ = self.store.read()
         except MAP_ERRORS as error:
@@ -91,6 +98,7 @@ class MapServer(Node):
             self.get_logger().error(self.issue)
 
     def get_map(self, _request, response):
+        """Return the current vector document, revision and any navigation warnings."""
         try:
             document, response.revision = self.store.read()
             response.map_json = encode_map(document)
@@ -101,9 +109,11 @@ class MapServer(Node):
         return response
 
     def save_map(self, request, response):
+        """Commit a revision-checked edit and publish the validated snapshot on success."""
         raster = None
 
         def validate(proposed, previous):
+            """Check changed features and prepare the proposed grid while holding the map lock."""
             nonlocal raster
             validate_changed_geometry(proposed, previous)
             raster = rasterize(proposed, self.resolution, self.overlay)
@@ -129,6 +139,7 @@ class MapServer(Node):
         return response
 
     def set_overlay(self, message):
+        """Update the temporary approach obstacle from a valid map-frame pose."""
         p = message.pose.position
         q = message.pose.orientation
         if (message.header.frame_id != self.frame or
@@ -141,6 +152,7 @@ class MapServer(Node):
         self.refresh()
 
     def clear_overlay(self, _request, response):
+        """Remove any temporary obstacle and republish the saved navigation map."""
         if self.overlay is not None:
             self.overlay = None
             self.refresh()
@@ -149,6 +161,7 @@ class MapServer(Node):
 
 
 def main():
+    """Serve map requests until ROS shutdown and release the node."""
     rclpy.init()
     node = MapServer()
     try:

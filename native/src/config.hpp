@@ -56,5 +56,6 @@ struct Config {
   EscConfig blade;
 };
 
+/// Load key=value settings or throw on invalid entries, unknown keys or conflicting ports.
 Config load_config(const std::string& path);
 }  // namespace openmower::v1

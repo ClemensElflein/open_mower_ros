@@ -14,7 +14,10 @@ from tf2_ros import Buffer, TransformListener
 
 
 class Activation(Node):
+    """Coordinate a single Nav2 startup request once the navigation stack is ready."""
+
     def __init__(self):
+        """Observe map, odometry and transforms and create the lifecycle service clients."""
         super().__init__("navigation_startup")
         self.map_ready = False
         self.last_odom = float("-inf")
@@ -33,12 +36,15 @@ class Activation(Node):
         self.manager = self.create_client(ManageLifecycleNodes, "lifecycle_manager_navigation/manage_nodes")
 
     def map_received(self, msg):
+        """Record whether the latest occupancy grid has a nonempty extent."""
         self.map_ready = msg.info.width > 0 and msg.info.height > 0
 
     def odom_received(self, _msg):
+        """Track odometry arrival by monotonic time independently of simulation time."""
         self.last_odom = time.monotonic()
 
     def inputs_ready(self):
+        """Require a map, odometry received within a second and a map-to-base transform."""
         return (
             self.map_ready
             and time.monotonic() - self.last_odom < 1.0
@@ -46,6 +52,7 @@ class Activation(Node):
         )
 
     def activate(self):
+        """Wait for unconfigured servers, request startup once and return the exit code."""
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.1)
             if not self.inputs_ready() or not self.manager.service_is_ready():
@@ -88,6 +95,7 @@ class Activation(Node):
 
 if __name__ == "__main__":
     rclpy.init()
+    #: One-shot startup client kept alive until the lifecycle response or shutdown.
     node = Activation()
     try:
         raise SystemExit(node.activate())

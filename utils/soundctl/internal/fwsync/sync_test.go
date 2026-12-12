@@ -12,18 +12,22 @@ import (
 	"time"
 )
 
+// checkFileService models file presence and disallows writes in check mode.
 type checkFileService struct {
 	exists uint8
 }
 
+// FileExists returns the configured firmware CRC match result.
 func (fs checkFileService) FileExists(context.Context, string, uint32) (uint8, error) {
 	return fs.exists, nil
 }
 
+// FileWrite fails any attempted modification during a dry run.
 func (checkFileService) FileWrite(context.Context, string, uint32, []byte, uint32) (int32, error) {
 	return 0, fmt.Errorf("unexpected FileWrite during --check")
 }
 
+// TestUploadCheckReportsOnlyPendingFilesAtInfo checks that matching files stay quiet.
 func TestUploadCheckReportsOnlyPendingFilesAtInfo(t *testing.T) {
 	var output bytes.Buffer
 	previous := slog.Default()
@@ -45,6 +49,8 @@ func TestUploadCheckReportsOnlyPendingFilesAtInfo(t *testing.T) {
 	}
 }
 
+// TestSyncRejectsOversizedDefinitionsBeforeDiscovery verifies local packet checks in both
+// modes.
 func TestSyncRejectsOversizedDefinitionsBeforeDiscovery(t *testing.T) {
 	var doc strings.Builder
 	doc.WriteString(validBase)

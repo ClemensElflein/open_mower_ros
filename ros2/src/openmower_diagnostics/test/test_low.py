@@ -9,10 +9,12 @@ from openmower_diagnostics.privacy import Privacy, _https_address
 
 
 def config_for_key(identifier, key_bytes):
+    """Encode the test public key and identifier in a receiver configuration."""
     return (bytes([identifier]) + bytes.fromhex('0020000100010020') + key_bytes).hex()
 
 
 def local_profile():
+    """Build a disposable two-aggregator profile with independent measurement tasks."""
     task = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
     return {
         'schema': 1, 'protocol': 'DAP-09+RFC9458',
@@ -26,6 +28,7 @@ def local_profile():
 
 
 def test_low_requires_independent_operators_keys_and_approved_task(monkeypatch, tmp_path):
+    """Reject shared operators, repeated keys and reused metric tasks."""
     import copy
 
     profile = local_profile()
@@ -43,6 +46,7 @@ def test_low_requires_independent_operators_keys_and_approved_task(monkeypatch, 
 
 
 def test_low_uses_only_new_typed_observations_and_allowlisted_bins(tmp_path):
+    """Count only fresh, typed observations in the permitted categories."""
     cfg = tmp_path / 'mower_params.yaml'
     cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     start = WINDOW * 20000
@@ -50,8 +54,11 @@ def test_low_uses_only_new_typed_observations_and_allowlisted_bins(tmp_path):
     recorded = []
 
     class Sink:
+        """Collect metric windows in memory for comparison with the input observations."""
+
         @staticmethod
         def offer(window, bins):
+            """Capture the window and its categories without writing a report."""
             recorded.append((window, bins))
 
     capture = LowCapture(Sink(), {'hardware_feedback', 'esc_heat', 'gnss_position'}, clock=lambda: now[0])
@@ -73,6 +80,7 @@ def test_low_uses_only_new_typed_observations_and_allowlisted_bins(tmp_path):
 
 
 def test_low_consent_and_same_report_across_restart(monkeypatch, tmp_path):
+    """Check consent, identical retry payloads and the one-report limit per window."""
     cfg = tmp_path / 'mower_params.yaml'
     cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\n')
     profile = {**local_profile(), 'revision': 'ab' * 32}
@@ -92,6 +100,7 @@ def test_low_consent_and_same_report_across_restart(monkeypatch, tmp_path):
     attempts = []
 
     def fail(report, revision):
+        """Record the payload and consent revision before simulating delivery failure."""
         attempts.append((report, revision))
         raise ConnectionError('unreachable')
 
@@ -99,6 +108,7 @@ def test_low_consent_and_same_report_across_restart(monkeypatch, tmp_path):
     actual = os.environ.get('OPENMOWER_TEST_LOW_CODEC')
 
     def encode(task, timestamp, bin_number):
+        """Capture each new packet so retries can be compared byte for byte."""
         if actual:
             packet = encode_contribution(task, timestamp, bin_number, codec=actual)
         else:

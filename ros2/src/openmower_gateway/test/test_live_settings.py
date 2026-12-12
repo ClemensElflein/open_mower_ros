@@ -25,7 +25,10 @@ from mission_ros_test import Fixture, stop, until
 
 
 class PlanningFixture(Fixture):
+    """Keep a real planning request pending while the test tries to edit settings."""
+
     def __init__(self):
+        """Prepare an idle mower and a barrier for pending coverage requests."""
         super().__init__()
         self.emergency_active = False
         self.emergency_latched = False
@@ -35,6 +38,7 @@ class PlanningFixture(Fixture):
         self.release = threading.Event()
 
     def coverage(self, goal):
+        """Complete previews immediately and hold job plans until the test releases them."""
         request = goal.request
         if request.preview_only:
             self.preview.append(request)
@@ -51,6 +55,7 @@ class PlanningFixture(Fixture):
 @pytest.mark.skipif(any(shutil.which(exe) is None for exe in ('mosquitto', 'mosquitto_passwd')),
                     reason='Mosquitto and its password tool are required')
 def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
+    """Verify temporary edits, saved settings and rejection of changes during a job."""
     port = available_port()
     acl = tmp_path / 'acl'
     acl.write_text('user gateway\ntopic readwrite #\nuser owner\ntopic readwrite #\n')
@@ -78,6 +83,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
     gateway_stop = threading.Event()
 
     def spin_gateway():
+        """Run the gateway on its own executor and close it on the owning thread."""
         gateway = Gateway()
         runner = SingleThreadedExecutor()
         runner.add_node(gateway)
@@ -99,6 +105,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
     chart = base / 'share/openmower_mission/graph/mission_v1.xml'
 
     def launch():
+        """Start the mission node with the current saved outline settings."""
         saved = yaml.safe_load(config.read_text())['nodes']['mission']
         return subprocess.Popen([
             str(executable), '--ros-args', '-p', f'checkpoint_path:={tmp_path / "job.checkpoint"}',
@@ -111,6 +118,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
     sequence = 0
 
     def request(method, params=None, private=False):
+        """Match an RPC reply to its request on the chosen MQTT channel."""
         nonlocal sequence
         sequence += 1
         identifier = f'tuning-{sequence}'
@@ -130,6 +138,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         raise AssertionError(f'No response for {method}')
 
     def action(action_id, allowed):
+        """Wait for the required mission command before sending the owner action."""
         until(lambda: ((current := gateway.mission.message) is not None
                        and current.revision == fixture.state.revision and allowed in current.allowed_commands),
               f'Home Assistant action {allowed} ready')

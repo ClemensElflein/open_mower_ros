@@ -48,6 +48,7 @@ type Result struct {
 	Bytes    int64
 }
 
+// logf forwards formatted progress only when a caller has supplied a log callback.
 func (o Options) logf(format string, args ...any) {
 	if o.Log != nil {
 		o.Log(format, args...)

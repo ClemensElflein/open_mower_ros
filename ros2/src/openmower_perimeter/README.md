@@ -1,16 +1,24 @@
 # Perimeter wire docking
 
-Enable perimeter docking with a nonzero mission `perimeter_signal`. Its magnitude selects wire signal 1 or 2 and its sign selects the docking direction. Enable `perimeter_undock` to use the wire for departure.
+Supply a separate receiver with these ROS 2 interfaces.
+Set `nodes.mission.perimeter_signal` to `1` or `2` for the wire channel. The sign selects the docking direction.
+Zero disables wire docking. Set `nodes.mission.perimeter_undock: true` to use the wire for departure.
 
-The installed `perimeter_node` uses the external receiver's ROS 2 interface:
-
-| Name | Interface | Contract |
+| Name | Interface | Data |
 | --- | --- | --- |
-| `/mower/perimeter` | `openmower_interfaces/msg/Perimeter` | Signed `float32` measurements in `left`, `center` and `right`. |
-| `/mower_service/perimeter_listen` | `openmower_interfaces/srv/PerimeterControl` | `listen_on` selects 1 or 2 and 0 disables listening. The response is empty. |
+| `/mower/perimeter` | [`Perimeter`](../openmower_interfaces/msg/Perimeter.msg) | Signed `float32` readings in `left`, `center` and `right`. |
+| `/mower_service/perimeter_listen` | [`PerimeterControl`](../openmower_interfaces/srv/PerimeterControl.srv) | `listen_on` selects 1 or 2. Zero stops listening. The response is empty. |
 
-The mission calls `perimeter/follow_path` with `perimeter_dock:<signal>` or `perimeter_undock:<signal>`. Docking searches across the wire, follows it and stops on measured charge contact. Set `nodes.perimeter.dock_follow_distance` to bound the wire-follow portion in metres. The default is 2.0 m. Undocking reverses 0.5 m, turns inward to calibrate the coils and follows the wire in the reverse direction. Completion requires released station contact and measured displacement from the starting pose of at least the separation between the goal's path endpoints.
+The mission calls `/perimeter/follow_path` with one of two controller IDs.
 
-The action uses `hardware/status`, `localization/status` and `odom` for current contact and local odometry. It publishes stamped `base_link` commands on `perimeter/cmd_vel`. The mission arbitrates these requests and retains drive authority. The controller commands zero and requests listener deactivation when the goal ends. An unavailable listener is retried and prevents accepting a new goal until deactivation is acknowledged.
+- `perimeter_dock:<signal>` searches across the wire, follows it and stops on charge contact.
+  `nodes.perimeter.dock_follow_distance` limits travel along the wire (default 2.0 m).
+- `perimeter_undock:<signal>` reverses 0.5 m, turns inward to calibrate the coils and follows the wire in reverse.
+  The mower must leave the contacts and move at least the distance between the path endpoints.
 
-The supplier fixture exercises channel selection, line following, contact, measured exit, cancellation, stale and invalid signal handling, stale odometry and listener loss using the installed ROS interfaces. The deployed receiver is supplied separately.
+[The controller](src/node.cpp) reads `/hardware/status`, `/localization/status` and `/odom`.
+It requests velocity in `base_link` on `/perimeter/cmd_vel`. The mission retains drive authority.
+At goal end, it commands zero and retries listener deactivation until the receiver confirms it.
+It cannot accept a new goal during this wait.
+
+[Tests](test/supplier_test.py) cover channel selection, line following, contact, measured exit, cancellation, stale or invalid signals, stale odometry and listener loss.

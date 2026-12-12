@@ -12,15 +12,22 @@ from openmower_map.geometry import active_shapes, checked_polygon
 from openmower_map.storage import ring_points
 
 
+#: Maximum number of pose samples across a complete coverage plan.
 MAX_SAMPLES = 250_000
+#: Combined vertex budget for a requested outline and all exclusion rings.
 MAX_VERTICES = 100_000
+#: Upper bound on separate paths in one plan, including splits at corners.
 MAX_SEGMENTS = 10_000
+#: Metres of rounding tolerance for map outlines and path clearance checks.
 COORDINATE_TOLERANCE = 2e-5
+#: Default allowance in metres for deviation from the planned centreline.
 TRACKING_MARGIN = 0.13
 
 
 @dataclass(frozen=True)
 class Settings:
+    """Coverage pattern and motion constraints, with distances in metres and angles in radians."""
+
     fill_type: int
     angle: float
     spacing: float
@@ -39,9 +46,11 @@ class Settings:
 
     @property
     def clearance(self):
+        """Minimum cutting centreline clearance for the deck, chassis and tracking error."""
         return max(self.cut_width / 2.0, self.clearance_radius) + self.tracking_margin
 
     def validate(self):
+        """Reject nonfinite or unsupported dimensions, fill patterns and outline counts."""
         for value in (self.angle, self.spacing, self.outer_offset, self.min_turn_radius,
                       self.cut_width, self.clearance_radius, self.tracking_margin):
             if not math.isfinite(value):
@@ -56,6 +65,7 @@ class Settings:
 
 
 def polygons(geometry):
+    """Return polygon components in a deterministic order, breaking bounds ties by geometry."""
     if geometry.is_empty:
         return []
     if geometry.geom_type == 'Polygon':
@@ -65,18 +75,21 @@ def polygons(geometry):
 
 
 def is_mowing_area(area):
+    """Check whether an area is active and eligible for mowing under map defaults."""
     properties = area.get('properties', {})
     return (properties.get('type') == 'mow' and properties.get('active', True)
             and properties.get('mowable', True))
 
 
 def obstacle_cut_exclusions(obstacles):
+    """Flatten obstacles into solid exclusions for the coverage provider."""
     # An obstacle can have an interior hole in the authoritative map. The goal's
     # flat list of exclusions cannot carry such nested topology, so reserve it for cutting.
     return [Polygon(polygon.exterior) for exclusion in obstacles for polygon in polygons(exclusion)]
 
 
 def requested_area(outline, holes):
+    """Check vertex bounds and return the boundary and conservative exclusion polygons."""
     if sum(map(len, holes)) + len(outline) > MAX_VERTICES:
         raise ValueError('coverage geometry is too large')
     if not all(math.isfinite(x) and math.isfinite(y) and abs(x) <= 10_000 and abs(y) <= 10_000
@@ -88,6 +101,7 @@ def requested_area(outline, holes):
 
 
 def _exclusion(ring):
+    """Return a valid obstacle polygon or fall back to its convex hull."""
     # The vector map may contain a self-crossing obstacle. Its hull bounds
     # every possible interior and is the same conservative extent used by the map server.
     if len(ring) < 3:
@@ -102,6 +116,7 @@ def _exclusion(ring):
 
 
 def authorize_area(document, area_id, outline, holes):
+    """Match the request to the active map and return cut, drive and provider geometries."""
     requested_outline, requested_exclusions = requested_area(outline, holes)
     area = next((entry for entry in document['areas'] if entry['id'] == area_id), None)
     if area is None:
@@ -121,6 +136,7 @@ def authorize_area(document, area_id, outline, holes):
 
 
 def validate_path(samples, zone, clearance, direction, settings):
+    """Check continuous clearance, travel direction, headings and turn constraints."""
     if len(samples) < 2 or not all(all(math.isfinite(value) for value in sample) for sample in samples):
         raise ValueError('provider returned an empty or nonfinite path')
     if direction not in (-1, 1) or (direction == -1 and not settings.reverse):
@@ -153,9 +169,11 @@ def validate_path(samples, zone, clearance, direction, settings):
 
 
 def angle_error(a, b):
+    """Return the unsigned shortest angular separation in radians."""
     return abs(math.remainder(a - b, math.tau))
 
 
 def stable_id(value):
+    """Hash canonical JSON so dictionary order cannot affect the identifier."""
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(payload.encode()).hexdigest()

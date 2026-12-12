@@ -13,10 +13,12 @@ namespace openmower::v1 {
 namespace {
 static_assert(std::endian::native == std::endian::little, "legacy packets use little-endian fields");
 
+/// Require a nonzero timestamp at or before now and strictly younger than the timeout.
 bool fresh(Clock::time_point timestamp, Clock::time_point now, Clock::duration timeout) {
   return timestamp != Clock::time_point{} && timestamp <= now && now - timestamp < timeout;
 }
 
+/// Copy a complete fixed-size wire packet without relying on input alignment.
 template <typename T>
 std::optional<T> unpack(Bytes packet) {
   if (packet.size() != sizeof(T)) return std::nullopt;

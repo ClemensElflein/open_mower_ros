@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// TestPlayerCommand verifies that the MP3 path follows the player's own arguments.
 func TestPlayerCommand(t *testing.T) {
 	cases := []struct {
 		player string
@@ -83,4 +84,5 @@ func TestSayValidatesBeforeRendering(t *testing.T) {
 // discard swallows command output in tests.
 type discard struct{}
 
+// Write accepts all command output without retaining it.
 func (discard) Write(p []byte) (int, error) { return len(p), nil }

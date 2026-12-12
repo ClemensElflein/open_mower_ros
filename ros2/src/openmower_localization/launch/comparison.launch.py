@@ -8,10 +8,12 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def components(*indices):
+    """Build a 15-element robot_localization mask for the selected state indices."""
     return [index in indices for index in range(15)]
 
 
 def generate_launch_description():
+    """Run local and global comparison EKFs without publishing competing TF transforms."""
     shared = {
         "frequency": 25.0,
         "two_d_mode": True,

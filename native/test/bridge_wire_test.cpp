@@ -42,12 +42,14 @@ using namespace openmower::v1;
 using namespace std::chrono_literals;
 using namespace xbot;
 
+/// Throw with the failing wire expectation to unwind the test fixture.
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
 class Tty {
  public:
+  /// Open a pseudoterminal pair with a nonblocking master for the simulated device.
   Tty() {
     char path[128]{};
     if (::openpty(&master_, &slave_, path, nullptr, nullptr) != 0) throw std::runtime_error("openpty");
@@ -56,8 +58,11 @@ class Tty {
     ::fcntl(master_, F_SETFD, FD_CLOEXEC);
     ::fcntl(slave_, F_SETFD, FD_CLOEXEC);
   }
+  /// Release both ends of the emulated UART.
   ~Tty() { ::close(master_); ::close(slave_); }
+  /// Inject a complete device transmission into the bridge.
   void send(Bytes bytes) { require(::write(master_, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()), "fixture UART write"); }
+  /// Borrow the available bridge output until the next fixture read.
   Bytes read() {
     const auto count = ::read(master_, input_.data(), input_.size());
     return count > 0 ? Bytes{input_.data(), static_cast<size_t>(count)} : Bytes{};
@@ -70,6 +75,7 @@ class Tty {
 
 struct Process {
   pid_t pid{-1};
+  /// Terminate and reap the bridge child even when an assertion throws.
   ~Process() {
     if (pid > 0) { ::kill(pid, SIGTERM); ::waitpid(pid, nullptr, 0); }
   }
@@ -85,6 +91,7 @@ struct Fixture {
   bool board_live{true}, right_live{true};
   std::vector<uint8_t> receiver;
 
+  /// Return the latest decoded duty, retaining the previous value across partial frames.
   static double duty(Tty& tty, CobsFrames& frames, double old) {
     for (const auto& frame : frames.consume(tty.read())) {
       if (frame[0] == XESC2040_MSG_TYPE_CONTROL && frame.size() == sizeof(Xesc2040ControlPacket)) {
@@ -94,6 +101,7 @@ struct Fixture {
     return old;
   }
 
+  /// Process bridge traffic and emit one cycle of enabled board and motor feedback.
   void step() {
     for (const auto& frame : ll_frames.consume(board.read())) {
       if (frame[0] == PACKET_ID_LL_HEARTBEAT) ++ll_beats;
@@ -155,8 +163,10 @@ struct Fixture {
 
 class Meta final : public MetaServiceInterfaceBase {
  public:
+  /// Connect a metadata client to the test transport.
   explicit Meta(serviceif::Context ctx) : MetaServiceInterfaceBase(service_ids::META, ctx) {}
  private:
+  /// Register the bridge firmware name for the metadata handshake.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterRobotFirmware("openmower-v1-bridge", 19);
@@ -166,25 +176,32 @@ class Meta final : public MetaServiceInterfaceBase {
 
 class Emergency final : public EmergencyServiceInterfaceBase {
  public:
+  /// Observe emergency reasons on the fixture's client connection.
   explicit Emergency(serviceif::Context ctx) : EmergencyServiceInterfaceBase(service_ids::EMERGENCY, ctx) {}
   std::atomic<uint16_t> reason{UINT16_MAX};
+  /// Renew the application heartbeat with no active high-level emergency.
   void beat() { const uint16_t data[]{0, EmergencyReason::HIGH_LEVEL}; SendHighLevelEmergency(data, 2); }
  private:
+  /// Retain the latest reason mask for the test thread.
   void OnEmergencyReasonChanged(const uint16_t& value) override { reason = value; }
 };
 
 class Drive final : public DiffDriveServiceInterfaceBase {
  public:
+  /// Attach the test client to differential drive commands and feedback.
   explicit Drive(serviceif::Context ctx) : DiffDriveServiceInterfaceBase(service_ids::DIFF_DRIVE, ctx) {}
   std::atomic<double> speed{}, yaw{};
+  /// Send forward speed and yaw rate in a six-axis twist.
   void command(double linear, double angular) { const double data[]{linear, 0, 0, 0, 0, angular}; SendControlTwist(data, 6); }
  private:
+  /// Supply the fixture's wheel spacing and encoder scale.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterWheelDistance(0.4);
     SetRegisterWheelTicksPerMeter(1000);
     return CommitTransaction();
   }
+  /// Capture planar motion only from complete twist messages.
   void OnActualTwistChanged(const double* value, uint32_t length) override {
     if (length == 6) { speed = value[0]; yaw = value[5]; }
   }
@@ -192,29 +209,36 @@ class Drive final : public DiffDriveServiceInterfaceBase {
 
 class Mower final : public MowerServiceInterfaceBase {
  public:
+  /// Connect the test client to the shared mower service.
   explicit Mower(serviceif::Context ctx) : MowerServiceInterfaceBase(service_ids::MOWER, ctx) {}
   std::atomic<float> rpm{};
  private:
+  /// Record blade feedback for comparison with the simulated controller.
   void OnMowerMotorRPMChanged(const float& value) override { rpm = value; }
 };
 
 class EscTelemetry final : public V1EscServiceInterfaceBase {
  public:
+  /// Subscribe to the bridge's supplemental controller telemetry.
   explicit EscTelemetry(serviceif::Context ctx) : V1EscServiceInterfaceBase(esc_service_id, ctx) {}
   std::atomic<double> left_motor_temp{NAN}, blade_rpm{NAN};
   std::atomic<bool> wheel_rpm_reported{};
   std::atomic<uint32_t> left_ticks{}, right_ticks{};
 
  private:
+  /// Select the controller for subsequent fields in this transaction.
   void OnControllerChanged(const uint8_t& value) override { controller_ = value; }
+  /// Keep distinct left and right wheel tick counts.
   void OnTicksChanged(const uint32_t& value) override {
     if (controller_ == 0) left_ticks = value;
     if (controller_ == 1) right_ticks = value;
   }
+  /// Capture blade RPM and flag unexpected RPM readings from 2040 wheel controllers.
   void OnRPMChanged(const double& value) override {
     if (controller_ == 2) blade_rpm = value;
     else wheel_rpm_reported = true;
   }
+  /// Retain only the left motor temperature for the sensor assertion.
   void OnMotorTemperatureChanged(const double& value) override {
     if (controller_ == 0) left_motor_temp = value;
   }
@@ -223,6 +247,7 @@ class EscTelemetry final : public V1EscServiceInterfaceBase {
 
 class Gps final : public GpsServiceInterfaceBase {
  public:
+  /// Attach to the GPS service for fix timing and RTCM checks.
   explicit Gps(serviceif::Context ctx) : GpsServiceInterfaceBase(service_ids::GPS, ctx) {}
   std::atomic<bool> connected{};
   std::atomic<unsigned> fixes{};
@@ -230,6 +255,7 @@ class Gps final : public GpsServiceInterfaceBase {
   std::atomic<double> horizontal{0};
   std::atomic<unsigned> motion{};
  private:
+  /// Request UBX at the fixture receiver's serial settings.
   bool OnConfigurationRequested(uint16_t) override {
     StartTransaction(true);
     SetRegisterBaudrate(921600);
@@ -237,10 +263,15 @@ class Gps final : public GpsServiceInterfaceBase {
     SetRegisterUart(0);
     return CommitTransaction();
   }
+  /// Mark the GPS link ready for correction data.
   void OnServiceConnected(uint16_t) override { connected = true; }
+  /// Record the receiver capture time carried in the transaction header.
   void OnTransactionStart(uint64_t timestamp) override { capture = timestamp; }
+  /// Preserve the reported horizontal uncertainty, including missing values.
   void OnPositionHorizontalAccuracyChanged(const double& value) override { horizontal = value; }
+  /// Count fixes that carry measured ENU velocity.
   void OnMotionVectorENUChanged(const double*, uint32_t) override { ++motion; }
+  /// Record local arrival time in microseconds before making the fix count visible.
   void OnTransactionEnd() override {
     received = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
     ++fixes;
@@ -249,10 +280,13 @@ class Gps final : public GpsServiceInterfaceBase {
 
 class Panel final : public HighLevelServiceInterfaceBase {
  public:
+  /// Connect the test client to panel events and display updates.
   explicit Panel(serviceif::Context ctx) : HighLevelServiceInterfaceBase(service_ids::HIGH_LEVEL, ctx) {}
   std::atomic<unsigned> events{};
+  /// Copy the latest action while excluding concurrent event delivery.
   std::string action() { const std::scoped_lock lock(mutex_); return text_; }
  private:
+  /// Store a length-delimited panel action and count its delivery.
   void OnActionChanged(const char* value, uint32_t length) override {
     const std::scoped_lock lock(mutex_);
     text_.assign(value, length);
@@ -262,6 +296,7 @@ class Panel final : public HighLevelServiceInterfaceBase {
   std::string text_;
 };
 
+/// Check hostname resolution and byte delivery against a loopback GPS listener.
 void tcp_hostname() {
   const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   require(listener >= 0, "TCP receiver socket");
@@ -291,6 +326,7 @@ void tcp_hostname() {
   ::close(listener);
 }
 
+/// Append controller-specific settings and the fixture UART path to the bridge configuration.
 void esc_config(std::ostream& out, const char* name, const Tty& tty, bool yfr4) {
   out << name << ".port=" << tty.name << '\n' << name << ".type=" << (yfr4 ? "xesc_yfr4" : "xesc_2040") << '\n'
       << name << ".motor_current_limit=8\n" << name << ".min_pcb_temp=0\n" << name << ".max_pcb_temp=80\n";
@@ -301,6 +337,7 @@ void esc_config(std::ostream& out, const char* name, const Tty& tty, bool yfr4) 
   }
 }
 
+/// Attempt a drive claim from a second UDP port and report whether it receives a reply.
 bool other_client_claims(const serviceif::Context& context) {
   const auto endpoint = context.serviceDiscovery->GetServiceInfo(service_ids::DIFF_DRIVE);
   require(endpoint != nullptr, "drive service missing during claimant test");
@@ -328,6 +365,7 @@ bool other_client_claims(const serviceif::Context& context) {
   return received;
 }
 
+/// Exercise the bridge executable against simulated UARTs, including link loss and recovery.
 void run(const char* executable) {
   Fixture fixture;
   char directory[] = "/tmp/openmower-v1-wire-XXXXXX";
@@ -470,6 +508,7 @@ void run(const char* executable) {
 }
 }  // namespace
 
+/// Run GPS TCP and end-to-end wire tests with the supplied bridge executable.
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   try { tcp_hostname(); run(argv[1]); }

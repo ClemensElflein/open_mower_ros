@@ -17,6 +17,7 @@ from sensor_msgs.msg import Imu
 
 
 def main():
+    """Compare position errors for two estimators using the same timed sensor sequence."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", type=Path, required=True)
     opts = parser.parse_args()

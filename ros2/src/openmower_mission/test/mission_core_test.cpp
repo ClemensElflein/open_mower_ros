@@ -16,11 +16,13 @@ using namespace openmower_mission;
 using namespace std::chrono_literals;
 
 namespace {
+/// Throw with the failing mission invariant.
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 }  // namespace
 
+/// Exercise mission decisions, checkpoint recovery and independently verified path progress.
 int main() {
   Conditions c;
   require(rejection(State::Ready, Command::DeleteMaps, c).empty() &&
@@ -137,6 +139,7 @@ int main() {
   auto path = std::filesystem::temp_directory_path() / ("openmower-test-" + std::to_string(getpid()));
   struct Cleanup {
     std::filesystem::path path;
+    /// Remove the temporary checkpoint and lock even when an assertion throws.
     ~Cleanup() {
       std::filesystem::remove_all(path);
     }

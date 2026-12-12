@@ -11,13 +11,18 @@ from .local import atomic_write, json_bytes, parse_json, read_limited, sync_dire
 from .low_policy import CATEGORIES, FAULT_CODES, LOW_CODEC, MAX_ATTEMPTS, MAX_DAP_BYTES, WINDOW, packet_window
 from .sender import local_send
 
+#: Queued DAP filename fields in order of consent epoch, metric, window and attempts.
 PACKET_NAME = re.compile(r'([a-f0-9]{32})-([a-z_]+)-(\d{1,12})-([0-2])\.dap')
+#: Seconds after a collection window closes during which uploads remain eligible.
 RETRY_WINDOW = WINDOW
+#: Maximum observation age in seconds for inclusion in the current window.
 SAMPLE_AGE = 5
+#: Recoverable storage, validation and codec failures handled by the outbox.
 ERRORS = (OSError, ValueError, subprocess.SubprocessError, RecursionError)
 
 
 def encode_contribution(task, start, bin_number, codec=LOW_CODEC):
+    """Encode one category with the local DAP tool and verify the returned window."""
     data = json_bytes({**task, 'window': start, 'bin': bin_number})
     result = subprocess.run([str(codec), 'encode'], input=data, capture_output=True, timeout=4,
                             check=True, env={'PATH': '/usr/bin:/bin'})
@@ -27,11 +32,15 @@ def encode_contribution(task, start, bin_number, codec=LOW_CODEC):
 
 
 def upload_payload(metric, packet):
+    """Frame a binary packet with its NUL-terminated metric name for the local worker."""
     return metric.encode('ascii') + b'\0' + packet
 
 
 class LowCapture:
+    """Reduce fresh observations to one binary category per enabled metric and window."""
+
     def __init__(self, outbox, tasks, *, clock=time.time):
+        """Start collection at the current grant time within the aligned window."""
         self.outbox = outbox
         self.tasks = frozenset(tasks)
         self.clock = clock
@@ -40,6 +49,7 @@ class LowCapture:
         self.bins = {}
 
     def observe(self, status):
+        """Offer a completed window and fold fresh observations into the current one."""
         now = self.clock()
         start = int(now // WINDOW) * WINDOW
         if start != self.start:
@@ -59,10 +69,11 @@ class LowCapture:
                 if observed.get('online') is True and type(observed.get(field)) is bool:
                     self._observe('esc_heat', int(observed[field]))
             elif type(observed.get(field)) is bool:
-                # Take the worst observed readiness over the window; no readings or times are retained.
+                # Keep only the worst readiness category across the window.
                 self._observe('gnss_position', int(observed[field]), merge=min)
 
     def _observe(self, metric, bin_number, merge=max):
+        """Merge a category into its enabled metric using the supplied worst-case rule."""
         if metric in self.tasks:
             self.bins[metric] = merge(self.bins.get(metric, bin_number), bin_number)
 
@@ -71,6 +82,7 @@ class LowOutbox:
     """No plaintext measurements at rest. The local ledger stops a reset from rebucketing."""
 
     def __init__(self, privacy, epoch, *, clock=time.time, encoder=encode_contribution, exchange=local_send):
+        """Bind the outbox to one consent epoch and start its background worker."""
         self.privacy = privacy
         self.epoch = epoch
         self.clock = clock
@@ -83,6 +95,7 @@ class LowOutbox:
         self.thread.start()
 
     def offer(self, start, bins):
+        """Queue a copy of completed bins without blocking when the worker is busy."""
         if bins:
             try:
                 self.pending.put_nowait((start, dict(bins)))
@@ -90,9 +103,11 @@ class LowOutbox:
                 pass
 
     def close(self):
+        """Signal the worker to stop and prevent further use of its grant."""
         self.finished.set()
 
     def _loop(self):
+        """Prepare completed windows and schedule upload attempts at randomized intervals."""
         random = secrets.SystemRandom()
         next_attempt = time.monotonic() + random.uniform(60, 300)
         while not self.finished.is_set():
@@ -108,14 +123,17 @@ class LowOutbox:
                 next_attempt = time.monotonic() + random.uniform(60, 300)
 
     def _active(self):
+        """Return the current LOW deployment only while the original consent remains valid."""
         epoch, profile = self.privacy.low_grant()
         return profile if self.epoch == epoch and not self.finished.is_set() else {}
 
     def _window_sendable(self, start):
+        """Check that an aligned window has closed and is still within its retry period."""
         elapsed = self.clock() - start
         return start > 0 and not start % WINDOW and WINDOW <= elapsed < WINDOW + RETRY_WINDOW
 
     def _spent(self):
+        """Load the last contributed window per metric and reject a malformed ledger."""
         try:
             record = parse_json(read_limited(self.ledger, 1024))
         except FileNotFoundError:
@@ -126,6 +144,7 @@ class LowOutbox:
         return record
 
     def prepare(self, start, bins):
+        """Record each eligible contribution durably before queuing its encrypted packet."""
         if not self._window_sendable(start):
             return
         try:
@@ -155,6 +174,7 @@ class LowOutbox:
             return
 
     def attempt(self):
+        """Try one random eligible packet and persist the attempt count before sending."""
         try:
             with self.privacy.lock():
                 profile = self._active()

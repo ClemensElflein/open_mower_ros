@@ -10,10 +10,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// The installed bringup package supplies both the stock sounds and their firmware IDs.
 const (
-	// The production image copies the isolated ROS 2 package here.
-	defaultSharePath    = "/opt/openmower/install/openmower_bringup/share/openmower_bringup"
-	defaultConfigPath   = defaultSharePath + "/config/sounds/sounds_en.yaml"
+	// defaultSharePath locates the installed ROS 2 bringup package.
+	defaultSharePath = "/opt/openmower/install/openmower_bringup/share/openmower_bringup"
+	// defaultConfigPath selects the English definitions when the caller omits --config.
+	defaultConfigPath = defaultSharePath + "/config/sounds/sounds_en.yaml"
+	// defaultSoundIDsPath supplies the firmware enum values used to validate sound names.
 	defaultSoundIDsPath = defaultSharePath + "/firmware/sound_service.json"
 )
 
@@ -41,6 +44,7 @@ func Execute() error {
 	return err
 }
 
+// newRootCmd assembles the subcommands and applies shared logging after flag parsing.
 func newRootCmd() *cobra.Command {
 	var logOpts logOptions
 

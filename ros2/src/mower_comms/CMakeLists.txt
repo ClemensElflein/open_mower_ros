@@ -12,7 +12,9 @@ find_package(diagnostic_msgs REQUIRED)
 find_package(openmower_interfaces REQUIRED)
 find_library(GEOGRAPHIC_LIB GeographicLib REQUIRED)
 
+## Wire tests provide their own firmware endpoints.
 set(XBOT_BUILD_LIB_SERVICE ${BUILD_TESTING})
+## The ROS process consumes the firmware service interfaces.
 set(XBOT_BUILD_LIB_SERVICE_INTERFACE ON)
 include(../../../native/cmake/OpenMowerXbot.cmake)
 include(cmake/PinXbotPeer.cmake)
@@ -29,6 +31,7 @@ foreach(service IN ITEMS Meta Emergency DiffDrive Mower Power Imu HighLevel Gps 
   string(TOLOWER "${schema}" schema)
   target_add_service_interface(mower_comms "${service}ServiceInterface" "${OPENMOWER_SERVICES_DIR}/${schema}_service.json")
 endforeach()
+## Shared V1 controller schema and command definitions.
 set(native_source "${CMAKE_CURRENT_SOURCE_DIR}/../../../native/src")
 target_include_directories(mower_comms PRIVATE "${native_source}")
 target_add_service_interface(mower_comms V1EscServiceInterface "${native_source}/v1_esc_service.json")

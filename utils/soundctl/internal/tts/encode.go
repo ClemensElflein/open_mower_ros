@@ -20,9 +20,9 @@ const TargetSampleRate = 16000
 // that leaves the amplifier headroom. Raw engine output is ~9 dB quieter and
 // varies by up to 3 LU between sentences, which is audible over the mower.
 const (
-	LoudnessTargetI   = -16.0
-	LoudnessTargetTP  = -1.5
-	LoudnessTargetLRA = 11.0
+	LoudnessTargetI   = -16.0 // Integrated loudness in LUFS.
+	LoudnessTargetTP  = -1.5  // True peak ceiling in dBTP.
+	LoudnessTargetLRA = 11.0  // Loudness range in LU.
 )
 
 // Encoder turns raw engine output into the firmware MP3 (16 kHz mono CBR).
@@ -125,6 +125,7 @@ func (e Encoder) Available() error {
 	return nil
 }
 
+// ffmpeg returns the configured encoder path or the executable name for PATH lookup.
 func (e Encoder) ffmpeg() string {
 	if e.FFmpeg == "" {
 		return "ffmpeg"

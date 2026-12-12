@@ -39,12 +39,18 @@ from .wire import (
     HA_ACTIONS, HA_ACTION_BY_ID, RpcError, app_state, decode, encode, ha_action_enabled, parse_teleop,
 )
 
+#: Retain the latest reliable ROS snapshot for late subscribers.
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
+#: Maximum source and receipt age in seconds for gateway observations.
 FRESH_SECONDS = 1.5
+#: Maximum MQTT queue age in seconds for RPC and Home Assistant commands.
 COMMAND_SECONDS = 1.0
+#: Minimum interval in seconds between accepted moving joystick samples.
 TELEOP_MIN_PERIOD = 0.04
+#: Mission parameter used to normalize displayed positioning quality.
 GPS_ACCURACY = 'max_position_accuracy'
+#: Mission reasons that generate a human-readable docking history event.
 DOCKING_REASONS = {
     'DOCK_REQUESTED': 'Return to dock requested', 'RAIN_RETURN': 'Rain detected',
     'MANUAL_MOWING_HOLD': 'Mowing held by the operator', 'CHARGE_OR_COOLING_RETURN': 'Battery low or motor hot',
@@ -53,12 +59,17 @@ DOCKING_REASONS = {
 
 @dataclass
 class Observation:
+    """Cached ROS message paired with its monotonic arrival time in seconds."""
+
     message: object = None
     received: float = 0.0
 
 
 class Gateway(Node):
+    """Bridge ROS state and commands to local and optional external MQTT clients."""
+
     def __init__(self):
+        """Wire ROS interfaces, history and optional services before accepting broker traffic."""
         super().__init__('mqtt_gateway')
         param = lambda name, default: self.declare_parameter(name, default).value
         fallback = pathlib.Path(os.environ.get('XDG_STATE_HOME', pathlib.Path.home() / '.local/state'))
@@ -201,6 +212,7 @@ class Gateway(Node):
                 self.get_logger().warning('Could not start the local owner view')
 
     def close(self):
+        """Stop manual motion and release broker, owner interface and storage resources."""
         if self.context.ok():
             self.stop_motion()
         self.event('SHUTDOWN')
@@ -212,6 +224,7 @@ class Gateway(Node):
         self.history.close()
 
     def publish_parameters(self):
+        """Publish effective settings and datum, keeping field metadata local."""
         params = {}
         if self.datum:
             params = {f'/ll/services/gps/datum_{key}': value for key, value in self.datum.items()}
@@ -227,6 +240,7 @@ class Gateway(Node):
                      retained=True, local_only=True)
 
     def enqueue(self, packet):
+        """Transfer MQTT input to the ROS thread without blocking a broker callback."""
         try:
             self.ingress.put_nowait(packet)
         except queue.Full:
@@ -234,6 +248,7 @@ class Gateway(Node):
             pass
 
     def publish(self, topic, payload, retained=False, local_only=False, owner_only=False):
+        """Route to eligible brokers and coalesce retained updates by broker and topic."""
         for broker in self.brokers:
             if (local_only and not broker.local) or (owner_only and broker.local):
                 continue
@@ -247,18 +262,22 @@ class Gateway(Node):
                 broker.publish(topic, payload)
 
     def publish_json(self, topic, value, retained=False):
+        """Encode a JSON value for immediate or retained publication to all brokers."""
         self.publish(topic, encode(value), retained)
 
     @staticmethod
     def stamp_ns(msg):
+        """Read a message header's ROS timestamp as integer nanoseconds."""
         stamp = msg.header.stamp
         return stamp.sec * 10**9 + stamp.nanosec
 
     def received_stamp(self, msg):
+        """Return the current monotonic time only if the ROS timestamp is fresh."""
         now = time.monotonic()
         return now if self.is_fresh(msg, now, now) else None
 
     def observe(self, target, msg):
+        """Replace a cached sample only with fresh data newer than any live observation."""
         received = self.received_stamp(msg)
         if received is not None and (not self.is_fresh(target.message, target.received, received)
                                      or self.stamp_ns(msg) > self.stamp_ns(target.message)):
@@ -266,6 +285,7 @@ class Gateway(Node):
             target.received = received
 
     def is_fresh(self, msg, received, now):
+        """Check both monotonic receipt age and ROS source time, allowing 150 ms of skew."""
         if msg is None or now - received > FRESH_SECONDS:
             return False
         stamp = self.stamp_ns(msg)
@@ -274,9 +294,11 @@ class Gateway(Node):
         return stamp != 0 and -0.15 <= age <= FRESH_SECONDS
 
     def fresh(self, target, now):
+        """Return a cached message only while its source and receipt times remain valid."""
         return target.message if self.is_fresh(target.message, target.received, now) else None
 
     def receive_mission(self, msg):
+        """Rearm manual input on state changes and track the outing for position history."""
         prior = self.mission.message
         self.observe(self.mission, msg)
         if self.mission.message is not msg:
@@ -300,6 +322,7 @@ class Gateway(Node):
         self.receive_transition(msg)
 
     def receive_transition(self, msg):
+        """Record one docking event per fresh mission revision across both state topics."""
         reason = DOCKING_REASONS.get(msg.reason_code)
         key = (msg.session_id, msg.revision)
         now = self.received_stamp(msg)
@@ -317,6 +340,7 @@ class Gateway(Node):
                    **attributes, **self.event_coordinates(now))
 
     def receive_pose(self, msg):
+        """Accept finite map poses with an approximately unit orientation quaternion."""
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         if (msg.header.frame_id == 'map' and all(math.isfinite(value) for value in
                 (p.x, p.y, q.x, q.y, q.z, q.w)) and
@@ -324,13 +348,16 @@ class Gateway(Node):
             self.observe(self.pose, msg)
 
     def receive_battery(self, msg):
+        """Cache a current battery reading for state and sensor reports."""
         self.observe(self.battery, msg)
 
     def receive_log(self, msg):
+        """Keep a bounded local log entry for recent-log queries."""
         self.logs.append({'t': msg.stamp.sec + msg.stamp.nanosec / 10**9, 'level': msg.level,
                           'node': msg.name[:128], 'msg': msg.msg[:512]})
 
     def receive_diagnostics(self, msg):
+        """Retain valid operator status objects on the local broker only."""
         try:
             report = decode(msg.data)
             if isinstance(report, dict):
@@ -339,6 +366,7 @@ class Gateway(Node):
             self.get_logger().warning('Invalid operator diagnostics JSON')
 
     def receive_overlay(self, msg):
+        """Check external polygon metadata before merging it into the displayed overlay."""
         try:
             overlay = decode(msg.data)
             polygons = overlay.get('polygons') if isinstance(overlay, dict) else None
@@ -352,6 +380,7 @@ class Gateway(Node):
             self.get_logger().warning('Invalid map overlay JSON')
 
     def receive_recording(self, msg):
+        """Retain up to 5,000 finite recording points for the app overlay."""
         self.recording_overlay = [
             {'x': pose.pose.position.x, 'y': pose.pose.position.y}
             for pose in msg.poses
@@ -360,6 +389,7 @@ class Gateway(Node):
         self.publish_overlay()
 
     def receive_plan(self, msg):
+        """Cache plan segments for path overlays and confirmed progress estimates."""
         try:
             plan = decode(msg.data)
             if (isinstance(plan, dict) and isinstance(plan.get('segments'), list)
@@ -370,12 +400,14 @@ class Gateway(Node):
             self.get_logger().warning('Invalid active plan JSON')
 
     def publish_overlay(self):
+        """Combine external polygons, sampled coverage paths and the active recording."""
         def polygon(points, color):
+            """Format an open polyline in the app's map overlay schema."""
             return {'poly': points, 'is_closed': False, 'line_width': 0.06, 'color': color}
 
         polygons = list(self.external_overlay)
         segments = self.active_plan['segments'] if self.active_plan else []
-        # The old app expects order-preserving coordinates, without the coverage sample IDs.
+        # Preserve path order and endpoints when reducing the plan to app coordinates.
         remaining = 12000
         for segment in segments:
             points = segment['points']
@@ -399,6 +431,7 @@ class Gateway(Node):
         self.publish_json('map_overlay/json', overlay, retained=True)
 
     def manual_permitted(self, now):
+        """Require fresh recording state and online, drive-ready hardware free of emergency."""
         mission = self.fresh(self.mission, now)
         hardware = self.fresh(self.hardware, now)
         return bool(mission and mission.state == 'Recording' and hardware and hardware.online
@@ -406,6 +439,7 @@ class Gateway(Node):
                     and not hardware.emergency_active and not hardware.emergency_latched)
 
     def velocity(self, linear, angular):
+        """Publish a stamped base_link command in metres per second and radians per second."""
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'base_link'
@@ -413,12 +447,14 @@ class Gateway(Node):
         self.manual.publish(msg)
 
     def stop_motion(self):
+        """Clear an active manual override and issue one zero velocity command."""
         if self.motion:
             self.motion = None
             self.sim_twist = None
             self.velocity(0, 0)
 
     def teleoperate(self, packet, now):
+        """Decode a joystick frame and submit valid axes to the manual input checks."""
         try:
             speed, turn = parse_teleop(packet.payload)
         except ValueError:
@@ -426,6 +462,7 @@ class Gateway(Node):
         self.manual_input(packet, now, speed, turn)
 
     def manual_input(self, packet, now, speed, turn):
+        """Require a fresh neutral sample from the same source before accepting motion."""
         if (packet.source.read_only or packet.retained or packet.duplicate or now - packet.received > self.deadman_seconds
                 or not self.manual_permitted(now) or packet.received < self.manual_ready_at):
             return False
@@ -454,16 +491,19 @@ class Gateway(Node):
         return True
 
     def map_changed(self, msg):
+        """Request an immediate map refresh and clear cached data on an empty update."""
         self.map_refresh = 0
         if not msg.data:
             self.clear_map()
 
     def clear_map(self):
+        """Invalidate cached map and heatmap state and clear the retained map publication."""
         self.map_document, self.map_revision = None, ''
         self.heatmaps.set_map(None, '')
         self.publish('map/json', b'', retained=True)
 
     def refresh_map(self, now):
+        """Poll the map service at a bounded rate with at most one read outstanding."""
         if self.map_reading or now < self.map_refresh:
             return
         self.map_refresh = now + 2.0
@@ -473,6 +513,7 @@ class Gateway(Node):
         self.map_reading = True
 
         def done(reply, error):
+            """Update the revision, display map and heatmap bounds together or clear them."""
             self.map_reading = False
             if error or not reply.success:
                 self.clear_map()
@@ -492,6 +533,7 @@ class Gateway(Node):
         self.rpc.call(self.map_get, GetMap.Request(), done)
 
     def mission_command(self, command, argument, request_id, expected_revision, done):
+        """Forward an allowed command against the current mission revision."""
         mission = self.fresh(self.mission, time.monotonic())
         if mission is None or not self.command_client.service_is_ready():
             raise RpcError(-32001, 'Mission state or command service is unavailable',
@@ -509,6 +551,7 @@ class Gateway(Node):
         self.rpc.call(self.command_client, request, done)
 
     def ha_action(self, packet, now):
+        """Debounce fresh Home Assistant action edges and submit allowed mission commands."""
         if packet.retained or packet.duplicate or now - packet.received > COMMAND_SECONDS:
             return
         try:
@@ -532,6 +575,7 @@ class Gateway(Node):
             pass
 
     def event(self, kind, **attributes):
+        """Publish a timestamped event even if local history storage fails."""
         try:
             event = self.history.event(kind, attributes)
         except sqlite3.Error:
@@ -541,6 +585,7 @@ class Gateway(Node):
 
     @staticmethod
     def pose_data(pose, localization):
+        """Build the app pose in metres and radians, using covariance as an accuracy fallback."""
         initial = {'x': 0.0, 'y': 0.0, 'heading': 0.0, 'pos_accuracy': 0.0,
                    'heading_accuracy': 0.0, 'heading_valid': 0}
         if pose is None:
@@ -557,11 +602,13 @@ class Gateway(Node):
                 'heading_valid': int(bool(localization and localization.heading_valid))}
 
     def outing_attributes(self, mission):
+        """Attach the stored outing session only to the matching mission, job and sequence."""
         if mission and (mission.session_id, mission.outing_job_id, mission.outing_sequence) == self.outing_identity:
             return {'job_id': mission.outing_job_id or mission.job_id, 'session_id': self.outing_session}
         return {'job_id': mission.job_id if mission else '', 'session_id': ''}
 
     def event_coordinates(self, now):
+        """Include event coordinates only for a fresh pose with a valid position."""
         pose = self.fresh(self.pose, now)
         localization = self.fresh(self.location, now)
         if not (pose and localization and localization.position_valid):
@@ -570,6 +617,7 @@ class Gateway(Node):
         return {'x': position.x, 'y': position.y}
 
     def report(self, now):
+        """Publish app snapshots, sensor data and connection status and record state changes."""
         mission = self.fresh(self.mission, now)
         hardware = self.fresh(self.hardware, now)
         localization = self.fresh(self.location, now)
@@ -584,6 +632,8 @@ class Gateway(Node):
         else:
             availability = 'ONLINE'
         state = app_state(mission)
+        # Keep the last pose for display. Only a fresh, qualified position may
+        # contribute to history, heatmaps and georeferenced events.
         pose_view = self.pose_data(self.pose.message, localization if pose else None)
         estop = self.hardware.message
         telemetry = self.fresh(self.telemetry, now)
@@ -662,6 +712,7 @@ class Gateway(Node):
             self.publish_json('position/json', {**position, 'attributes': attributes})
         self.sensors.report(now, hardware, telemetry, battery, localization,
                             pose_view if fresh_position else None, rpm)
+        # Record changes once per outing, including the first observation of a new job.
         changes = {'STATE': {'state': state, 'blade_off_test': bool(robot_state['blade_off_test'])}, 'GPS': {'available': gps_qualified},
                    'EMERGENCY': {'active': bool(robot_state['emergency']), 'known': robot_state['emergency_known']},
                    'BLADES': {'enabled': blades}, 'MISSION_REASON': {'reason_code': availability,
@@ -690,6 +741,7 @@ class Gateway(Node):
         self.status.publish(String(data=encode(gateway_status)))
 
     def tick(self):
+        """Expire stale work, process a bounded input batch and retry retained publications."""
         now = time.monotonic()
         reconnected = [broker for broker in self.brokers if broker.connected and
                        self.broker_generation.get(broker) != broker.generation]
@@ -731,6 +783,7 @@ class Gateway(Node):
 
 
 def main(args=None):
+    """Spin the MQTT gateway and release broker and ROS resources on shutdown."""
     rclpy.init(args=args)
     node = None
     try:

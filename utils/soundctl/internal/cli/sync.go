@@ -8,6 +8,7 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
+// newSyncCmd configures firmware sound synchronization and its read-only check mode.
 func newSyncCmd() *cobra.Command {
 	var (
 		config     string

@@ -21,11 +21,13 @@ from qualify import (discover_maps, expected_outcomes, main, make_goal, measure_
 
 
 def area(points, **properties):
+    """Build a mowing area with optional per-area planner overrides."""
     return {'id': 'lawn', 'outline': [{'x': x, 'y': y} for x, y in points],
             'properties': {'type': 'mow', **properties}}
 
 
 def test_discovery_uses_named_map_folders_and_ignores_non_maps(tmp_path):
+    """Select only immediate yard directories that contain a map file."""
     for name in ('second', 'first', 'unrelated'):
         (tmp_path / name).mkdir()
     for relative in ('first/map.json', 'second/map.json', 'unrelated/custom.json', 'map.json'):
@@ -34,6 +36,7 @@ def test_discovery_uses_named_map_folders_and_ignores_non_maps(tmp_path):
 
 
 def test_repeated_corpus_qualification_releases_its_ros_actions(tmp_path):
+    """Run the corpus twice to detect leaked action servers or changed results."""
     maps = tmp_path / 'maps'
     output = tmp_path / 'results'
     qualifier = Path(__file__).with_name('qualify.py')
@@ -56,6 +59,7 @@ def test_repeated_corpus_qualification_releases_its_ros_actions(tmp_path):
 
 
 def test_unencodable_input_keeps_reports_for_every_map(tmp_path, monkeypatch):
+    """Retain per-yard reports when a map or metadata file cannot be encoded."""
     maps = tmp_path / 'maps'
     results = tmp_path / 'results'
     for name, value in [('overflow', '1e309'), ('surrogate', r'"\ud800"'), ('metadata', '"valid"')]:
@@ -75,6 +79,7 @@ def test_unencodable_input_keeps_reports_for_every_map(tmp_path, monkeypatch):
 
 
 def test_expected_diagnostics_cannot_apply_to_different_source_bytes(tmp_path):
+    """Reject expectations whose source hash differs from the current map."""
     path = tmp_path / 'map.json'
     assert not expected_outcomes(path, 'actual')
     path.with_name('expectations.json').write_text(json.dumps({'sha256': 'other'}))
@@ -84,6 +89,7 @@ def test_expected_diagnostics_cannot_apply_to_different_source_bytes(tmp_path):
 
 @pytest.mark.parametrize('floor', ['-1', '101', '1e309', 'null', 'true', '"45"'])
 def test_optional_coverage_floor_must_be_a_finite_percentage(tmp_path, floor):
+    """Reject invalid percentages before comparing the planned coverage."""
     path = tmp_path / 'map.json'
     path.with_name('expectations.json').write_text(
         '{"sha256":"actual","minimum_planned_cut_percent_of_mowable_union":' + floor + '}',
@@ -93,6 +99,7 @@ def test_optional_coverage_floor_must_be_a_finite_percentage(tmp_path, floor):
 
 
 def test_coverage_floor_rejects_a_shortened_plan_that_passes_clearance():
+    """Reject a shortened plan even if every remaining path clears the boundary."""
     lawn = box(0.0, 0.0, 2.0, 2.0)
     poses = [PoseStamped(), PoseStamped()]
     for pose, x in zip(poses, (0.8, 1.2), strict=True):
@@ -112,6 +119,7 @@ def test_coverage_floor_rejects_a_shortened_plan_that_passes_clearance():
 
 
 def test_goal_inherits_map_defaults_and_uses_the_wire_outline_heading(tmp_path):
+    """Match mission defaults and derive heading from the transmitted outline."""
     lawn = area([(0, 0), (2.00000002, 0), (3, 1), (0, 1)],
                 outline_count=-1, outline_overlap_count=-1, outline_offset=None)
     stock = stock_settings(tmp_path)
@@ -125,12 +133,14 @@ def test_goal_inherits_map_defaults_and_uses_the_wire_outline_heading(tmp_path):
 
 
 def test_heading_uses_the_missions_float32_displacements(tmp_path):
+    """Compute displacements at the same precision as the mission node."""
     lawn = area([(-1.2, 0), (0.8, 0), (-1.2, 3)])
     goal, _ = make_goal(lawn, {'areas': [lawn]}, 'revision', stock_settings(tmp_path))
     assert goal.angle == pytest.approx(math.pi / 2)
 
 
 def test_independent_raster_check_rejects_free_cells_across_the_boundary():
+    """Reject free grid cells that extend outside the saved drive area."""
     grid = OccupancyGrid()
     grid.header.frame_id = 'map'
     grid.info.width, grid.info.height, grid.info.resolution = 3, 2, 0.05
@@ -145,6 +155,7 @@ def test_independent_raster_check_rejects_free_cells_across_the_boundary():
 
 
 def test_raster_cannot_hide_a_separate_lawn_inside_or_outside_its_bounds():
+    """Detect omitted lawn islands both inside and outside the supplied grid."""
     grid = OccupancyGrid()
     grid.header.frame_id = 'map'
     grid.info.width, grid.info.height, grid.info.resolution = 10, 4, 0.05
@@ -159,6 +170,7 @@ def test_raster_cannot_hide_a_separate_lawn_inside_or_outside_its_bounds():
 
 
 def test_denials_identify_invalid_sources_and_verify_the_claimed_clearance():
+    """Distinguish malformed geometry from a justified lack of physical clearance."""
     goal = PlanCoverage.Goal(clearance_radius=0.38, tracking_margin=0.13, cut_width=0.22)
     bow_tie = [(0, 0), (1, 1), (0, 1), (1, 0)]
     reason = 'coverage outline: Self-intersection[0.5 0.5]'

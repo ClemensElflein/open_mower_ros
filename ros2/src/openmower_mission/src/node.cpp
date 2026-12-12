@@ -18,6 +18,7 @@ namespace {
 
 using namespace std::chrono_literals;
 
+/// Register an action client with the node executor and install its goal journal callback.
 template <typename Action>
 auto journaled_client(rclcpp::Node& node, const std::string& action,
                       typename JournaledClient<Action>::BeforeSend before_send) {
@@ -26,6 +27,7 @@ auto journaled_client(rclcpp::Node& node, const std::string& action,
   return client;
 }
 
+/// Generate a 32-digit hexadecimal identifier for a mission or map entity.
 std::string random_id() {
   std::random_device device;
   std::string id(32, '0');
@@ -33,6 +35,7 @@ std::string random_id() {
   return id;
 }
 
+/// Translate a mission reason code into operator guidance, falling back to the code itself.
 std::string message_for(std::string_view code) {
   if (code == "HARDWARE_STATUS_STALE") return "Wait for fresh hardware status and check the mower connection.";
   if (code == "EMERGENCY_CAUSE_NOT_CLEAR") return "Clear the physical emergency cause and wait for fresh status.";
@@ -75,6 +78,7 @@ std::string message_for(std::string_view code) {
   return std::string(code);
 }
 
+/// Require finite coordinates and a near-unit orientation quaternion.
 bool valid_pose(const geometry_msgs::msg::Pose& pose) {
   const auto& q = pose.orientation;
   const auto norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -82,11 +86,13 @@ bool valid_pose(const geometry_msgs::msg::Pose& pose) {
          std::abs(norm - 1.0) < 0.02;
 }
 
+/// Accept only finite forward and yaw components with all other axes zero.
 bool valid_velocity(const geometry_msgs::msg::Twist& twist) {
   return std::isfinite(twist.linear.x) && std::isfinite(twist.angular.z) && twist.linear.y == 0. &&
          twist.linear.z == 0. && twist.angular.x == 0. && twist.angular.y == 0.;
 }
 
+/// Require a bounded, nonempty identifier composed of printable ASCII without spaces.
 bool valid_request_id(std::string_view id) {
   return !id.empty() && id.size() <= 128 &&
          std::ranges::all_of(id, [](unsigned char ch) { return ch >= 33 && ch <= 126; });
@@ -96,11 +102,13 @@ bool valid_request_id(std::string_view id) {
 
 class Receipts {
   struct Close {
+    /// Close the SQLite receipt database when its owner is destroyed.
     void operator()(sqlite3* db) const {
       sqlite3_close(db);
     }
   };
   struct Finalize {
+    /// Finalize a prepared receipt statement on scope exit.
     void operator()(sqlite3_stmt* statement) const {
       sqlite3_finalize(statement);
     }
@@ -108,6 +116,7 @@ class Receipts {
   using Statement = std::unique_ptr<sqlite3_stmt, Finalize>;
   std::unique_ptr<sqlite3, Close> database_;
 
+  /// Prepare a statement with automatic cleanup or report the SQLite error.
   Statement query(const char* sql) {
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(database_.get(), sql, -1, &raw, nullptr) != SQLITE_OK) {
@@ -116,6 +125,7 @@ class Receipts {
     return Statement(raw);
   }
 
+  /// Bind a private copy of a string to a numbered statement parameter.
   static void bind(sqlite3_stmt* statement, int index, const std::string& value) {
     if (sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) !=
         SQLITE_OK) {
@@ -123,11 +133,13 @@ class Receipts {
     }
   }
 
+  /// Execute a receipt write and require SQLite to report completion.
   void done(sqlite3_stmt* statement) {
     if (sqlite3_step(statement) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(database_.get()));
   }
 
  public:
+  /// Open or create the durable command receipt table with full synchronization.
   explicit Receipts(std::filesystem::path path) {
     if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
     sqlite3* db = nullptr;
@@ -144,6 +156,7 @@ class Receipts {
     }
   }
 
+  /// Replay a saved response or reject a conflicting use of its ID. Return false for a new ID.
   bool get(const std::string& id, const std::string& fingerprint, std::uint64_t revision,
            openmower_interfaces::srv::MissionCommand::Response& response) {
     auto statement = query(
@@ -170,6 +183,7 @@ class Receipts {
     return true;
   }
 
+  /// Reserve the ID with an interrupted result before performing any command side effects.
   void reserve(const std::string& id, const std::string& fingerprint, std::uint64_t revision) {
     auto statement = query(
         "INSERT INTO command_receipt VALUES (?1, ?2, 0, ?3, 'COMMAND_INTERRUPTED',"
@@ -180,6 +194,7 @@ class Receipts {
     done(statement.get());
   }
 
+  /// Replace an interrupted receipt with the completed response and its mission revision.
   void finish(const std::string& id, const openmower_interfaces::srv::MissionCommand::Response& response) {
     auto statement =
         query("UPDATE command_receipt SET accepted=?1, revision=?2, reason=?3, message=?4 WHERE request_id=?5;");
@@ -598,8 +613,8 @@ Conditions MissionNode::conditions() const {
   if (location && localization_->position_valid && pose_fresh()) {
     const auto accuracy = localization_->position_accuracy;
     if (accuracy == -1.0) {
-      // Older pose producers have no explicit receiver metric. Require a
-      // nonzero, finite horizontal confidence estimate from their fresh pose.
+      // When the receiver metric is unavailable, require a finite, nonzero
+      // horizontal confidence estimate from a fresh pose.
       const auto& covariance = pose_->pose.covariance;
       const auto variance = std::max(covariance[0], covariance[7]);
       c.position_ready = std::isfinite(covariance[0]) && std::isfinite(covariance[7]) && covariance[0] >= 0.0 &&
@@ -1205,7 +1220,7 @@ bool MissionNode::navigation_ready() const {
 }
 
 std::string MissionNode::navigation_detail() const {
-  // Doctor reads the fixed token at the end of the existing snapshot detail.
+  // Doctor parses the fixed token at the end of the snapshot detail.
   std::pair<const char*, const char*> notice{"active_reply_expired", "The last active Nav2 lifecycle readiness reply expired"};
   if (!navigation_service_discovered_)
     notice = {"service_discovery", "Waiting to discover the Nav2 lifecycle readiness service"};
@@ -1777,6 +1792,7 @@ void MissionNode::commit_map(std::string revision, std::string data, bool cleari
 
 }  // namespace openmower_mission
 
+/// Run the mission node, attaching chart inspection and live tuning before spinning.
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   try {

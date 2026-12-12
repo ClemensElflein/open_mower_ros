@@ -13,14 +13,20 @@ import time
 from .configuration import ConfigError, atomic_write, mapping
 
 
+#: Maximum status age in seconds for treating the V2 link as live.
 LINK_AGE = 2.0
+#: Seconds to wait before another synchronization attempt in the same session.
 RETRY_DELAY = 20.0
+#: Maximum soundctl launches or lock attempts per firmware session.
 ATTEMPTS = 3
+#: Watchdog timeout in seconds for one soundctl run.
 RUN_LIMIT = 300
+#: Seconds allowed for graceful shutdown before forcing termination.
 STOP_GRACE = 3.0
 
 
 def sound_parameters(config, source, data, share, comms):
+    """Return validated local paths and peer settings, or None when V2 sync is disabled."""
     if config["hardware"]["profile"] != "v2" or comms["profile"] != "v2":
         return None
     settings = mapping(config.get("firmware", {}).get("services", {}).get("sound", {}), "firmware.services.sound")
@@ -31,6 +37,7 @@ def sound_parameters(config, source, data, share, comms):
         return None
 
     def path(key, default):
+        """Resolve relative sound paths against the installation settings file."""
         value = settings.get(key, str(default))
         if not isinstance(value, str) or not value.strip() or "\0" in value or "\n" in value:
             raise ConfigError(f"firmware.services.sound.{key} must name a local path")
@@ -84,6 +91,7 @@ def sound_parameters(config, source, data, share, comms):
 
 
 def sync_command(params):
+    """Build a time-limited soundctl invocation for the configured peer."""
     if not params["peer_ip"]:
         raise ConfigError("V2 sound synchronization requires an explicit firmware peer")
     command = [
@@ -102,7 +110,10 @@ def sync_command(params):
 
 
 class SoundSupervisor:
+    """Run one soundctl process at a time and track retries per V2 firmware session."""
+
     def __init__(self, command, folder, report, log, *, clock=time.monotonic):
+        """Set up an idle supervisor with status and log callbacks and a monotonic clock."""
         self.command = command
         self.folder = Path(folder)
         self.report = report
@@ -125,6 +136,7 @@ class SoundSupervisor:
         self.reported_missing = 0
 
     def update_link(self, session, online):
+        """Refresh link freshness and reset the retry budget on a new online session."""
         if not online or not session:
             self.last_online = None
             return
@@ -137,11 +149,13 @@ class SoundSupervisor:
         self.last_online = self.clock()
 
     def publish(self, code, missing=0):
+        """Record and report the current health code and missing clip count."""
         self.code = code
         self.reported_missing = missing
         self.report(code, missing)
 
     def start(self):
+        """Acquire the installation lock and launch soundctl with a nonblocking output pipe."""
         self.attempts += 1
         self.missing = 0
         try:
@@ -175,16 +189,19 @@ class SoundSupervisor:
         self.publish("SYNCING")
 
     def close_lock(self):
+        """Close the supervisor's copy of the lock descriptor shared with the child."""
         if self.lock is not None:
             self.lock.close()
             self.lock = None
 
     def retry(self, code):
+        """Report a failed attempt and delay the next one if the session has retries left."""
         self.publish(code, self.missing)
         self.next_attempt = self.clock() + RETRY_DELAY
         self.complete = self.attempts >= ATTEMPTS
 
     def line(self, line):
+        """Interpret one soundctl output line for completion, missing clips and errors."""
         text = line.decode("utf-8", errors="replace")
         if text == "INFO sync complete":
             self.synced = True
@@ -199,6 +216,7 @@ class SoundSupervisor:
             self.log("".join(c for c in text[:512] if c.isprintable()))
 
     def drain(self, reads=1):
+        """Read a bounded batch of child output and retain a partial line for the next tick."""
         for _ in range(reads):
             try:
                 chunk = os.read(self.child.stdout.fileno(), 16384)
@@ -212,12 +230,14 @@ class SoundSupervisor:
                 self.line(line)
 
     def send(self, signum):
+        """Signal the whole child process group, tolerating concurrent exit."""
         try:
             os.killpg(self.child.pid, signum)
         except ProcessLookupError:
             pass
 
     def reap(self, result, current):
+        """Close the exited child's resources and accept results only for the live session."""
         # The exited child can still have a few unread messages in its pipe.
         self.drain(reads=64)
         if self.pending:
@@ -241,6 +261,7 @@ class SoundSupervisor:
             self.publish(self.problem or ("SOUND_CLIPS_UNAVAILABLE" if self.missing else "READY"), self.missing)
 
     def tick(self):
+        """Poll synchronization, stop stale processes and start eligible attempts."""
         now = self.clock()
         ready = self.last_online is not None and 0 <= now - self.last_online <= LINK_AGE
         if self.child is not None:
@@ -259,6 +280,7 @@ class SoundSupervisor:
             self.start()
 
     def close(self):
+        """Stop any active process group and release the installation lock on shutdown."""
         if self.child is not None:
             self.send(signal.SIGTERM)
             try:
@@ -273,6 +295,7 @@ class SoundSupervisor:
 
 
 def main():
+    """Run the ROS sound supervisor until a shutdown signal or ROS context exit."""
     import rclpy
     from rclpy.clock import Clock, ClockType
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -293,6 +316,7 @@ def main():
     last_error = False
 
     def report(code, missing):
+        """Write local health on changes and refresh unchanged status every five seconds."""
         nonlocal last_error, last_report, last_write
         now = time.time()
         change = (code, missing)
@@ -313,6 +337,7 @@ def main():
     supervisor = SoundSupervisor(sync_command(params), folder, report, node.get_logger().warning)
 
     def status(msg):
+        """Accept only fresh, increasing hardware timestamps for session tracking."""
         nonlocal last_stamp
         stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
         age = (node.get_clock().now().nanoseconds - stamp) / 1e9
@@ -322,6 +347,7 @@ def main():
         supervisor.update_link(msg.session_id, msg.profile == "v2" and msg.online)
 
     def tick():
+        """Advance the supervisor and refresh its on-disk heartbeat."""
         supervisor.tick()
         report(supervisor.code, supervisor.reported_missing)
 
@@ -331,6 +357,7 @@ def main():
     stopping = False
 
     def request_stop(*_):
+        """Let the spin loop finish before cleaning up child processes."""
         nonlocal stopping
         stopping = True
 

@@ -17,12 +17,14 @@ from report_mission import (
 
 
 def stamped(message, ms):
+    """Set a ROS header from a fixture time in milliseconds."""
     message.header.stamp.sec, remainder = divmod(ms, 1000)
     message.header.stamp.nanosec = remainder * 1_000_000
     return message
 
 
 def event(ms, revision, reason, *, session="mission", job="ci-job", outing=1, request=""):
+    """Build a mission transition with a known session and revision."""
     return stamped(MissionState(
         session_id=session, revision=revision, reason_code=reason, job_id=job,
         outing_job_id=job, outing_sequence=outing, request_id=request,
@@ -30,16 +32,19 @@ def event(ms, revision, reason, *, session="mission", job="ci-job", outing=1, re
 
 
 def pose(ms, x):
+    """Place a timestamped odometry sample on the test path."""
     message = Odometry()
     message.pose.pose.position.x = x
     return stamped(message, ms)
 
 
 def hardware(ms, rpm, session="hardware-a"):
+    """Create a blade observation tied to a specific firmware session."""
     return stamped(HardwareStatus(session_id=session, online=True, blade_feedback_valid=True, blade_rpm=rpm), ms)
 
 
 def test_authorized_outing_ends_at_its_first_verified_dock():
+    """End the selected outing at its first confirmed charging event."""
     transitions = [
         event(980, 1, "JOB_VERIFIED_COMPLETE", job="previous-job"),
         event(1000, 2, "MOWING_AUTHORIZED", request="ci-start"),
@@ -66,6 +71,7 @@ def test_authorized_outing_ends_at_its_first_verified_dock():
 
 
 def test_repeated_state_snapshots_cannot_supply_exact_boundaries():
+    """Require transitions to establish exact boundaries despite repeated state updates."""
     snapshots = [
         event(1000, 1, "MOWING_AUTHORIZED", request="ci-start"),
         event(1100, 2, "JOB_VERIFIED_COMPLETE"),
@@ -81,6 +87,7 @@ def test_repeated_state_snapshots_cannot_supply_exact_boundaries():
 
 
 def test_cutting_requires_fresh_finite_feedback_for_the_whole_pose_interval():
+    """Reject stale, invalid or interrupted blade evidence between two poses."""
     states = [event(1000, 1, "MOWING_AUTHORIZED", request="ci-start")]
     rpm_reports = [
         hardware(1000, -1600.0),
@@ -102,6 +109,7 @@ def test_cutting_requires_fresh_finite_feedback_for_the_whole_pose_interval():
 
 
 def test_report_preserves_unknown_outcome_when_only_a_clearance_artifact_exists(tmp_path):
+    """Do not infer completion from a clearance file alone."""
     (tmp_path / "measured-clearance.json").write_text("{}\n")
     (tmp_path / "coverage-target.json").write_text('{"bounds_m": [0, 0, 1, 1], "minimum_coverage_percent": 95}')
     output = tmp_path / "report"
@@ -121,6 +129,7 @@ def test_report_preserves_unknown_outcome_when_only_a_clearance_artifact_exists(
     ("Incomplete run", True, "Incomplete run"),
 ])
 def test_replay_assesses_outcome_from_retained_transitions(tmp_path, monkeypatch, prior_outcome, capture_start, expected):
+    """Reconstruct the outcome from recorded events independently of earlier reports."""
     if prior_outcome is not None:
         (tmp_path / "mowing-coverage.json").write_text(json.dumps({"outcome": prior_outcome}))
     transitions = [
@@ -146,6 +155,7 @@ def test_replay_assesses_outcome_from_retained_transitions(tmp_path, monkeypatch
     "bounded_dock", "charge_before_dock", "other_outing", "no_post_charge_stop",
 ])
 def test_bounded_replay_requires_its_cut_pause_and_physical_stop(tmp_path, monkeypatch, missing):
+    """Require the recorded cut, pause and measured stop for a bounded run."""
     (tmp_path / "mower.yaml").write_text("nodes: {mission: {cut_width: 0.22, blade_confirmed_rpm: 1200}}")
     field = {"areas": [{"id": "lawn", "properties": {"type": "mow"},
                        "outline": [{"x": x, "y": y} for x, y in ((-1, -1), (2, -1), (2, 1), (-1, 1))]}],

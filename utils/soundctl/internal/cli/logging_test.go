@@ -86,8 +86,7 @@ func TestLogOptionsApplyForROS(t *testing.T) {
 	}
 }
 
-// TestLogOptionsApplyDefaultKeepsTimeAndWriters: a manual run must look exactly like
-// before - timestamp on the log lines, no prefix anywhere.
+// TestLogOptionsApplyDefault checks timestamped log lines and unprefixed command output.
 func TestLogOptionsApplyDefault(t *testing.T) {
 	var logBuf bytes.Buffer
 	captureStandardLogger(t, &logBuf)

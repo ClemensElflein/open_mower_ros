@@ -19,15 +19,17 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/tts"
 )
 
+// Installation paths shared by firmware synchronization and manual sound rendering.
 const (
 	// DataDir is the default ROS 2 installation data directory.
 	DataDir = "/var/lib/openmower/data"
 	// SoundsDirName is the sound overlay below DataDir.
 	SoundsDirName = "sounds"
 
-	// Keys for manual rendering live with the persistent sound overlay.
+	// DefaultElevenLabsKeyFile is the ElevenLabs fallback in the persistent overlay.
 	DefaultElevenLabsKeyFile = DataDir + "/" + SoundsDirName + "/.elevenlabs.key"
-	DefaultCartesiaKeyFile   = DataDir + "/" + SoundsDirName + "/.cartesia.key"
+	// DefaultCartesiaKeyFile is the Cartesia fallback in the persistent overlay.
+	DefaultCartesiaKeyFile = DataDir + "/" + SoundsDirName + "/.cartesia.key"
 )
 
 // SoundsDir uses OPENMOWER_SOUNDS_DIR or the sound overlay under the default data directory.
@@ -47,6 +49,7 @@ func DataSoundsDir(data string, isDir func(string) bool) string {
 	return filepath.Join(data, SoundsDirName)
 }
 
+// isDirectory reports whether the path resolves to an accessible directory.
 func isDirectory(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.IsDir()

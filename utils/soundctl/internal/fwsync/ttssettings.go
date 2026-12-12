@@ -24,10 +24,8 @@ type TTSConfig struct {
 	// Cartesia is used when engine is "cartesia" (the other cloud engine).
 	Cartesia CartesiaConfig `yaml:"cartesia"`
 
-	// Unknown collects every key this block does not define. Without it a leftover
-	// block from an older definition would be accepted silently and its texts would
-	// be voiced by a different engine - the validator names the key instead (see
-	// Validate).
+	// Unknown preserves unrecognized keys for validation so an unsupported
+	// engine block cannot silently fall back to another voice.
 	Unknown map[string]yaml.Node `yaml:",inline"`
 }
 

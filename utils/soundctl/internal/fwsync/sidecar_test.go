@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// testIdentity returns a fixed English announcement with the default voice settings.
 func testIdentity() TTSIdentity {
 	return TTSIdentity{
 		Engine:          DefaultTTSEngine,
@@ -24,6 +25,7 @@ func testIdentity() TTSIdentity {
 	}
 }
 
+// TestSidecarRoundTrip checks audio metadata, render identity and bookkeeping after a write.
 func TestSidecarRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	mp3 := filepath.Join(dir, "en_ros_connected.mp3")
@@ -63,6 +65,7 @@ func TestSidecarRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSidecarDetectsChanges checks that only render inputs affect cache identity.
 func TestSidecarDetectsChanges(t *testing.T) {
 	id := testIdentity()
 	sc := NewSidecar(id, MP3Info{SampleRate: 16000, Channels: 1, BitrateKbps: 32}, 10, 0)
@@ -106,6 +109,7 @@ func TestSidecarDetectsChanges(t *testing.T) {
 	}
 }
 
+// TestSidecarDetectsAlteredFile checks both file length and content against the sidecar.
 func TestSidecarDetectsAlteredFile(t *testing.T) {
 	data := []byte("0123456789")
 	id := testIdentity()
@@ -123,6 +127,7 @@ func TestSidecarDetectsAlteredFile(t *testing.T) {
 	}
 }
 
+// TestReadSidecarRejectsUnknownVersion rejects metadata with an unsupported layout.
 func TestReadSidecarRejectsUnknownVersion(t *testing.T) {
 	dir := t.TempDir()
 	mp3 := filepath.Join(dir, "x.mp3")
@@ -136,6 +141,7 @@ func TestReadSidecarRejectsUnknownVersion(t *testing.T) {
 	}
 }
 
+// TestReadSidecarMissing requires an error when the MP3 has no sidecar.
 func TestReadSidecarMissing(t *testing.T) {
 	if _, err := ReadSidecar(filepath.Join(t.TempDir(), "nope.mp3")); err == nil {
 		t.Fatal("ReadSidecar returned no error for a missing sidecar")

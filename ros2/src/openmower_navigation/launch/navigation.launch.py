@@ -1,3 +1,5 @@
+"""Launch the Nav2 host and its lifecycle activation helper in a shared namespace."""
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, EmitEvent, GroupAction, LogInfo, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
@@ -11,11 +13,14 @@ from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
 
+#: Ordered Nav2 lifecycle servers shared by the host and startup helper.
 NAVIGATION_NODES = ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server')
+#: Default simulator footprint as a Nav2 polygon in metres around base_link.
 SIM_FOOTPRINT = '[[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]'
 
 
 def start_navigation(context):
+    """Configure the Nav2 host and coordinate its lifecycle with the activation helper."""
     standalone = IfCondition(LaunchConfiguration('standalone')).evaluate(context)
     autostart = LaunchConfiguration('autostart')
     autostart_enabled = IfCondition(autostart).evaluate(context)
@@ -29,6 +34,7 @@ def start_navigation(context):
     resolved_namespace = context.launch_configurations.get('ros_namespace', '/')
 
     def restart():
+        """Rebuild the navigation group after a delay using its captured launch scope."""
         group = GroupAction(launch_configurations=arguments, actions=[
             PushRosNamespace(resolved_namespace),
             SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
@@ -38,6 +44,7 @@ def start_navigation(context):
                 TimerAction(period=2.0, actions=[group])]
 
     def startup_exited(event, launch_context):
+        """Finish a pending restart or propagate activation failure to the host or launch."""
         nonlocal startup_status
         startup_status = event.returncode
         if launch_context.is_shutdown:
@@ -51,6 +58,7 @@ def start_navigation(context):
         return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(host)))]
 
     def host_exited(event, launch_context):
+        """Handle standalone exit or coordinate a restart after an unexpected host failure."""
         nonlocal restart_pending
         if launch_context.is_shutdown:
             return
@@ -60,8 +68,8 @@ def start_navigation(context):
             restart_pending = ((startup_status is None and event.returncode < 0) or
                                (startup_status == 0 and event.returncode != 0))
             if autostart_enabled and startup_status is None:
-                # The replacement has the same ROS names. Wait for the old
-                # helper to exit before sending any new lifecycle request.
+                # Restarting under the same ROS names requires the outstanding
+                # activation helper to exit before another lifecycle request.
                 return [EmitEvent(event=ShutdownProcess(process_matcher=matches_action(startup)))]
             if restart_pending:
                 return restart()
@@ -96,6 +104,7 @@ def start_navigation(context):
 
 
 def generate_launch_description():
+    """Declare navigation parameters and scope the host and helper to one namespace."""
     share = FindPackageShare('openmower_navigation')
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value=''),

@@ -43,17 +43,23 @@ from openmower_map.node import MapServer
 from openmower_map.storage import parse_json, revision_of, ring_points, selected_dock, validate_document, xy
 
 
+#: Default directory containing one recorded map per yard.
 CORPUS = Path(__file__).resolve().parent
+#: Grid cell size in meters for the independent raster check.
 RESOLUTION = 0.05
+#: Maximum seconds to wait for the map server.
 MAP_TIMEOUT_S = 60.0
+#: Time budget in seconds for a coverage request.
 PLAN_TIMEOUT_S = 15.0
 
 
 def discover_maps(root):
+    """Find saved maps one directory below the root in deterministic order."""
     return sorted(path for path in root.glob('*/map.json') if path.is_file())
 
 
 def active_mowing(field):
+    """Select enabled lawn areas in the order used by the mission."""
     result = []
     for area in field['areas']:
         properties = area.get('properties', {})
@@ -63,11 +69,13 @@ def active_mowing(field):
 
 
 def diagnostic_kind(reason):
+    """Remove variable identifiers when matching a diagnostic to its expected type."""
     # GEOS includes coordinates whose printed precision can vary by build.
     return re.sub(r'\[[^\[\]]+\](?=;|$)', '', reason)
 
 
 def expected_outcomes(path, sha256):
+    """Load optional expectations only when pinned to the current map bytes."""
     metadata = path.with_name('expectations.json')
     if not metadata.is_file():
         return {}
@@ -86,6 +94,7 @@ def expected_outcomes(path, sha256):
 
 
 def stock_settings(data_dir):
+    """Resolve the simulation's mower dimensions and planner settings."""
     stock = Path(get_package_share_directory('openmower_bringup')) / 'config' / 'simulation.yaml'
     configuration = runtime(read_yaml(stock), data_dir)
     mission = configuration['mission']
@@ -106,6 +115,7 @@ def stock_settings(data_dir):
 
 @contextmanager
 def planning_session(path, settings):
+    """Run the ROS map and coverage interfaces for one saved yard."""
     rclpy.init(args=['--ros-args', '-p', f'path:={path}', '-p', f'resolution:={RESOLUTION}',
                      '-p', f'planning_timeout_s:={PLAN_TIMEOUT_S}',
                      '-p', f"minimum_clearance_radius:={settings['clearance_radius']}",
@@ -150,6 +160,7 @@ def planning_session(path, settings):
 
 
 def wait(executor, future, deadline, what):
+    """Spin a ROS executor until the future completes or its deadline expires."""
     remaining = deadline - time.monotonic()
     if remaining > 0.0:
         executor.spin_until_future_complete(future, timeout_sec=remaining)
@@ -159,6 +170,7 @@ def wait(executor, future, deadline, what):
 
 
 def map_geometry(field):
+    """Build independent drive and cutting regions and collect geometry warnings."""
     warnings = []
     driving, obstacles = active_shapes(field, warnings)
     drivable = unary_union(driving).difference(unary_union(obstacles))
@@ -170,6 +182,7 @@ def map_geometry(field):
 
 
 def validate_grid(message, drivable):
+    """Check grid extent and cell occupancy against the saved drive region."""
     info = message.info
     if (message.header.frame_id != 'map' or info.width <= 0 or info.height <= 0
             or not math.isclose(info.resolution, RESOLUTION, abs_tol=1e-8)):
@@ -204,6 +217,7 @@ def validate_grid(message, drivable):
 
 
 def validate_dock(message, field):
+    """Compare the published dock with the selected station in the map."""
     dock = selected_dock(field)
     if dock is None:
         if message.header.frame_id:
@@ -222,11 +236,13 @@ def validate_dock(message, field):
 
 
 def outline_shape(area):
+    """Convert the saved outer ring to a polygon when enough vertices exist."""
     points = ring_points(area['outline'])
     return Polygon(points) if len(points) >= 3 else Polygon()
 
 
 def make_goal(area, field, revision, settings):
+    """Build the planner request using the mission's coordinate precision and defaults."""
     # Map::coverage calculates its heading from the float32 ROS outline.
     points = np.asarray(ring_points(area['outline']), dtype=np.float32)
     properties = area['properties']
@@ -252,6 +268,7 @@ def make_goal(area, field, revision, settings):
 
 
 def measure_plan(result, cut_area, drivable, goal):
+    """Validate provider output, sweep the cut width and measure path clearance."""
     if (result.provider != 'slic3r' or not result.provider_version or not result.plan_id.startswith('plan:')
             or not result.segments):
         raise ValueError('Accepted result is not a stock Slic3r plan with executable segments')
@@ -289,6 +306,7 @@ def measure_plan(result, cut_area, drivable, goal):
 
 
 def rejection_kind(reason, area, zone, goal):
+    """Check a planner rejection against the source geometry and required clearance."""
     outline = outline_shape(area)
     if (reason.startswith(('coverage outline: ', f"area {area['id']}: "))
             and (not outline.is_valid or outline.area == 0.0)):
@@ -304,6 +322,7 @@ def rejection_kind(reason, area, zone, goal):
 
 
 def record_planned_coverage(report, lawn, swaths):
+    """Count overlapping swaths once and apply the optional minimum coverage."""
     planned_area = unary_union(swaths).intersection(lawn).area
     percent = 100.0 * planned_area / lawn.area if lawn.area else None
     report['planned_cut_swath_union_m2'] = planned_area
@@ -316,6 +335,7 @@ def record_planned_coverage(report, lawn, swaths):
 
 
 def qualify_map(path, field, report, paths, raster_plot):
+    """Check one saved yard through the map server and stock coverage planner."""
     raw = path.read_bytes()
     report['map_sha256'] = hashlib.sha256(raw).hexdigest()
     expectations = expected_outcomes(path, report['map_sha256'])
@@ -435,6 +455,7 @@ def qualify_map(path, field, report, paths, raster_plot):
 
 
 def plot_map(path, field, report, paths, raster):
+    """Overlay the returned raster and planned paths on the recorded yard."""
     figure = Figure(figsize=(12, 8), dpi=140, facecolor='#f6f8fa')
     FigureCanvasAgg(figure)
     axes = figure.add_axes((0.08, 0.13, 0.64, 0.73))
@@ -495,6 +516,7 @@ def plot_map(path, field, report, paths, raster):
 
 
 def main():
+    """Write a report for every map and return failure if any case fails."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--maps', type=Path, default=CORPUS)
     parser.add_argument('--artifacts', type=Path, required=True)

@@ -10,15 +10,20 @@ from rclpy.parameter import Parameter, parameter_value_to_python
 from .settings import FIELDS, Settings
 from .wire import RpcError
 
+#: Settings and consent operations exposed through the owner channel.
 OWNER_METHODS = frozenset({
     'params.get', 'params.preview', 'params.set', 'params.save', 'params.rollback',
     'telemetry.get', 'telemetry.preview', 'telemetry.set',
 })
+#: Owner operations that can alter live settings, local files or consent records.
 PRIVATE_WRITES = frozenset({'params.set', 'params.save', 'params.rollback', 'telemetry.preview', 'telemetry.set'})
 
 
 class OwnerConfig:
+    """Coordinate local settings and consent work with asynchronous mission parameters."""
+
     def __init__(self, gateway, config_path, data_dir, map_path):
+        """Open configured settings and create a single worker and mission service clients."""
         self.gateway = gateway
         self.settings = None
         self.privacy = Privacy(config_path, data_dir, map_path or None) if config_path else None
@@ -40,6 +45,7 @@ class OwnerConfig:
                 gateway.get_logger().warning('Application settings could not be loaded from installation YAML')
 
     def loaded(self, result):
+        """Annotate saved settings with live values, overrides and field availability."""
         live_known = self.live is not None
         differences = ({name: value for name, value in self.live.items() if value != result['values'].get(name)}
                        if live_known else {})
@@ -56,16 +62,19 @@ class OwnerConfig:
                 'requires_restart': restart}
 
     def describe_settings(self):
+        """Return the combined settings view or None when no installation is loaded."""
         if self.settings is None:
             return None
         return self.loaded(self.settings.describe())
 
     def request(self, method, params, packet, request_id):
+        """Queue one owner operation and reject overlapping edits or live applications."""
         if self.pending is not None or self.applying:
             raise RpcError(-32001, 'A settings operation is already in progress')
         self.pending = (self.worker.submit(self.execute, method, params), packet, request_id, method)
 
     def execute(self, method, params):
+        """Run the selected settings or telemetry operation on the local worker."""
         if method.startswith('params.'):
             if self.settings is None:
                 raise RpcError(-32001, 'Installation settings are unavailable')
@@ -95,6 +104,7 @@ class OwnerConfig:
         return self.privacy.set_level(level, confirmation)
 
     def tick(self):
+        """Poll live parameters and complete pending requests on the gateway thread."""
         self.poll_live()
         if self.pending is None or not self.pending[0].done():
             return
@@ -121,6 +131,7 @@ class OwnerConfig:
             respond(result)
 
     def poll_live(self):
+        """Discover available mission fields before reading their values asynchronously."""
         now = time.monotonic()
         if (self.settings is None or self.polling or self.applying or now < self.poll_after):
             return
@@ -129,12 +140,14 @@ class OwnerConfig:
         epoch = self.epoch
 
         def update(values):
+            """Publish changed live values only if no intervening edit superseded the poll."""
             self.polling = False
             if epoch == self.epoch and self.live != values:
                 self.live = values
                 self.gateway.publish_parameters()
 
         def listed(reply, error):
+            """Request only supported fields advertised by the mission node."""
             if error is not None or epoch != self.epoch:
                 update(None)
                 return
@@ -145,6 +158,7 @@ class OwnerConfig:
                 return
 
             def received(reply, error):
+                """Validate returned values independently so invalid fields stay unavailable."""
                 values = {}
                 if error is None:
                     for name, value in zip(fields, reply.values):
@@ -160,6 +174,7 @@ class OwnerConfig:
         self.gateway.rpc.call(self.list_parameters, ListParameters.Request(depth=1), listed)
 
     def apply_live(self, edits, respond, rollback):
+        """Apply session edits or a rollback in one atomic mission parameter request."""
         if not self.live:
             respond(error=RpcError(-32001, 'Live mission settings are unavailable'))
             return
@@ -176,6 +191,7 @@ class OwnerConfig:
         values = [Parameter(name, value=value).to_parameter_msg() for name, value in edits.items()]
 
         def done(reply, error):
+            """Report a rejected edit or publish updated values and schedule a fresh poll."""
             self.applying = False
             self.poll_after = 0.0
             if error is not None:
@@ -191,4 +207,5 @@ class OwnerConfig:
         self.gateway.rpc.call(self.set_parameters, SetParametersAtomically.Request(parameters=values), done)
 
     def close(self):
+        """Cancel queued settings work without blocking the gateway on a running task."""
         self.worker.shutdown(wait=False, cancel_futures=True)

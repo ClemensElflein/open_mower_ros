@@ -1,3 +1,5 @@
+"""Launch the simulated mower plant and optional Gazebo bridges."""
+
 from pathlib import Path
 import os
 
@@ -11,6 +13,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
+    """Select the simulation backend, Gazebo bridges and firmware transport."""
     root = Path(get_package_share_directory("openmower_simulation"))
     backend = LaunchConfiguration("plant_backend")
     gazebo = EqualsSubstitution(backend, "gazebo")
@@ -20,6 +23,7 @@ def generate_launch_description():
     dock = ("dock_x", "dock_y", "dock_yaw")
 
     def wire_emulator(context):
+        """Pass dock coordinates and any explicit initial pose to the wire emulator."""
         parameters = {"plant_backend": backend, "bind_ip": LaunchConfiguration("bind_ip")}
         parameters.update({key: ParameterValue(LaunchConfiguration(key), value_type=float) for key in dock})
         initial_pose = LaunchConfiguration("initial_pose")

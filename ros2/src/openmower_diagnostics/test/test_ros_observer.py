@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+#: ROS client library required for the live observer tests.
 rclpy = pytest.importorskip('rclpy')
 pytest.importorskip('openmower_interfaces')
 from openmower_interfaces.msg import HardwareStatus, LocalizationStatus, MissionState
@@ -18,6 +19,7 @@ from openmower_diagnostics.node import Diagnostics
 
 
 def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
+    """Check that operator status reflects messages from the ROS graph."""
     cfg = tmp_path / 'mower_params.yaml'
     cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
     monkeypatch.setattr('openmower_diagnostics.node.Outbox', lambda *_: pytest.fail('NONE started a FULL worker'))
@@ -71,6 +73,7 @@ def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
 
 
 def test_repeated_shutdown_signal_allows_cleanup(tmp_path):
+    """Allow the observer to finish cleanup when a second interrupt arrives."""
     cfg = tmp_path / 'mower_params.yaml'
     cfg.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
     # Hold the node in cleanup so the second SIGINT always arrives during shutdown.

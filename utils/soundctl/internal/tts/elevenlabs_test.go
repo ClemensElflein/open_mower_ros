@@ -17,6 +17,7 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
+// testKey is a placeholder used only with local ElevenLabs test handlers.
 const testKey = "sk-test-not-a-real-key"
 
 // testWAV returns a minimal 16 kHz mono 16-bit WAV with n silent samples.
@@ -40,6 +41,7 @@ func testWAV(n int) []byte {
 	return b
 }
 
+// testIdentityForEngine supplies fixed text, voice and encoder settings for request checks.
 func testIdentityForEngine() fwsync.TTSIdentity {
 	return fwsync.TTSIdentity{
 		Engine:          "elevenlabs",
@@ -56,6 +58,7 @@ func testIdentityForEngine() fwsync.TTSIdentity {
 	}
 }
 
+// TestSynthesizeRequest verifies the voice endpoint, payload and resulting WAV file.
 func TestSynthesizeRequest(t *testing.T) {
 	var gotPath, gotQuery, gotKey, gotMethod string
 	var gotBody elevenLabsRequest
@@ -115,6 +118,7 @@ func TestSynthesizeRequest(t *testing.T) {
 	}
 }
 
+// TestSynthesizeRetriesOn429 checks that synthesis recovers from one rate limit response.
 func TestSynthesizeRetriesOn429(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +141,8 @@ func TestSynthesizeRetriesOn429(t *testing.T) {
 	}
 }
 
+// TestSynthesizeDoesNotRetryAuthErrors checks that a 401 is reported once without exposing
+// the key.
 func TestSynthesizeDoesNotRetryAuthErrors(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -163,6 +169,7 @@ func TestSynthesizeDoesNotRetryAuthErrors(t *testing.T) {
 	}
 }
 
+// TestSynthesizeRejectsNonWAV checks that an invalid response leaves no output file.
 func TestSynthesizeRejectsNonWAV(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "<html>error</html>")
@@ -179,6 +186,7 @@ func TestSynthesizeRejectsNonWAV(t *testing.T) {
 	}
 }
 
+// TestAvailableNeedsAKey checks local ElevenLabs configuration without making a request.
 func TestAvailableNeedsAKey(t *testing.T) {
 	if err := (ElevenLabs{}).Available(); err == nil {
 		t.Fatal("Available() without a key must fail")
@@ -188,6 +196,8 @@ func TestAvailableNeedsAKey(t *testing.T) {
 	}
 }
 
+// TestVoicesListsAndPaginates verifies that filtered listings retain language metadata
+// across pages.
 func TestVoicesListsAndPaginates(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +251,7 @@ func TestVoicesListsAndPaginates(t *testing.T) {
 	}
 }
 
+// TestVoicesRejectsBadStatus checks that a failed voice listing reports the HTTP status.
 func TestVoicesRejectsBadStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

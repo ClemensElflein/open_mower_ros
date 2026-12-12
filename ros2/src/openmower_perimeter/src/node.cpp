@@ -35,12 +35,18 @@ using Listen = openmower_interfaces::srv::PerimeterControl;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+/// Minimum usable side-coil magnitude for acquisition and wire tracking.
 constexpr double min_signal = 5.0;
+/// Straight travel speed in metres per second for wire maneuvers.
 constexpr double linear_speed = 0.1;
+/// Maximum commanded turn rate in radians per second.
 constexpr double angular_speed = 0.5;
+/// Required backing distance in metres before turning away from the station.
 constexpr double reverse_distance = 0.5;
+/// Forward clearance in metres after detecting the wire crossing.
 constexpr double crossing_distance = 0.2;
 
+/// Measure planar displacement in the odometry or path frame.
 double distance(const Point& a, const Point& b) {
   return std::hypot(a.x - b.x, a.y - b.y);
 }
@@ -51,6 +57,7 @@ struct Mode {
   double exit_distance;
 };
 
+/// Validate the controller name, signed wire selection and map-frame endpoint separation.
 std::optional<Mode> parse(const Follow::Goal& request) {
   std::string_view id = request.controller_id;
   constexpr std::string_view dock = "perimeter_dock:";
@@ -76,6 +83,7 @@ struct Observation {
   int64_t stamp{};
   Clock::time_point received{};
 
+  /// Retain only advancing ROS stamps and record local receipt time for freshness checks.
   void update(typename Message::ConstSharedPtr value) {
     const auto& time = value->header.stamp;
     if (time.sec < 0 || time.nanosec >= 1000000000U) return;
@@ -86,6 +94,7 @@ struct Observation {
     received = Clock::now();
   }
 
+  /// Bound stamp age and local receipt age to one second with limited future skew.
   bool fresh(int64_t now, Clock::time_point current) const {
     return msg && now - stamp >= -100000000 && now - stamp <= 1000000000 && current - received <= 1s;
   }
@@ -94,6 +103,7 @@ struct Observation {
 enum class Phase { Activate, Acquire, Cross, ClearWire, Reverse, Turn, Follow, Stop };
 
 struct Run {
+  /// Bind the accepted goal and derive the initial steering direction from the signal sign.
   Run(Mode selected, std::shared_ptr<GoalHandle> accepted)
       : mode(selected), handle(std::move(accepted)), direction(mode.signal > 0 ? 1 : -1) {
   }
@@ -122,6 +132,7 @@ struct Run {
 
 class PerimeterNode : public rclcpp::Node {
  public:
+  /// Expose a perimeter FollowPath server with hardware, localization and coil feedback.
   PerimeterNode() : Node("perimeter") {
     dock_follow_distance_ = declare_parameter("dock_follow_distance", 2.0);
     if (!std::isfinite(dock_follow_distance_) || dock_follow_distance_ <= 0.0) {
@@ -161,6 +172,7 @@ class PerimeterNode : public rclcpp::Node {
  private:
   using Request = rclcpp::Client<Listen>::FutureAndRequestId;
 
+  /// Publish a stamped base-frame velocity request, defaulting to standstill.
   void publish(double linear = 0, double angular = 0) {
     Velocity command;
     command.header.stamp = now();
@@ -170,18 +182,21 @@ class PerimeterNode : public rclcpp::Node {
     velocity_->publish(command);
   }
 
+  /// Ask the perimeter driver to select a wire asynchronously. Zero disables listening.
   Request listen(uint8_t selection) {
     auto request = std::make_shared<Listen::Request>();
     request->listen_on = selection;
     return driver_->async_send_request(request);
   }
 
+  /// Start a new phase with its own time and distance counters.
   void phase(Phase next, Clock::time_point current) {
     run_->phase = next;
     run_->entered = current;
     run_->phase_distance = 0;
   }
 
+  /// Publish zero velocity, preserve the first result and schedule listener shutdown.
   void stop(uint16_t code, const char* reason) {
     publish();
     if (run_->phase == Phase::Stop) return;
@@ -197,6 +212,7 @@ class PerimeterNode : public rclcpp::Node {
     next_disable_ = {};
   }
 
+  /// Poll shutdown acknowledgement and retry unresolved disable requests once per second.
   void disable(Clock::time_point current) {
     if (deactivation_ && deactivation_->wait_for(0s) == std::future_status::ready) {
       try {
@@ -222,6 +238,7 @@ class PerimeterNode : public rclcpp::Node {
     }
   }
 
+  /// Hold zero velocity and resolve the action after listener shutdown or its deadline.
   void finish(Clock::time_point current) {
     publish();
     if (disable_needed_ && current - run_->entered < 1s) return;
@@ -240,6 +257,7 @@ class PerimeterNode : public rclcpp::Node {
     run_.reset();
   }
 
+  /// Request the selected wire and enter acquisition on a timely driver response.
   void activate(Clock::time_point current) {
     if (current - run_->started >= 2s) {
       stop(Follow::Result::CONTROLLER_TIMED_OUT, "The perimeter listener did not respond.");
@@ -259,6 +277,7 @@ class PerimeterNode : public rclcpp::Node {
     }
   }
 
+  /// Reject invalid or weak coil measurements and count valid samples toward acquisition.
   void signal(const Signal& sample) {
     if (!run_ || run_->phase == Phase::Activate || run_->phase == Phase::Stop) return;
     if (!std::isfinite(sample.left) || !std::isfinite(sample.center) || !std::isfinite(sample.right) ||
@@ -271,6 +290,7 @@ class PerimeterNode : public rclcpp::Node {
     if (run_->samples < 5) ++run_->samples;
   }
 
+  /// Require fresh drive authority, clear emergencies and local odometry with GNSS disabled.
   bool ready(int64_t stamp, Clock::time_point current) const {
     return hardware_.fresh(stamp, current) && hardware_.msg->online && hardware_.msg->drive_ready &&
            hardware_.msg->emergency_known && !hardware_.msg->emergency_active && !hardware_.msg->emergency_latched &&
@@ -280,10 +300,12 @@ class PerimeterNode : public rclcpp::Node {
            std::isfinite(odom_.msg->pose.pose.position.x) && std::isfinite(odom_.msg->pose.pose.position.y);
   }
 
+  /// Select the inside coil according to the current travel direction.
   double inner() const {
     return run_->direction > 0 ? signal_.left : signal_.right;
   }
 
+  /// Establish an odometry and hardware baseline, then qualify dock contact or calibrate wire polarity.
   void acquire(Clock::time_point current) {
     if (!driver_->service_is_ready()) {
       stop(Follow::Result::UNKNOWN, "The perimeter listener disconnected.");
@@ -319,6 +341,7 @@ class PerimeterNode : public rclcpp::Node {
     phase(Phase::Cross, current);
   }
 
+  /// Accumulate distance once per odometry stamp and stop on implausible displacement.
   bool measure() {
     auto& run = *run_;
     if (odom_.stamp == run.odom_stamp) return true;
@@ -335,6 +358,7 @@ class PerimeterNode : public rclcpp::Node {
     return true;
   }
 
+  /// Steer from normalized coil readings and stop on exit distance, excessive travel or turn timeout.
   void follow(Clock::time_point current) {
     auto& run = *run_;
     if (run.mode.undock) {
@@ -385,6 +409,7 @@ class PerimeterNode : public rclcpp::Node {
     publish(run.linear, run.angular);
   }
 
+  /// Recheck motion prerequisites and progress through the active docking or departure phase.
   void move(Clock::time_point current) {
     auto& run = *run_;
     if (!driver_->service_is_ready()) {
@@ -472,6 +497,7 @@ class PerimeterNode : public rclcpp::Node {
     }
   }
 
+  /// Advance listener control and motion while enforcing the overall action deadline.
   void tick() {
     const auto current = Clock::now();
     disable(current);
@@ -512,6 +538,7 @@ class PerimeterNode : public rclcpp::Node {
 
 }  // namespace
 
+/// Serve perimeter docking and undocking goals until ROS shutdown.
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<PerimeterNode>());

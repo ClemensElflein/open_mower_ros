@@ -9,21 +9,27 @@ from openmower_coverage.geometry import Settings, authorize_area, stable_id, val
 from openmower_coverage.planners import PlanCanceled, plan_example, sample_line
 
 
+#: Boundary of the ten-meter square test lawn.
 OUTLINE = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+#: Central exclusion that no cutting pass may cross.
 HOLE = [(4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0)]
+#: Baseline linear plan shared by the geometry tests.
 SETTINGS = Settings(0, 0.45, 0.4, 0.0, 0, 0, True, True, False, False, True, 0.0, 0.22, 0.38)
 
 
 def outline(points):
+    """Convert coordinate pairs to the saved map vertex format."""
     return [{'x': x, 'y': y} for x, y in points]
 
 
 def samples(polyline):
+    """Attach the outgoing yaw to each point and retain it at the endpoint."""
     headings = [math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in zip(polyline, polyline[1:])]
     return [(x, y, yaw) for (x, y), yaw in zip(polyline, headings + headings[-1:])]
 
 
 def test_map_exclusion_cannot_be_omitted_from_the_request():
+    """Reject plans that omit a saved exclusion or cross its clearance margin."""
     document = {'areas': [{'id': 'lawn', 'properties': {'type': 'mow'}, 'outline': outline(OUTLINE)},
                           {'id': 'hole', 'properties': {'type': 'obstacle'}, 'outline': outline(HOLE)}]}
     cut, drive, holes = authorize_area(document, 'lawn', OUTLINE, [])
@@ -35,6 +41,7 @@ def test_map_exclusion_cannot_be_omitted_from_the_request():
 
 
 def test_example_clips_rotate_and_spacing_and_keeps_stable_samples():
+    """Check spacing, rotation, repeatable samples and cancellation around a hole."""
     args = (OUTLINE, [HOLE], SETTINGS, lambda: False, time.monotonic() + 10)
     plan = plan_example(*args)
     assert len(plan) > 10
@@ -50,6 +57,7 @@ def test_example_clips_rotate_and_spacing_and_keeps_stable_samples():
 
 
 def test_clearance_direction_and_turning_requirements_are_independent():
+    """Exercise footprint, heading and pivot constraints separately."""
     cut = Polygon(OUTLINE, [HOLE])
     close_to_wall = [(0.3, 1.0, math.pi / 2), (0.3, 3.0, math.pi / 2)]
     with pytest.raises(ValueError, match='swept clearance'):
@@ -64,6 +72,7 @@ def test_clearance_direction_and_turning_requirements_are_independent():
 
 @pytest.mark.parametrize('steps', [12, 32, 180])
 def test_minimum_radius_is_independent_of_sample_density(steps):
+    """Apply the same turn radius limit to coarse and dense samples."""
     settings = replace(SETTINGS, min_turn_radius=2.0, pivot=False)
     for radius in (0.2, 2.0, 3.0):
         arc = []
@@ -78,6 +87,7 @@ def test_minimum_radius_is_independent_of_sample_density(steps):
 
 
 def test_cut_footprint_reserves_configured_tracking_excursion():
+    """Include lateral tracking error when checking the full cutting width."""
     settings = replace(SETTINGS, clearance_radius=0.4, cut_width=1.0, tracking_margin=0.25)
     assert settings.clearance == 0.75
     with pytest.raises(ValueError, match='swept clearance'):

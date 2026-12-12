@@ -37,12 +37,16 @@ from ros_process import interrupt_process, start_process
 from swept_footprint import blind_dock_sample, verify_outlines, verify_travel
 
 
+#: Topic for heading derived from receiver displacement.
 MEASURED_GNSS_HEADING = "/localization/comparison/gnss_heading"
+#: Estimator observations that confirm use of a measured heading.
 ACCEPTED_GNSS_HEADING = "/localization/comparison/accepted_gnss_heading"
+#: Required measured coverage of the independent fill target.
 FILL_MINIMUM_COVERAGE_PERCENT = 95.0
 
 
 def area(name, kind, xmin, ymin, xmax, ymax):
+    """Construct a rectangular yard feature in the saved map format."""
     corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]
     return {
         "id": name,
@@ -53,6 +57,7 @@ def area(name, kind, xmin, ymin, xmax, ymax):
 
 def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="UBX",
             source_map=None, simulation=None, plant_backend="fast"):
+    """Create a private mower configuration and map for the selected mission."""
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
@@ -129,22 +134,26 @@ def child_pid(launch_pid, executable):
 
 
 def saved_progress(data):
+    """Read job, plan, segment and confirmed sample from the checkpoint."""
     fields = shlex.split((data / "mission.checkpoint").read_text().splitlines()[1])
     return fields[0], fields[5], int(fields[10]), int(fields[11])
 
 
 def stamp_ns(message):
+    """Convert the ROS observation stamp to integer nanoseconds."""
     stamp = message.header.stamp
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 def fixed_navsat(message):
+    """Identify a qualified satellite position from the fix status and covariance."""
     return (message.status.status == NavSatStatus.STATUS_GBAS_FIX
             and message.position_covariance_type == NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
             and message.position_covariance[0] > 0)
 
 
 def nmea_heading_evidence(bag, firmware, resumed_session, job_id):
+    """Confirm displacement-based heading between job resumption and dock contact."""
     fix_topic, fix_type = (("/hardware/fix", NavSatFix) if firmware == "v1"
                            else ("/hardware/gnss_local", PoseWithCovarianceStamped))
     types = {
@@ -214,7 +223,10 @@ def nmea_heading_evidence(bag, firmware, resumed_session, job_id):
 
 
 class Scenario:
+    """Manage the ROS graph, simulator processes and recorded evidence for one outing."""
+
     def __init__(self, work, firmware, bridge, backend, outlines=False, gps_protocol="UBX", multi_pass=False):
+        """Connect a mission observer to the selected plant and firmware profile."""
         self.work = work
         self.firmware = firmware
         self.bridge = bridge
@@ -264,37 +276,45 @@ class Scenario:
         self.trip = self.node.create_client(SetBool, "simulation/stop")
 
     def on_plan(self, message):
+        """Retain the latest nonempty plan for comparison with completed passes."""
         plan = json.loads(message.data)
         if plan.get("segments"):
             self.active_plan = plan
 
     def observe(self, key, message):
+        """Cache the latest message and count arrivals for this observation."""
         setattr(self, key, message)
         self.observed_counts[key] = self.observed_counts.get(key, 0) + 1
 
     def on_fix(self, message):
+        """Count qualified absolute GNSS positions during the mission."""
         if fixed_navsat(message):
             self.fixed_positions += 1
 
     def on_course(self, message):
+        """Count usable receiver course samples while the mower moves."""
         if message.speed_mps > 0.1 and message.variance_rad2 > 0:
             self.receiver_directions += 1
 
     def on_local_gnss(self, message):
+        """Count local receiver positions and any associated heading observations."""
         if message.pose.covariance[0] > 0:
             self.fixed_positions += 1
             if message.pose.covariance[35] > 0:
                 self.receiver_directions += 1
 
     def gateway_status(self, message):
+        """Track the gateway's connection to the local MQTT broker."""
         self.broker_connected = json.loads(message.data).get("local_connected") is True
 
     def actuator_command(self, message):
+        """Count permits that could enable drive or blade power."""
         self.output = message
         if message.enable_drive or message.enable_blade:
             self.motion_permits += 1
 
     def physical_pose(self, message):
+        """Pair chassis motion with blade and direct-dock observations at each pose."""
         self.truth_stamp_ns = stamp_ns(message)
         twist = message.twist.twist
         self.motion = (time.monotonic(), abs(twist.linear.x), abs(twist.angular.z))
@@ -308,6 +328,7 @@ class Scenario:
         self.blind_dock_samples.append(blind_dock_sample(self.state, self.hardware, self.truth_stamp_ns))
 
     def measured_rest(self):
+        """Require recent chassis standstill and measured blade rest."""
         return (
             self.hardware and self.hardware.online and self.hardware.blade_feedback_valid
             and abs(self.hardware.blade_rpm) < 1
@@ -316,9 +337,11 @@ class Scenario:
         )
 
     def actuators_stopped(self):
+        """Check disabled command outputs as well as observed standstill."""
         return self.output and not self.output.enable_drive and not self.output.enable_blade and self.measured_rest()
 
     def check_navigation_clock(self):
+        """Verify the controller uses simulated time only for the Gazebo backend."""
         client = self.node.create_client(GetParameters, "controller_server/get_parameters")
         self.wait(client.service_is_ready, "navigation clock parameter service")
         reply = client.call_async(GetParameters.Request(names=["use_sim_time"]))
@@ -327,6 +350,7 @@ class Scenario:
         self.node.destroy_client(client)
 
     def wait_for_navigation(self):
+        """Wait for active controller and behavior tree lifecycle states."""
         for name in ("controller_server", "bt_navigator"):
             client = self.node.create_client(GetState, name + "/get_state")
             self.wait(client.service_is_ready, name + " lifecycle service", 30)
@@ -341,12 +365,14 @@ class Scenario:
                 raise RuntimeError(f"{name} did not become active")
 
     def launch(self, name, args):
+        """Start a logged child and register it for scenario cleanup."""
         with (self.work / (name + ".log")).open("wb") as log:
             proc = start_process(args, log)
         self.children.append(proc)
         return proc
 
     def stop(self, proc):
+        """Shut down a child and remove it from the active process list."""
         if proc.poll() is None:
             interrupt_process(proc)
             try:
@@ -357,6 +383,7 @@ class Scenario:
         self.children.remove(proc)
 
     def wait(self, test, what, timeout=15):
+        """Process observations until a condition holds or report the last known state."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             for child in self.children:
@@ -372,6 +399,7 @@ class Scenario:
         raise RuntimeError(f"Timed out waiting for {what}. Last observation {detail}. Logs in {self.work}")
 
     def send(self, command, seq, argument=""):
+        """Wait for an allowed command and require mission acceptance."""
         self.wait(
             lambda: self.state and command in self.state.allowed_commands and self.command.service_is_ready(),
             command,
@@ -383,6 +411,7 @@ class Scenario:
         assert future.result().accepted, future.result().message
 
     def emergency(self, active):
+        """Set or clear the simulated hardware stop input."""
         self.wait(self.trip.service_is_ready, "emergency injector")
         req = SetBool.Request(data=active)
         future = self.trip.call_async(req)
@@ -390,7 +419,9 @@ class Scenario:
         assert future.result().success
 
     def check_simulator_controls(self):
+        """Exercise fault, voltage and placement controls after the measured outing."""
         def inject(service, name, request):
+            """Call one simulator service and return its reply."""
             client = self.node.create_client(service, f"simulation/{name}")
             self.wait(client.service_is_ready, name)
             future = client.call_async(request)
@@ -419,6 +450,7 @@ class Scenario:
                   and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
 
     def launch_graph(self, source, data, *, simulation_yard="synthetic"):
+        """Start the mission recorder and bringup with the selected yard and firmware."""
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder = self.launch(
@@ -482,6 +514,7 @@ class Scenario:
         return recorder, bringup
 
     def run(self):
+        """Interrupt a cut, restart the mission and verify resumed progress through docking."""
         source, data = prepare(self.work, self.firmware, outlines=self.outlines, multi_pass=self.multi_pass,
                                gps_protocol=self.gps_protocol, plant_backend=self.backend)
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
@@ -575,6 +608,7 @@ class Scenario:
         restored_session = self.state.session_id
         self.send("Resume", "resume")
         def completed():
+            """Look for a verified completion transition belonging to the restored job."""
             if self.state.session_id != saved.session_id and self.state.revision > restored_revision:
                 if self.state.state in ("Paused", "Emergency"):
                     localization = self.localization.fault_code if self.localization else "no status"
@@ -637,6 +671,7 @@ class Scenario:
 
 
 def main():
+    """Run a round trip and write the measured path and coverage report."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--firmware", choices=("v1", "v2"), default="v2")

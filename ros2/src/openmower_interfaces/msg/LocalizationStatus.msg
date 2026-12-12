@@ -1,3 +1,4 @@
+# Check position, heading and odometry validity independently before using an estimate.
 std_msgs/Header header
 bool position_valid
 bool heading_valid

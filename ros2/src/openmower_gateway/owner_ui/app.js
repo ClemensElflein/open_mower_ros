@@ -2,16 +2,22 @@ import {reviewRows} from './consent.mjs';
 
 'use strict';
 
+/** Find an owner console control by its HTML ID. */
 const $ = id => document.getElementById(id);
+/** Last settings snapshot, including the revision used to detect conflicting edits. */
 let settings;
+/** Pending telemetry preview, valid only for the currently selected level. */
 let review;
+/** Prevent concurrent form submissions while a request is in flight. */
 let busy = false;
 
+/** Display the result of the last action in the shared status area. */
 function feedback(message, error = false) {
   $('status').textContent = message;
   $('status').classList.toggle('error', error);
 }
 
+/** Switch between login and owner controls and clear pending reviews on logout. */
 function showConsole(active) {
   $('console').hidden = !active;
   $('login').hidden = active;
@@ -19,6 +25,7 @@ function showConsole(active) {
   if (!active) clearReview();
 }
 
+/** Post JSON to the local owner API and return to login if the session expires. */
 async function request(endpoint, body) {
   const response = await fetch('/owner/api/' + endpoint, {
     method: 'POST',
@@ -35,11 +42,13 @@ async function request(endpoint, body) {
   return result;
 }
 
+/** Return the result of a method on the owner RPC endpoint. */
 async function rpc(method, params = {}) {
   const result = await request('rpc', {method, params});
   return result.result;
 }
 
+/** Run one console action and restore the form state on success or error. */
 async function run(action) {
   if (busy) return;
   busy = true;
@@ -55,6 +64,7 @@ async function run(action) {
   }
 }
 
+/** Compare saved and live settings to list the actions needed for the selected fields. */
 export function settingsActivation(view, names = Object.keys(view.fields)) {
   const pending = new Set();
   const effective = view.effective_values ?? {};
@@ -79,6 +89,7 @@ export function settingsActivation(view, names = Object.keys(view.fields)) {
   return notes;
 }
 
+/** Build the form from field metadata and flag differences between saved and live values. */
 function renderSettings(showSaved) {
   $('fields').replaceChildren();
   for (const [name, field] of Object.entries(settings.fields)) {
@@ -116,11 +127,13 @@ function renderSettings(showSaved) {
     : notes.join(' ') || 'Available live values match saved settings.';
 }
 
+/** Refresh the revision and display either saved values or the current live values. */
 async function loadSettings(showSaved = false) {
   settings = await rpc('params.get');
   renderSettings(showSaved);
 }
 
+/** Validate the form and return only edits against the chosen revision and value set. */
 function edits(live = false) {
   if (!$('coverage').reportValidity()) return null;
   const fields = [...$('fields').querySelectorAll('input:not(:disabled)')];
@@ -131,10 +144,12 @@ function edits(live = false) {
   return {expected_revision: settings.revision, params: Object.fromEntries(updates)};
 }
 
+/** Translate the stored telemetry level into an owner-facing label. */
 function levelLabel(level) {
   return {NONE: 'Off', LOW: 'Low', FULL: 'Full'}[level] || level;
 }
 
+/** Show both the saved preference and the level currently permitted for transmission. */
 async function loadTelemetry() {
   const current = await rpc('telemetry.get');
   $('saved-level').textContent = levelLabel(current.level);
@@ -143,6 +158,7 @@ async function loadTelemetry() {
   if (control) control.checked = true;
 }
 
+/** Discard the preview and disable confirmation until the owner reviews a new one. */
 function clearReview() {
   review = null;
   $('preview').hidden = true;
@@ -153,6 +169,7 @@ function clearReview() {
   $('telemetry-confirm').disabled = true;
 }
 
+/** Fit reported areas, tracks and docks to a common preview scale. */
 function drawMap(report) {
   const canvas = $('preview-map');
   if (!report?.map?.areas?.length) {
@@ -171,9 +188,11 @@ function drawMap(report) {
   const [minX, minY, maxX, maxY] = bounds;
   const ratio = Math.min((canvas.width - 40) / Math.max(maxX - minX, 1),
                          (canvas.height - 40) / Math.max(maxY - minY, 1));
+  /** Convert map coordinates to pixels with the canvas origin at the top left. */
   const mapPoint = ([x, y]) => [20 + (x - minX) * ratio, canvas.height - 20 - (y - minY) * ratio];
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  /** Draw separate paths and close only polygon rings. */
   function stroke(lines, color, close) {
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
@@ -197,6 +216,7 @@ function drawMap(report) {
   canvas.hidden = false;
 }
 
+/** Show the destinations, limits and payload before enabling confirmation. */
 function renderReview() {
   $('preview-level').textContent = levelLabel(review.preview_level) + ' preview';
   $('preview-content').textContent = review.contents || '';

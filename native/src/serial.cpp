@@ -20,6 +20,7 @@
 namespace openmower::v1 {
 using namespace std::chrono_literals;
 namespace {
+/// Map supported baud rates to termios constants or throw if unsupported.
 speed_t speed(unsigned baudrate) {
   switch (baudrate) {
     case 9600: return B9600;
@@ -36,6 +37,7 @@ speed_t speed(unsigned baudrate) {
   }
 }
 
+/// Compute the CCITT CRC of an unencoded payload.
 uint16_t checksum(Bytes bytes) {
   boost::crc_ccitt_type crc;
   crc.process_bytes(bytes.data(), bytes.size());

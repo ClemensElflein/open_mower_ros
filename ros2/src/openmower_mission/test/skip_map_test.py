@@ -26,10 +26,12 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 
 
+#: Rejection code for a saved job whose area cannot be verified.
 UNAVAILABLE = 'JOB_AREA_UNAVAILABLE'
 
 
 def map_data(*ids):
+    """Serialize a fixture map with ordered mowing areas and a dock selection."""
     areas = [dict(id=identifier, properties={'type': 'mow'}, outline=[
         {'x': offset + x, 'y': y} for x, y in ((0, 0), (3, 0), (3, 3), (0, 3))])
         for offset, identifier in enumerate(ids)]
@@ -39,13 +41,17 @@ def map_data(*ids):
 
 
 def checkpoint(path, area):
+    """Write a paused job and return its exact contents for comparison."""
     path.write_text(f'openmower-mission-1\n"restore" "{area}" "original" "slic3r" "1" "plan" "digest" '
                     '"segment" "sample" "" 2 7 0 0 0\n')
     return path.read_text()
 
 
 class Sample(Node):
+    """Control map revisions and action completion while a restored job is pending."""
+
     def __init__(self, domain, context):
+        """Serve replaceable map data and a planner with controllable cancellation."""
         super().__init__('skip_map_fixture', context=context)
         self.domain = domain
         self.state = MissionState()
@@ -67,6 +73,7 @@ class Sample(Node):
                                      cancel_callback=self.cancel, callback_group=self.group)
 
     def get_map(self, _request, reply):
+        """Count map reads and return the selected revision and document."""
         self.reads += 1
         current = self.map
         if current is None:
@@ -77,6 +84,7 @@ class Sample(Node):
         return reply
 
     def plan(self, goal):
+        """Hold the goal so the test can replace the map during cancellation."""
         self.goal_received.set()
         if self.end_goal.wait(timeout=12) and goal.is_cancel_requested:
             goal.canceled()
@@ -85,10 +93,12 @@ class Sample(Node):
         return PlanCoverage.Result()
 
     def cancel(self, _goal):
+        """Signal receipt of cancellation separately from goal completion."""
         self.cancel_received.set()
         return CancelResponse.ACCEPT
 
     def publish_hardware(self):
+        """Keep hardware and localization ready throughout the map checks."""
         hardware = HardwareStatus(session_id='hardware', online=True, emergency_known=True, drive_ready=True, blade_power_available=True,
                                   blade_feedback_valid=True)
         pose = PoseWithCovarianceStamped()
@@ -103,9 +113,11 @@ class Sample(Node):
         self.localization.publish(loc)
 
     def set_state(self, value):
+        """Retain the last mission state received on this domain."""
         self.state = value
 
     def wait(self, predicate, name, timeout=6):
+        """Spin until the check succeeds or report the last mission state."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate():
@@ -114,6 +126,7 @@ class Sample(Node):
         raise AssertionError(f'No {name}. Current state {self.state}')
 
     def send(self, command):
+        """Submit a command and wait for the mission's decision."""
         request = MissionCommand.Request(command=command, request_id=str(uuid.uuid4()))
         reply = self.control.call_async(request)
         self.wait(reply.done, command)
@@ -121,6 +134,7 @@ class Sample(Node):
 
     @contextmanager
     def mission(self, executable, data):
+        """Start a fresh mission and wait for its initial map read."""
         self.state = MissionState()
         current_reads = self.reads
         with subprocess.Popen([executable, '--ros-args', '-p', f'checkpoint_path:={data}',
@@ -139,6 +153,7 @@ class Sample(Node):
 
 
 def unrecognized_map(fixture, executable, directory, tag, response):
+    """Keep the restored checkpoint intact when the map cannot identify its area."""
     fixture.map = response
     path = directory / tag
     original = checkpoint(path, 'west')
@@ -148,6 +163,7 @@ def unrecognized_map(fixture, executable, directory, tag, response):
         assert path.read_text() == original
 
 def stale_map(fixture, executable, directory):
+    """Reject a skip when the saved job no longer matches the map."""
     fixture.map = ('original', map_data('west', 'east'))
     path = directory / 'stale'
     original = checkpoint(path, 'west')
@@ -165,6 +181,7 @@ def stale_map(fixture, executable, directory):
 
 
 def skip_after_recheck(fixture, executable, directory):
+    """Confirm the map again after cancellation before changing saved progress."""
     fixture.map = ('original', map_data('west', 'east'))
     path = directory / 'during-cancel'
     checkpoint(path, 'west')
@@ -185,6 +202,7 @@ def skip_after_recheck(fixture, executable, directory):
 
 
 def known_areas(fixture, executable, directory):
+    """Verify skip destinations when the restored areas are still available."""
     fixture.map = ('original', map_data('west', 'east'))
     path = directory / 'known'
     checkpoint(path, 'west')
@@ -203,6 +221,7 @@ def known_areas(fixture, executable, directory):
 
 @contextmanager
 def isolated_sample(domain):
+    """Scope the fixture and ROS context to one discovery domain."""
     context = Context()
     rclpy.init(context=context, domain_id=domain)
     fixture = Sample(domain, context)
@@ -221,6 +240,7 @@ def isolated_sample(domain):
 
 
 def main():
+    """Run each map and cancellation scenario on a separate ROS domain."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mission')
     configuration = parser.parse_args()

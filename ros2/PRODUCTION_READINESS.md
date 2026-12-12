@@ -1,45 +1,75 @@
-# ROS 2 production qualification plan
+# ROS 2 release qualification
 
-Qualification applies to a combination of mower model, board revision, firmware, ESC, receiver, software revision and configuration. Simulated evidence covers software behavior. The field gates below remain open until measured on the target hardware.
+[Build and test](docs/development.md) · [Hardware setup](docs/installation.md) · [Recorded map tests](test/maps/README.md)
 
-## Implementation and evidence
+> [!IMPORTANT]
+> **Physical qualification remains open.** Simulation checks software behavior.
+> Qualify each combination of mower, board, firmware, motor controllers, receiver, software revision and configuration.
+> Repeat the tests for the release revision.
 
-| Work | Acceptance |
-|---|---|
-| V1 and V2 hardware | Build the V1 bridge independently of ROS. Exercise actual firmware wire formats. Check absolute and local GNSS, capture time, qualified heading, live rover GGA, panel state and area, charging registers, and independently expiring ESC and power readings. Unknown or absent measurements remain unknown. |
-| Mission and navigation | Exercise the guarded command service through the panel, apps and ROS. Compare recording, skips, interruptions, rain, docking, and configured reversible blade behavior. Verify original sample identity and measured blade feedback during recovery. Use the actual footprint and report infeasible saved settings. Run at least one full cutting scenario with outlines. |
-| Configuration and clients | Create a schema 3 installation, check invalid settings and restore a private backup. Verify the saved mission policy, map, checkpoints and history. Exercise the current app, owner settings, guarded recording buttons and existing Home Assistant automations. |
-| Distribution and operations | Build a runnable image locally and on the architecture matrix. Start with an empty, persistent simulation directory. Exercise crash supervision with the normal entry point, observe stopped hardware, and require explicit authorization to move again. Test the installed operator and recording tools outside a source checkout. |
-| Simulation and CI | Use production communications on each simulated wire. Exercise fast serial V1 and xbot V2, Gazebo contact, outline mowing, obstacle clearance, failure handling and restart. Keep actuator observations, MCAP, process logs, resolved configuration and completion assertions. |
+## Field gates
 
-Use the build and runtime checks in the [operator guide](README.md). Stop the outgoing writer, independently inhibit the actuators, verify released serial and xbot claims, and select the intended data volume. Keep the physical stop latch outside all restored data snapshots.
+| Test | Record before release |
+| --- | --- |
+| Target computer | Native ARM64 build and boot on the target Pi and OS. Record image digest, device permissions, idle and mowing memory and CPU use, transform discovery, sensor rates and latency under load. Test power loss, restart and rollback. |
+| Bench with blade physically isolated | Record component IDs, revisions, configuration units, motor direction, blade feedback capability, charge current and voltage limits. Measure independent stop times for stop, lift, bump, communication loss and process death. Verify RTCM delivery at the receiver. |
+| Physical controls | Verify the panel, target phones, manual controls and any perimeter receiver against the same mission transitions. Record board, driver and app versions. |
+| Controlled lawn | Measure position, heading and tracking errors. Check loss and reacquisition of the fix. Measure cut coverage, overlap, obstacle and boundary clearance, and stopping distance. Repeat dock approaches. Verify contact and charging. Keep the limits with the model profile. |
+| Optional telemetry | Confirm independent operators, access logs, retention and opt-out on the [deployed service](src/openmower_diagnostics/TELEMETRY.md). The mower can operate at `NONE`. A transformed FULL map can identify a garden. |
 
-## Runtime choices
+During a change of installation, stop the old writer and independently disable actuators.
+Verify release of serial devices and xbot claims. Select the intended data volume.
+Keep the physical emergency latch outside restored snapshots.
 
-- The V1 bridge is a standalone C++ xbot service provider. Its ROS 2 client and the physical V2 client share the hardware API. V1 RELPOSNED support is retired. A V1 blade ESC without usable measured RPM supports the explicit blade-off test.
-- The V2 wire fixtures exercise the released unified mower firmware tags `v1.4.0`, `v1.4.1`, `v1.4.2`, `v1.4.3` and `v1.5.0`, alongside the pinned newer service definitions. Configure the board variant for Yard Force releases. An older smart BMS can repeat retained readings, so a v1.4.x mower requires current board power evidence. The blade-less xBot is outside the mower motion qualification. [Firmware compatibility and commissioning](src/mower_comms/README.md)
-- Both UBX and NMEA use the firmware’s current position and reported quality, including for live NTRIP GGA. Exercise loss, unchanged stationary coordinates and reacquisition on the selected receiver. Older V2 NMEA firmware can repeat a cached fix. The upstream report tracks that physical qualification dependency. [V2 firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96)
-- The xbot estimator remains the positioning authority. CI measures the reference and the `robot_localization` candidate on the same input. A change of default requires representative field data.
-- Slic3r remains the default pivot-capable coverage provider. It splits sharp corners at their actual coordinates so the mower can stop the blade and align there. The plan version changes. An older stored Slic3r job needs operator review and an explicit area restart. Original map geometry remains available for preview. Community planners can use the typed `PlanCoverage` action. Fields2Cover currently supports straight swaths. [Planner and controller interfaces](src/openmower_navigation/README.md)
-- YASMIN drives the mission chart. The hardware panel, MQTT clients and mower logic use one guarded command API. A process restart restores confirmed progress and requires a separate valid motion command. The first stored dock remains the default until an operator changes it. External perimeter drivers retain their documented interface. [Mission statechart and extension guide](src/openmower_mission/README.md)
-- MQTT remains the deployed app and Home Assistant transport. State, observations and commands use typed ROS 2 interfaces internally. CI exercises the pinned editable clients and an actual Home Assistant installation with an existing entity registry and automation. Local recording and the owner broker operate independently of optional project telemetry. [Gateway contracts](src/openmower_gateway/README.md)
+## Read the test results
 
-## Reading the local qualification result
+[`test-workspace BUILD_DIRECTORY all`](tools/test-workspace) builds the V1 bridge and ROS packages, then runs tests with the installed executables.
+CI separates the build and test stages for network isolation.
+The [workflow](../.github/workflows/ros2-simulation.yaml) also tests the packaged image and clients.
+Release tags, manual runs and failures retain full qualification artifacts for 30 days.
 
-The normal test entry point is `ros2/tools/test-workspace BUILD_DIRECTORY all`. It builds the standalone bridge and ROS packages, runs package tests, then launches each scenario using the installed executables. The release workflow also boots the packaged image and tests editable client sources against a captured broker exchange. Release and manually requested CI runs retain qualification artifacts for 30 days.
+| Under `artifacts/` | Evidence to inspect |
+| --- | --- |
+| `results/` | Source revision, standalone bridge JUnit results, saved-map checks and colcon summary. |
+| `mission/` | Bounded MCAP, logs, configuration, map, checkpoint, blade travel, clearance and measured stop time. Verify stop before restart, matching job, plan, segment and sample, then explicit resume. |
+| `mission-outlines/`, `mission-fill/` | [Compare swept paths with the original geometry](docs/development.md#inspect-the-driven-paths-and-mowing-coverage). Check every segment and the fixed five-pass target. |
+| `real-maps/`, `gazebo-maps/`, `lawn-tests/` | Verify each start separately. Four passes alone cannot establish dock clearance. Inspect `drive_error` in `measured-clearance.json` after a failure. |
+| `wire-telemetry/`, `v1-nmea/`, `v1-heading/` | Check serial checksum, coordinates, UTC, quality, loopback NTRIP, fix loss, silence, stationary reacquisition and heading. |
+| `operator-recording/`, `localization/` | Check snapshots, isolated replay and clocks. Compare the xbot reference estimator with `robot_localization` on identical inputs. A default change requires field data. |
 
-- `artifacts/results` records the source revision, standalone bridge JUnit results and colcon summary.
-- Each `artifacts/mission` run contains a bounded MCAP, process logs, map, checkpoint, and `measured-clearance.json`. The latter reports blade travel, chassis clearance, and the measured stop after mission process loss. The energized cases kill the mission during a confirmed cut on V1 with Gazebo and V2 with the fast plant, before any pause. Both require stop before supervisor respawn, recovery of the saved job, plan, segment and sample, and a separate resume command.
-- `artifacts/mission-outlines` exercises both the outside of a notched lawn and the inside obstacle. The oracle checks the swept footprint against the original geometry and requires a verified cut event for every planned cutting segment.
-- `artifacts/mission-fill` records five adjacent cutting passes. At least 95% of a fixed 0.825 m² interior must fall within the swath confirmed by chassis motion and blade RPM. Every mission directory contains the plan, driven path and coverage measurements in `mowing-path.png` and `mowing-coverage.json`. GitHub Actions also publishes these small reports on pull requests. [Viewing the simulator and reports](README.md#inspect-the-driven-paths-and-mowing-coverage)
-- `artifacts/wire-telemetry` includes standalone GNSS, real NTRIP exchange on loopback, RTK acquisition, no-fix, silence and stationary reacquisition. `artifacts/operator-recording` covers snapshots, clock-correct playback and observation isolation.
-- The four firmware/backend recovery missions select NMEA on the fast plant and UBX in Gazebo. The outline and five-pass fill missions both use UBX on the V2 fast plant. Each run counts qualified fixes and records whether the receiver supplied directional evidence. V1 serial NMEA gets a separate raw checksum, coordinate, UTC and quality test in `artifacts/v1-nmea`.
+### Release checks
 
-## Earlier qualification runs on 11 December 2026
+- **Firmware.** Test the [released V2 interfaces](src/mower_comms/README.md#v2-compatibility) and [standalone V1 bridge](../native/README.md).
+  Verify panel state, selected area, charging registers, absolute and local positions, timestamps and independent expiry of motor and power readings.
+  Test UBX and NMEA with live GGA. Check [V2 issue 96](https://github.com/xtech/fw-openmower-v2/issues/96) on the installed firmware.
+  V1 RELPOSNED support is retired. A blade controller without measured RPM permits only blade-off tests.
+- **Mission.** Exercise panel, app and ROS commands, recording, skips, interruptions, rain, docking and configured blade reversal.
+  Check footprint clearance and infeasible settings. A changed Slic3r plan version after corner splitting requires review and an explicit area restart.
+  Keep the original geometry for preview.
+- **Installation and clients.** Check schema 3 settings, invalid input and private backup restore.
+  Verify map, policy, checkpoints, history, owner settings, recording buttons and [Home Assistant automations](src/openmower_gateway/README.md#local-client-acceptance).
+- **Distribution.** Start each architecture image with an empty persistent simulation volume.
+  Test supervision, standstill, explicit restart authorization, diagnostics and recording outside the source checkout.
 
-These results describe the source revisions listed below. A release must qualify its own revision.
+## Historical measurements
 
-On x86_64, source `7d481f708aa26e5c92aaaa89a8592951b5462a03` passed the complete `test-workspace all` run on isolated loopback with ROS 2 Lyrical, Gazebo Jetty and Fields2Cover enabled. Colcon reported 215 tests across 14 packages, zero errors, zero failures and one skip. The skipped case ran separately against the released Home Assistant integration. The standalone V1 bridge passed both native tests on a ROS-free host and in the ROS build image.
+These x86_64 results apply only to the listed runs.
+They provide comparison data for a new qualification.
+
+### 11 December 2026
+
+| Revision | Result |
+| --- | --- |
+| `7d481f708aa26e5c92aaaa89a8592951b5462a03` | Lyrical, Jetty and Fields2Cover. Colcon reported 215 tests across 14 packages. Both native tests passed on a ROS-free host and in the image. Six outline segments, 17.57 m blade travel, 0.172 m minimum obstacle clearance. |
+| `af5a050` | 239 tests. Six complete missions returned to charge. Five-pass fill covered 1.453 of 5.33 m², 96.1% of the planned swath and all 0.825 m² of the fixed target. Outline coverage reached 99.3% with 0.174 m clearance. |
+| `a374438` | 269 tests, 16 saved-map checks and two native tests. Six missions returned to charge. Fill reached 96.06% of the plan and all of the fixed target. Six outline segments with 0.173 m clearance. App, owner console, image and Gazebo GUI checks passed. |
+
+Each colcon run had zero errors and failures. The skipped Home Assistant case passed separately.
+Home Assistant 2026.11.3 retained entity identities and automation with HACS 0.6.3.
+At `7d481f708a`, Chrome verified settings and consent changes.
+The unprivileged amd64 image started with zero motion permits and retained the map.
+
+**Mission process loss at `7d481f708a`**
 
 | Firmware | Plant | GNSS | Mission process killed | Blade at kill (RPM) | Time to measured standstill (s) | Restored path sample |
 |---|---|---|---|---:|---:|---:|
@@ -48,49 +78,37 @@ On x86_64, source `7d481f708aa26e5c92aaaa89a8592951b5462a03` passed the complete
 | V2 | Fast plant | NMEA | During a verified cut | 3250 | 0.801 | 6 |
 | V2 | Gazebo Jetty | UBX | After a verified pause | 0 | 0.100 | 2 |
 
-Each run restored the job, plan, segment and last confirmed sample. After an explicit Resume, each mower verified its cut and returned to measured dock contact and charging. The separate outline run verified all six cutting segments around the lawn and its raised bed. The simulated blade travelled 17.57 m. Minimum clearance between the moving chassis and the obstacle was 0.172 m.
+Each run restored the saved job and confirmed sample.
+After `Resume`, the mower verified its cut, dock contact and charging.
+NMEA tests require new displacement-based heading and a matching RTK fix after resume and before dock contact.
+The longer test lawn permits the necessary heading baseline.
+UBX tests check the receiver's directional data.
 
-The modern app passed its schema and generated RPC checks. Home Assistant 2026.11.3 retained its entity identities and existing automation with the official OpenMower HACS 0.6.3 release. In Chrome, the owner console applied, saved and restored settings. It also displayed the sharing previews and handled consent downgrade and revocation. The packaged amd64 image `openmower-mower:7d481f708a` started unprivileged with zero motion permits and retained the simulation map across container runs.
+### Timing observations to repeat
 
-Regression tests cover charging ending while the stationary mower still touches the dock, a stale rotation estimate while parked, delayed or missing action results, and a fresh permit arriving during the hardware status poll. The mission queries the original goal ID. When its result remains unavailable, the mission retains confirmed mowing progress and requires an explicit Resume. In a separate startup under load, the Nav2 costmap waited for its map transform. All 822 recorded actuator commands inhibited the drive and blade. Include transform discovery and worst-case sensor-to-estimator delay in the Pi timing measurements.
+| Observation | Follow-up |
+| --- | --- |
+| A slow transform delayed Nav2 startup. All 822 commands disabled drive and blade. | Measure transform discovery and worst-case sensor latency on the Pi. |
+| A checkpoint write blocked callbacks for 1.74 s after blade rest. | Regression tests inject delayed and failed writes. Verify feedback during the write and fresh rest after it. |
+| A concurrent V2 run lost an undock acknowledgement. The server reported an unknown ID. All 2600 permits inhibited motion. | Cause unresolved. Test action delivery under load. Require terminal status for the saved ID, including ambiguous cancellation. See [recovery](src/openmower_mission/README.md#stopped-server-recovery). |
+| At `2ef14dc`, V1 stayed parked for 14.5 s after five Nav2 nodes became active. All 447 commands inhibited motion. Four later starts received readiness within 40 ms. | The original trace lacked service replies. Inspect [readiness observations](src/openmower_diagnostics/README.md#check-a-fault). A separate initial pause lacked a rejection reason. The fixture now captures the receipt and passed five action-result scenarios. |
+| One V1 receiver test got fewer than 317 RTCM bytes within 500 ms. Three reruns received both chunks on time. | Cause unresolved. Check byte count and prefix at the receiver. |
 
-The qualification workstation keeps the JSON measurements, MCAP files and logs in `.ros2-work/production/qualification-7d481f708a/artifacts`. The client and browser records are in `.ros2-work/production/clients/7d481f708a`. CI produces corresponding scenario evidence under the selected build directory. [Test entry point](tools/test-workspace) · [CI workflow](../.github/workflows/ros2-simulation.yaml)
+Other regressions include charging loss with continued contact, stale rotation while parked, delayed action results and a permit during hardware polling.
 
-### Driven-path qualification
+### 12 December 2026
 
-Source `af5a050` passed the serial CI test entry point on x86_64. All six mowing missions generated complete path reports and returned to measured charging. The five-pass fill swept 1.453 m² of a 5.33 m² test lawn, reached 96.1% of its planned swath and covered the full 0.825 m² marked interior. The outline mission verified six cutting segments, reached 99.3% of its planned swath and measured a minimum chassis-to-obstacle clearance of 0.174 m. Colcon reported 239 tests with zero errors, zero failures and one Home Assistant skip. That test passed in its separate Home Assistant installation. [How to read the plots](README.md#inspect-the-driven-paths-and-mowing-coverage)
+A fresh locked Pixi build covered all 14 packages.
+Bridge, NMEA recovery, released V2, estimator, mission, panel, gamepad, MQTT and recording tests passed across the initial run and serial retries.
+The app decoded broker samples and sent joystick packets. The restart test used HACS 0.6.3.
 
-An earlier trace showed a 1.74-second checkpoint write blocking mission callbacks after the hardware confirmed blade rest. The mission now processes feedback during that write and waits for durable completion and fresh rest confirmation before releasing motion. Regression tests inject both delayed storage and a failed write.
+The [starter garden](test/maps/starter-garden/map.json) loaded six lawns, four access areas, eight obstacles and one dock without raster warnings.
+At the station the chassis extended 0.093 m² outside the drive area in the fast model and 0.148 m² in Gazebo.
+Only the direct blade-off dock legs allow this [boundary crossing](docs/starter-garden-clearance.png).
 
-In an additional four-group concurrent run, one V2 mower stayed docked after its undock action was never acknowledged. All 2,600 recorded drive and blade permits were inhibited. The server reported the goal ID as unknown, and the mission retained the job pending confirmation. The trace did not establish why the request was lost. Include this case when measuring action discovery and delivery under load on the target computer.
-
-### Mission and wire checks
-
-The x86_64 build of `a374438` passed 16 saved-map checks and both standalone V1 tests in the ROS build image. Colcon reported 269 tests across 14 packages with zero errors, zero failures and one Home Assistant skip. That test passed in the separate Home Assistant installation. The editable app contracts, owner console and packaged amd64 mower also passed their checks. The packaged Gazebo GUI displayed the 3D yard and reported advancing chassis odometry.
-
-All six complete mowing scenarios reached measured dock contact and charging. V1 and V2 each resumed a saved job on both the fast plant with NMEA and Gazebo with UBX. In the five-pass fill scenario, the measured swath reached 96.06% of the planned swath and covered the full 0.825 m² fixed interior. The outline scenario verified all six segments and measured 0.173 m of chassis clearance from the obstacle. [Run the suite and view its plots](README.md#inspect-the-driven-paths-and-mowing-coverage)
-
-A V1 fast run at `2ef14dc` stayed parked for 14.5 seconds after Nav2 reported all five managed nodes active. All 447 actuator commands inhibited drive and blade. The recording lacks the mission's readiness service replies. Three stationary cold starts and a later V1 mowing run obtained readiness within 40 ms of activation. The mission now reports its own discovery, timeout and reply observations in the operator tools. [Checking navigation readiness](README.md#run-the-simulator)
-
-The action recovery regression also reproduced a ROS cancellation ambiguity. A repeated cancel request returned the same code for a goal that was still stopping and one that had stopped. Recovery now keeps the saved goal and inhibits motion until it observes terminal status for that exact goal. The regression holds the server in its stopping state, checks the durable goal and inhibited commands, then releases the server and verifies cleanup after its terminal status. [Mission action recovery](src/openmower_mission/README.md#stopped-server-recovery)
-
-One additional run paused during its initial `StartMowing` request, before any navigation action started. The fixture did not retain the rejection reason. It now includes the rejected service receipt in the failure output. The integrated binary passed all five action-result scenarios with that assertion.
-
-In a separate ROS-free host test of the V1 bridge, the emulated receiver saw fewer than 317 RTCM bytes within 500 ms. Three consecutive runs of the same binaries received both chunks intact and in order within the original deadline. The first run did not capture where the missing bytes were delayed or lost. The test now reports the received byte count and whether those bytes match the expected prefix. Include RTCM delivery at the receiver in the V1 bench qualification. [Standalone bridge wire tests](../native/README.md)
-
-## Local ROS 2 checks on 12 December 2026
-
-A fresh x86_64 build of all 14 OpenMower packages used the locked Pixi environment. The standalone V1 bridge, V1 NMEA recovery, released V2 wire fixtures, estimator replays, mission commands, panel layouts, gamepad, MQTT and recording checks passed. The mission tests passed across the initial run and serial retries. The current app decoded the broker samples and its browser joystick produced the expected packets. The Home Assistant restart test exercised HACS 0.6.3.
-
-The runs below use the schema 3 simulation profile and the [pinned garden](test/maps/starter-garden/map.json). They verify selected passes and measured standstill. A full-property job and physical commissioning remain separate tests.
-
-### Saved garden map
-
-The recorded starter garden contains six mowing areas, four access areas, eight obstacles and one dock. The fixture follows the recorded perimeter at four crossings in *Zur Liegewiese* and *Zum Plateau*. All 18 areas load without raster warnings. At the station the fast chassis extends 0.093 m² outside the mapped drive area and the Gazebo chassis extends 0.148 m² outside. This is allowed during direct, blade-off docking and undocking. The direct controller uses local odometry and ignores mapped obstacles. The physical suitability of each installation still requires field verification. [Dock and access detail](docs/starter-garden-clearance.png)
-
-The stock Slic3r planner produced 215 cutting segments across the six areas. Their combined planned swath covers 70.19 m² of the 149.58 m² mapped mowing surface, counting overlaps once. With the stock clearance and 0.22 m deck, approximately 70.38 m² lies within geometric blade reach. The mowing inset includes the farthest chassis corner and a 13 cm tracking allowance. It measures 50.2 cm on the fast model and 60.9 cm from the rear axle in Gazebo. Nav2 uses the configured footprint and costmap for ordinary transit, including the trip to the dock approach point. [Map, qualification commands and artifacts](test/maps/README.md)
-
-Both dock-start V2 runs drove from the recorded station through the access area to *Liegefläche* and returned to confirmed charging. The test pauses the job after the selected passes and leaves the rest of the property unfinished. The gap below measures the closest approach of the swept chassis to the drive boundary during map-based travel.
+Slic3r planned 215 cut segments. The swath covered 70.19 of 149.58 m², counting overlaps once.
+The 0.22 m deck could reach about 70.38 m².
+The mowing inset included 13 cm for tracking error, giving 50.2 cm on the fast model and 60.9 cm in Gazebo.
 
 | Start | Backend | Verified passes | Measured overlap with those passes | Minimum gap |
 |---|---|---:|---:|---:|
@@ -99,16 +117,7 @@ Both dock-start V2 runs drove from the recorded station through the access area 
 | Lawn | [Gazebo](docs/starter-garden-gazebo.png) | 4 | 1.072 of 1.122 m² (95.6%) | 22.2 cm |
 | Lawn | [Fast](docs/starter-garden-drive.png) | 3 | 1.162 of 1.209 m² (96.1%) | 22.3 cm |
 
-The separate lawn tests start on *Liegefläche* from the first physics frame and stop there. The fast model verifies three of its five fill passes. Gazebo verifies all four on that lawn. CI requires the dock runs independently.
-
-## Field gates
-
-| Gate | Evidence to record |
-|---|---|
-| Target computer | Native ARM64 build and boot on the supported Pi/OS, loaded image digest, device permissions, idle and mowing RAM/CPU, transform discovery, sensor rates and end-to-end timing under load, power-loss restart, and operator rollback rehearsal. |
-| Inhibited bench | Board/ESC/receiver identifiers and revisions, matching configured units, electrical direction, blade feedback capability, charge current and voltage limits. Record independent stop timing for stop/lift/bump, loss of board communications, and process death with a physically isolated blade. |
-| Controls on the mower | Verify the physical panel, target phones, manual controls and any deployed perimeter receiver against the same guarded state transitions. Record the board, driver and app versions used. |
-| Controlled lawn | Repeat the measured course on the calibrated mower. Record XY/yaw errors, reacquisition, cut/overlap, obstacle and boundary clearance, cross-track error, stopping distance and dock contact/charging for repeated approaches. Preserve the measured limits with the model profile. |
-| Optional telemetry service | Verify relay and aggregator operator independence, retention, access logging and opt-out against the actual deployment before enabling uploads. The mower remains usable at `NONE`. Removing a GPS datum preserves recognizable garden shapes in `FULL`. |
-
-The local qualification host is x86_64. The operator selected simulation for this run. Physical mower, field recording, Pi runtime and live telemetry service gates remain open.
+The gap measures chassis clearance during mapped travel.
+Both recorded V2 dock starts reached *Liegefläche* and returned to charge.
+Lawn starts stopped on the lawn. These runs verified selected passes only.
+Full-property mowing, physical commissioning, Pi runtime, field recordings and live telemetry remain open.

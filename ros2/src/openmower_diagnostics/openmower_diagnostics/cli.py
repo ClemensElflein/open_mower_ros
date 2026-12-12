@@ -14,6 +14,7 @@ from .privacy import LEVELS, Privacy
 
 
 def render(status, detailed):
+    """Print readiness and the first fault, or all observations in detailed mode."""
     print(f"Mower state: {status['state']}")
     if status['mainboard_ready']:
         print('Mainboard ready')
@@ -40,6 +41,7 @@ def render(status, detailed):
 
 
 def write_private(path, blob):
+    """Create a new owner-only export and sync it before returning."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as stream:
         stream.write(blob)
@@ -48,6 +50,7 @@ def write_private(path, blob):
 
 
 def main(args=None):
+    """Run a local inspection, support export or telemetry command and return its exit code."""
     parser = argparse.ArgumentParser(description='Inspect OpenMower or control project telemetry locally')
     parser.add_argument('--config', type=Path, default=os.environ.get('OPENMOWER_CONFIG', '/config/mower_params.yaml'))
     parser.add_argument('--data-dir', type=Path, default=os.environ.get('OPENMOWER_DATA_DIR', '/data'))

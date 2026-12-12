@@ -14,17 +14,20 @@ namespace openmower::v1 {
 namespace {
 using Values = std::map<std::string, std::string>;
 
+/// Strip spaces, tabs and carriage returns around a configuration field.
 std::string trim(std::string_view value) {
   const auto first = value.find_first_not_of(" \t\r");
   if (first == std::string_view::npos) return {};
   return std::string(value.substr(first, value.find_last_not_of(" \t\r") - first + 1));
 }
 
+/// Consume a key so that unrecognized entries remain visible after parsing.
 std::string take(Values& values, const std::string& key, std::string fallback = {}) {
   const auto node = values.extract(key);
   return node.empty() ? fallback : node.mapped();
 }
 
+/// Parse a finite number within inclusive limits. A nonfinite fallback marks a required value.
 double number(Values& values, const std::string& key, double fallback, double min, double max) {
   const auto value = take(values, key);
   if (value.empty() && std::isfinite(fallback)) return fallback;
@@ -38,12 +41,14 @@ double number(Values& values, const std::string& key, double fallback, double mi
   return result;
 }
 
+/// Read a bounded unsigned setting and reject fractional values.
 unsigned integer(Values& values, const std::string& key, double fallback, unsigned min, unsigned max) {
   const double result = number(values, key, fallback, min, max);
   if (result != std::trunc(result)) throw std::runtime_error("expected integer " + key);
   return static_cast<unsigned>(result);
 }
 
+/// Consume a boolean written as lowercase true or false.
 bool flag(Values& values, const std::string& key, bool fallback = false) {
   const auto value = take(values, key, fallback ? "true" : "false");
   if (value == "true") return true;
@@ -51,6 +56,7 @@ bool flag(Values& values, const std::string& key, bool fallback = false) {
   throw std::runtime_error("expected true or false for " + key);
 }
 
+/// Read one controller's port, polarity and model-specific calibration limits.
 EscConfig esc(Values& values, const std::string& name, bool reversed = false) {
   EscConfig out;
   out.port = take(values, name + ".port");

@@ -20,25 +20,33 @@ from .authority import Authority
 from .profiles import PROFILES
 
 
+#: Seconds before an input sample is stale or a silent controller loses authority.
 INPUT_TIMEOUT = 0.18
+#: Maximum age in seconds of mission and hardware observations used to enable control.
 STATE_TIMEOUT = 0.6
+#: Keep only the newest best-effort velocity, joystick or hardware sample.
 SENSOR = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+#: Receive the latest reliable mission state even when subscribing after publication.
 MISSION_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
+#: Mission transitions that require fresh neutral input within the same session.
 REARM_REASONS = frozenset({'RECORDING_STARTED', 'DOCK_RECORDING_SAVED', 'OPERATOR_PAUSE'})
 
 
 def stamp_of(message):
+    """Convert a ROS header timestamp to integer nanoseconds."""
     stamp = message.header.stamp
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 def publisher_identity(metadata):
+    """Distinguish publishers by middleware and global ID, rejecting missing or zero IDs."""
     gid = metadata['publisher_gid']
     return (gid['implementation_identifier'], gid['data']) if gid and any(gid['data']) else None
 
 
 def device_identity(path):
+    """Identify the current joystick device instance or return None if unavailable."""
     try:
         info = path.stat()
     except OSError:
@@ -49,7 +57,10 @@ def device_identity(path):
 
 
 class Teleop(Node):
+    """Select manual drive and gamepad commands while the mission is recording."""
+
     def __init__(self):
+        """Configure speed limits, input subscriptions and a steady-clock expiry timer."""
         super().__init__('openmower_teleop')
         profile = self.declare_parameter('gamepad_profile', '').value
         device = self.declare_parameter('gamepad_device', '/dev/input/js0').value
@@ -82,9 +93,11 @@ class Teleop(Node):
         self.create_timer(0.02, self.refresh, clock=self.timer_clock)
 
     def mark_released(self):
+        """Mark the ROS timestamp that subsequent arming samples must exceed."""
         self.rearmed_after = self.ros_time
 
     def refresh(self):
+        """Recheck sessions and device identity, expire pending work and return steady time."""
         now = time.monotonic()
         current_stamp = self.get_clock().now().nanoseconds
         if current_stamp < self.ros_time:
@@ -115,9 +128,11 @@ class Teleop(Node):
         return now
 
     def fresh(self, stamp, timeout):
+        """Check a ROS timestamp against a timeout in seconds with 30 ms of clock skew."""
         return stamp > 0 and -0.03 <= (self.ros_time - stamp) / 1e9 <= timeout
 
     def observed(self, previous, now):
+        """Return a state sample only while both source and receipt times remain fresh."""
         if previous is None:
             return None
         message, received = previous
@@ -126,6 +141,7 @@ class Teleop(Node):
         return None
 
     def remember(self, previous, message):
+        """Retain the latest fresh state per session with its monotonic arrival time."""
         now = self.refresh()
         old = self.observed(previous, now)
         if old is not None and message.session_id == old.session_id and stamp_of(message) <= stamp_of(old):
@@ -135,6 +151,7 @@ class Teleop(Node):
         return message, now
 
     def receive_mission(self, message):
+        """Apply mission updates and require neutral input after rearming transitions."""
         before = self.mission
         self.mission = self.remember(before, message)
         if (self.mission is not before and before is not None and message.revision != before[0].revision and
@@ -143,10 +160,12 @@ class Teleop(Node):
         self.refresh()
 
     def receive_hardware(self, message):
+        """Reevaluate manual authority when hardware readiness or session state changes."""
         self.hardware = self.remember(self.hardware, message)
         self.refresh()
 
     def receive_remote(self, message, metadata):
+        """Admit fresh planar commands within speed limits or revoke the offending input."""
         now = self.refresh()
         identity = publisher_identity(metadata)
         if identity is None:
@@ -163,6 +182,7 @@ class Teleop(Node):
             self.authority.remote(identity, stamp, now, twist.linear.x, twist.angular.z)
 
     def receive_joy(self, message, metadata):
+        """Decode fresh joystick input tied to both a physical device and a publisher."""
         now = self.refresh()
         publisher = publisher_identity(metadata)
         if self.device is None or publisher is None:
@@ -185,10 +205,12 @@ class Teleop(Node):
         self.authority.joy(identity, stamp, now, packet, self.publish_gamepad)
 
     def publish_gamepad(self, linear, angular):
+        """Scale both velocities together to respect limits while preserving curvature."""
         ratio = max(1.0, abs(linear) / self.max_drive, abs(angular) / self.max_turn)
         self.publish(linear / ratio, angular / ratio)
 
     def publish(self, linear, angular):
+        """Send forward speed in m/s and yaw rate in rad/s in the base_link frame."""
         message = TwistStamped()
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = 'base_link'
@@ -197,6 +219,7 @@ class Teleop(Node):
         self.output.publish(message)
 
     def send_command(self, command, argument):
+        """Submit one allowed gamepad command against the observed mission revision."""
         mission = self.observed(self.mission, time.monotonic())
         if (mission is None or command not in mission.allowed_commands or self.pending is not None or
                 not self.control.service_is_ready()):
@@ -207,6 +230,7 @@ class Teleop(Node):
         self.pending = future, time.monotonic() + 1.0
 
         def completed(result):
+            """Clear the matching request and log any mission rejection."""
             if self.pending is None or result is not self.pending[0]:
                 return
             self.pending = None
@@ -218,6 +242,7 @@ class Teleop(Node):
 
 
 def main():
+    """Run teleoperation and release active authority on orderly shutdown."""
     rclpy.init()
     node = Teleop()
     try:

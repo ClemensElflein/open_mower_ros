@@ -1,6 +1,7 @@
 # USB gamepads and manual input
 
-Select the Linux joystick and the matching profile in the installation's `mower_params.yaml`.
+In [`mower_params.yaml`](../../docs/installation.md), set the Linux joystick and profile.
+The default installation and simulation leave the USB driver off.
 
 ```yaml
 hardware:
@@ -10,18 +11,37 @@ hardware:
     device: /dev/input/by-id/usb-YOUR_CONTROLLER-joystick
 ```
 
-Supported profiles are `xbox360`, `ps3`, `shield`, `steam_stick`, `steam_touch`, and `switch_pro`. Set `enabled: false` to leave the USB driver stopped. With no gamepad setting, fresh installations and the simulator leave it stopped.
+[Profiles](openmower_teleop/profiles.py) include `xbox360`, `ps3`, `shield`, `steam_stick`, `steam_touch` and `switch_pro`.
+Set `enabled: false` to stop using USB input.
+Bringup uses `joy_linux` to keep Linux axis and button indices.
+Give the container access to the selected device. After reconnecting a controller, you may need to restart a container with a single `--device` binding.
 
-The bringup uses ROS 2 `joy_linux` to preserve the deployed Linux axis and button indices. When running in a container, grant the process access to the selected joystick device. A fixed per-controller `/dev/input/by-id` path follows the intended controller on the host. A single `--device` binding may need the container restarted when the device is unplugged and recreated.
+## Drive and record
 
-## Drive and recording
+1. Enter [Recording](../openmower_mission/README.md#recording-areas-and-docks) from the panel or app.
+2. Release the buttons and centre the axes.
+3. Hold the drive button with the axes centred. Then move the stick.
 
-Enter Recording using the panel or app. Release the gamepad buttons and center the drive axes. Press the profile's deadman with the axes centered, then deflect to drive. Xbox 360 uses A for normal speed and LB for turbo. Both remain subject to the calibrated mission limits. The gamepad has no command to enable the blade.
+| Xbox 360 control | Action |
+| --- | --- |
+| A or LB | Hold for normal speed or turbo. Both obey the mission limits. |
+| B | Start or stop a polygon. Start again after the outline to add a hole. |
+| RB | Collect one point in manual mode. |
+| LB + RB | Change between manual and automatic collection. |
+| X | Press once at the approach and again at the charging pose. The second press saves the dock and opens a new draft. |
+| Y + D-pad up | Save a navigation area. |
+| Y + D-pad down | Save a mowing area. |
 
-On Xbox 360, B toggles polygon collection, X samples the dock approach and charging positions on consecutive presses, Y and D-pad up save a navigation area, and Y and D-pad down save a mowing area. Press RB to collect a point during manual collection. Hold LB and press RB to toggle automatic collection. After stopping an outline, toggling collection again begins another polygon for a hole. Finishing a dock saves it and returns to a fresh recording draft. Leave the stick and deadman released while recording button combinations if the controller motion should remain stopped.
-
-The selector accepts one physical or remote source at a time. Release or expiration stops the active source, and the next source needs its own fresh neutral observation. A held input cannot resume after restart, disconnect, or a handoff. The recorder sends button edges to `mission/command` with the current mission revision. The mission and hardware guards still determine whether the mower may move.
+Keep the stick centred during recording commands. The gamepad cannot start the blade.
+The recorder sends button changes to `/mission/command` with the current mission revision.
 
 ## Remote and ROS clients
 
-`cmd_vel_manual` accepts stamped planar twists in `base_link`, using metres per second and radians per second within the mission limits. Send a newly stamped zero twist before requesting motion, maintain a fresh stream while driving, and send zero on release. This is the existing gateway and standalone mission input. In managed bringup the selector publishes to `teleop/selected_cmd_vel`, which is remapped into the mission's guarded manual subscriber. External clients continue publishing to `cmd_vel_manual`.
+Publish `geometry_msgs/msg/TwistStamped` on `/cmd_vel_manual` in `base_link`.
+Use planar velocities in m/s and rad/s within mission limits.
+Send a new zero command first, maintain a fresh stream while driving and send zero on release.
+
+The selector accepts one physical or remote source at a time.
+Release or expiry stops that source. Each new source needs a fresh neutral input, including after restart or disconnect.
+Bringup routes `/teleop/selected_cmd_vel` to the mission. Standalone mission clients use `/cmd_vel_manual` directly.
+The mission and hardware checks apply to both paths.

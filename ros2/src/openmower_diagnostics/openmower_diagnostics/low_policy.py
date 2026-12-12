@@ -9,23 +9,33 @@ import stat
 
 from .local import parse_json
 
+#: Root-managed enrollment policy for LOW telemetry.
 LOW_DEPLOYMENT = Path('/etc/openmower/telemetry-low-deployment.json')
+#: Installed helper that encodes individual contributions as DAP reports.
 LOW_CODEC = Path('/usr/local/bin/openmower-low-telemetry')
+#: Duration in seconds of each aligned aggregation interval.
 WINDOW = 86400
+#: Minimum aggregate batch size required by the enrollment policy.
 MIN_BATCH = 100
+#: Minimum cell count required by the enrollment policy.
 MIN_CELL = 20
+#: Upper size bound in bytes for a single encoded DAP report.
 MAX_DAP_BYTES = 4096
+#: Upload attempt budget for each queued contribution.
 MAX_ATTEMPTS = 3
+#: Binary metric labels ordered by the bin index passed to the encoder.
 CATEGORIES = {
     'hardware_feedback': ('available', 'feedback_fault'),
     'esc_heat': ('normal', 'hot'),
     'gnss_position': ('unqualified', 'qualified'),
 }
+#: Hardware observations that select the feedback fault category.
 FAULT_CODES = frozenset({'V1_MAINBOARD_STALE', 'V1_MAINBOARD_PORT', 'XBOT_PEER_UNAVAILABLE',
                          'HARDWARE_STATUS_STALE', 'HARDWARE_DRIVE_FEEDBACK'})
 
 
 def root_deployment(path):
+    """Check file ownership, permissions and size and return policy data and its digest."""
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     with os.fdopen(os.open(path, flags), 'rb') as stream:
         metadata = os.fstat(stream.fileno())
@@ -38,6 +48,7 @@ def root_deployment(path):
 
 
 def hpke_key(config):
+    """Validate the supported DAP HPKE configuration and extract its public key bytes."""
     if not isinstance(config, str) or re.fullmatch(r'[a-fA-F0-9]{82}', config) is None:
         raise ValueError('Invalid DAP HPKE key')
     data = bytes.fromhex(config)
@@ -48,6 +59,7 @@ def hpke_key(config):
 
 
 def task_id(value):
+    """Decode a canonically encoded, unpadded base64url DAP task identifier."""
     if not isinstance(value, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', value) is None:
         raise ValueError('Invalid DAP task ID')
     decoded = base64.urlsafe_b64decode(value + '=')
@@ -57,6 +69,7 @@ def task_id(value):
 
 
 def low_deployment(https_address, path=LOW_DEPLOYMENT):
+    """Return the checked deployment and revision, or an empty mapping to disable LOW."""
     try:
         value, revision = root_deployment(path)
         fields = {'schema', 'protocol', 'leader', 'helper', 'relay', 'leader_operator', 'helper_operator',
@@ -95,6 +108,7 @@ def low_deployment(https_address, path=LOW_DEPLOYMENT):
 
 
 def packet_window(packet):
+    """Read the aligned window start in Unix seconds from a bounded DAP report."""
     if not isinstance(packet, bytes) or not 24 < len(packet) <= MAX_DAP_BYTES:
         raise ValueError('Invalid DAP packet')
     timestamp = int.from_bytes(packet[16:24], 'big')

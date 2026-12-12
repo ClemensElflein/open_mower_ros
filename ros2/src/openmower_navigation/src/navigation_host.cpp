@@ -30,6 +30,7 @@ using Manage = nav2_msgs::srv::ManageLifecycleNodes;
 class PlannerServer : public nav2_planner::PlannerServer
 {
 protected:
+  /// Verify all requested planner plugins before starting Nav2's costmap executor.
   nav2::CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override
   {
     // Nav2 starts the costmap executor before loading planners. A failed configuration
@@ -55,6 +56,7 @@ protected:
   }
 };
 
+/// Release simulated costmap clocks and request bounded shutdown of active lifecycle nodes.
 void stop_navigation()
 {
   const auto node = std::make_shared<rclcpp::Node>("navigation_shutdown");
@@ -98,6 +100,7 @@ void stop_navigation()
   }
 }
 
+/// Spin each navigation server on its own executor and wait for a termination signal.
 int serve_navigation(const sigset_t & signals)
 {
   const auto planner = std::make_shared<PlannerServer>();
@@ -133,9 +136,9 @@ int serve_navigation(const sigset_t & signals)
 }
 }  // namespace
 
+/// Block process signals before ROS starts so the host can coordinate lifecycle shutdown.
 int main(int argc, char ** argv)
 {
-  // Stop navigation in order before ROS runs the node pre-shutdown callbacks.
   sigset_t signals;
   sigemptyset(&signals);
   sigaddset(&signals, SIGINT);

@@ -1,3 +1,4 @@
+# Simulated battery voltage in volts.
 float64 voltage
 ---
 bool success

@@ -15,11 +15,15 @@ from mission_parity_test import mission
 from mission_ros_test import Fixture, until
 
 
+#: Time allowed in seconds for the test blade to reach speed after power.
 SPINUP_SECONDS = 0.5
 
 
 class DirectionFixture(Fixture):
+    """Model the interval between a direction request and applied blade power."""
+
     def __init__(self):
+        """Prepare selectable feedback for the direction and spin-up phases."""
         super().__init__()
         self.x = -0.15
         self.emergency_active = False
@@ -29,6 +33,7 @@ class DirectionFixture(Fixture):
         self.reported_blade = HardwareStatus()
 
     def blade_evidence(self, hardware, output, active):
+        """Report a previous request, a direction wait or confirmed blade speed."""
         super().blade_evidence(hardware, output, active)
         if hardware.blade_request_state == HardwareStatus.BLADE_POWER_SENT:
             report = self.blade_report
@@ -44,10 +49,12 @@ class DirectionFixture(Fixture):
         self.reported_blade = hardware
 
     def measured_blade_rpm(self, _output, _active):
+        """Keep the simulated blade at rest until the selected feedback reports speed."""
         return 0.0
 
 
 def wait_for_direction_guard(fixture, state, phase, revision=None):
+    """Require one stable blade request and no drive during the direction wait."""
     held = fixture.await_state(
         lambda value: value.state == state and value.substate == "WaitingForBladeDirection"
         and (revision is None or value.revision == revision),
@@ -65,12 +72,14 @@ def wait_for_direction_guard(fixture, state, phase, revision=None):
 
 
 def wait_for_blade_rest(fixture, permit, phase):
+    """Wait for a stopped permit with the blade request cleared."""
     until(lambda: (output := fixture.output).sequence > permit.sequence
           and not output.enable_drive and not output.enable_blade and output.blade_request_id == 0,
           f"{phase}: measured blade rest cleared the stop request", timeout=3)
 
 
 def start_manual_guard(fixture, phase):
+    """Apply a fresh manual input and capture the resulting direction wait."""
     fixture.manual_request = 0.0
     time.sleep(0.12)
     fixture.manual_request = 0.15
@@ -79,6 +88,7 @@ def start_manual_guard(fixture, phase):
 
 
 def scenario(fixture):
+    """Check automatic and manual starts with delayed and mismatched blade reports."""
     fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                         "ready with live RTK and blade feedback")
     assert fixture.send("StartMowing", "guard-start").accepted
@@ -126,6 +136,7 @@ def scenario(fixture):
 
 
 def main():
+    """Run the direction checks with a short, controlled spin-up deadline."""
     executable, chart = map(Path, sys.argv[1:])
     rclpy.init()
     fixture = DirectionFixture()

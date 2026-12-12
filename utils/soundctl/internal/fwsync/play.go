@@ -36,13 +36,12 @@ type SequenceSpec struct {
 	RepeatMs int
 }
 
-// toSoundDef expresses both specs in the Config/SoundDef representation, i.e. in
-// the form validateSound understands. Sharing one representation keeps the
-// runtime path (`soundctl play`) and the YAML path (sounds_*.yaml) in sync.
+// toSoundDef converts a live tone request for the shared YAML and playback validator.
 func (t *ToneSpec) toSoundDef() SoundDef {
 	return SoundDef{Type: "tone", Volume: t.Volume, Tone: &Tone{Freq: t.Freq, DurationMs: t.DurationMs}}
 }
 
+// toSoundDef maps the sequence's oscillator and timing options to the shared validator.
 func (s *SequenceSpec) toSoundDef() SoundDef {
 	return SoundDef{Type: "sequence", Waveform: s.Waveform, Volume: s.Volume, Unison: s.Unison,
 		DetuneHz: s.DetuneHz, AttackMs: s.AttackMs, DecayMs: s.DecayMs, RepeatMs: s.RepeatMs}

@@ -11,15 +11,19 @@ from shapely.ops import unary_union
 from .geometry import MAX_SAMPLES, MAX_SEGMENTS, angle_error, polygons, requested_area
 
 
+#: Slic3r revision and adapter version used to distinguish generated plans.
 SLIC3R_VERSION = '026c1380e0ad12176dd2fc8cdf8f6f181deeb071/openmower-2'
+#: Version of the example linear fill algorithm included in plan identities.
 EXAMPLE_VERSION = '1'
 
 
 class PlanCanceled(RuntimeError):
+    """Signal explicit goal cancellation separately from expiry or planning failure."""
     pass
 
 
 def check_running(canceled, deadline):
+    """Raise on cancellation or expiry of the monotonic deadline in seconds."""
     if canceled():
         raise PlanCanceled('coverage request canceled')
     if time.monotonic() >= deadline:
@@ -27,6 +31,7 @@ def check_running(canceled, deadline):
 
 
 def prepare_area(outline, holes, clearance):
+    """Inset the unobstructed area by the requested clearance plus one millimetre."""
     boundary, exclusions = requested_area(outline, holes)
     center_area = boundary.difference(unary_union(exclusions)).buffer(-(clearance + 0.001), quad_segs=32)
     if center_area.is_empty:
@@ -35,11 +40,13 @@ def prepare_area(outline, holes, clearance):
 
 
 def _ring_input(ring):
+    """Encode a vertex count and XY pairs without the repeated closing vertex."""
     coordinates = list(ring.coords)[:-1]
     return f'{len(coordinates)} ' + ' '.join(f'{x:.17g} {y:.17g}' for x, y in coordinates)
 
 
 def _slic3r_input(area, settings):
+    """Serialize settings and polygon rings after accounting for the clearance inset."""
     islands = polygons(area)
     outside = max(0.0, settings.outer_offset - settings.clearance)
     lines = [' '.join(str(value) for value in (
@@ -53,6 +60,7 @@ def _slic3r_input(area, settings):
 
 
 def run_worker(worker, source, canceled, deadline, name):
+    """Return planner output, killing an unfinished worker on cancellation or timeout."""
     with subprocess.Popen([worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:
         try:
@@ -74,6 +82,7 @@ def run_worker(worker, source, canceled, deadline, name):
 
 
 def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
+    """Request pivot-capable paths and return each polyline with its outline flag."""
     if settings.min_turn_radius > 0.0 or not settings.pivot:
         raise ValueError('Slic3r requires a pivot-capable profile with no minimum turn radius')
     area = prepare_area(outline, holes, settings.clearance)
@@ -92,6 +101,7 @@ def plan_slic3r(worker, outline, holes, settings, canceled, deadline):
 
 
 def _line_parts(geometry):
+    """Extract linear swaths from a clipped row, ignoring point contacts."""
     if geometry.is_empty:
         return []
     if geometry.geom_type == 'LineString':
@@ -100,6 +110,7 @@ def _line_parts(geometry):
 
 
 def plan_example(outline, holes, settings, canceled, deadline):
+    """Clip parallel rows to the inset area and reverse travel on alternating rows."""
     if (settings.fill_type != 0 or settings.skip_fill or
             (settings.outline_count and not (settings.skip_area and settings.skip_holes))):
         raise ValueError('example provider supports linear fill with area and obstacle outlines disabled')
@@ -142,6 +153,7 @@ def split_at_sharp_turns(points):
 
 
 def sample_line(points, spacing=0.10, sample_limit=MAX_SAMPLES):
+    """Subdivide each edge to the requested maximum spacing in metres within the sample budget."""
     # Preserve original vertices and subdivide edges. Interpolation across a corner
     # can cut inward across an obstacle even when the original polyline is legal.
     samples = [points[0]]

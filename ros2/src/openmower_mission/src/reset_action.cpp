@@ -2,6 +2,7 @@
 
 #include "openmower_mission/checkpoint.hpp"
 
+/// Clear only an exactly matching action journal under lock after explicit stopped-server confirmation.
 int main(int argc, char** argv) {
   if (argc != 4 || std::string_view(argv[1]) != "--confirm-server-stopped") {
     std::cerr << "Usage: reset_action --confirm-server-stopped CHECKPOINT EXACT_ACTION_JOURNAL\n"

@@ -13,6 +13,8 @@ from .wire import RpcError
 
 @dataclass(frozen=True)
 class Field:
+    """Editable mission parameter with UI metadata, bounds and live-apply support."""
+
     label: str
     description: str
     default: bool | int | float
@@ -21,6 +23,7 @@ class Field:
     live: bool = True
 
     def validate(self, value):
+        """Check type and bounds and convert the value to the default's numeric type."""
         kind = type(self.default)
         if kind is bool:
             if type(value) is not bool:
@@ -32,6 +35,7 @@ class Field:
         return kind(value)
 
     def metadata(self):
+        """Describe the input type, limits and application mode for the settings editor."""
         types = {bool: 'boolean', int: 'integer', float: 'number'}
         metadata = {'title': self.label, 'description': self.description, 'type': types[type(self.default)],
                     'default': self.default, 'live_editable': self.live,
@@ -41,6 +45,7 @@ class Field:
         return metadata
 
 
+#: Mission parameters available to the owner UI, keyed by their ROS names.
 FIELDS = {
     'outline_count': Field('Outline count', 'Number of passes around each mowing area.', 1, 0, 255),
     'outline_overlap_count': Field('Outline overlap count',
@@ -96,12 +101,16 @@ FIELDS = {
 
 
 class Settings:
+    """Manage revision-checked installation edits and temporary session overrides."""
+
     def __init__(self, path):
+        """Validate the installation document and editable fields before exposing them."""
         self.path = Path(path)
         _, config = self.read()
         self.values(config)
 
     def read(self):
+        """Return the file digest and parsed configuration after checking its schema."""
         raw, config = read_config(self.path)
         if type(config.get('schema_version')) is not int or config['schema_version'] != 3:
             raise ValueError('Expected installation configuration schema version 3')
@@ -110,15 +119,18 @@ class Settings:
 
     @staticmethod
     def values(config):
+        """Resolve defaults and validate all editable mission values."""
         mission = mission_settings(config)
         return {name: field.validate(mission.get(name, field.default)) for name, field in FIELDS.items()}
 
     def describe(self):
+        """Return the saved revision, values and field metadata for the owner UI."""
         revision, config = self.read()
         return {'schema': 1, 'revision': revision, 'values': self.values(config),
                 'fields': {name: field.metadata() for name, field in FIELDS.items()}}
 
     def preview(self, params):
+        """Apply proposed edits in memory and return the resulting settings without saving."""
         revision, config = self.read()
         expected, edits = self.input(params, require_revision=False)
         if expected is not None and revision != expected:
@@ -127,6 +139,7 @@ class Settings:
         return {'schema': 1, 'revision': revision, 'params': updates, 'values': self.values(config)}
 
     def save(self, params):
+        """Commit changed values under the shared lock only if the expected revision matches."""
         expected, edits = self.input(params, require_revision=True)
         # Shared with the CLI writer and diagnostics Privacy. The read and
         # compare must occur under the lock before writing the merged YAML.
@@ -146,6 +159,7 @@ class Settings:
 
     @staticmethod
     def input(params, require_revision):
+        """Extract a bounded edit set and check any required revision token."""
         if not isinstance(params, dict) or set(params) - {'params', 'expected_revision'}:
             raise ValueError('Expected params and optional expected_revision')
         expected = params.get('expected_revision')
@@ -158,11 +172,13 @@ class Settings:
 
     @staticmethod
     def validate_revision(expected):
+        """Require a lowercase hexadecimal SHA-256 revision before comparison."""
         if (not isinstance(expected, str) or len(expected) != 64 or
                 any(char not in '0123456789abcdef' for char in expected)):
             raise ValueError('Read the current settings revision first')
 
     def session_edits(self, params):
+        """Validate temporary edits against the live field set without changing the file."""
         expected, edits = self.input(params, require_revision=False)
         revision, config = self.read()
         if expected is not None and revision != expected:
@@ -170,6 +186,7 @@ class Settings:
         return self.normalize(edits, live_only=True)
 
     def rollback(self, params):
+        """Return live-editable values from the specified saved revision for reapplication."""
         if not isinstance(params, dict) or set(params) != {'expected_revision'}:
             raise ValueError('Expected the current settings revision')
         expected = params['expected_revision']
@@ -182,6 +199,7 @@ class Settings:
 
     @staticmethod
     def normalize(edits, *, live_only=False):
+        """Reject unknown or disallowed fields and validate every requested value."""
         updates = {}
         for name, value in edits.items():
             field = FIELDS.get(name)
@@ -193,6 +211,7 @@ class Settings:
         return updates
 
     def edit(self, config, edits):
+        """Update the in-memory mission settings and check constraints across fields."""
         updates = self.normalize(edits)
         mission_settings(config).update(updates)
         effective = self.values(config)
@@ -202,6 +221,7 @@ class Settings:
 
 
 def mission_settings(config):
+    """Return the nested mission mapping, creating any missing sections in place."""
     nodes = config.setdefault('nodes', {})
     if not isinstance(nodes, dict):
         raise ValueError('Invalid installation node settings')
@@ -212,5 +232,6 @@ def mission_settings(config):
 
 
 def conflict(revision):
+    """Build an RPC error carrying the current revision for a client refresh."""
     return RpcError(-32002, 'Settings changed; read the current revision before saving.',
                     {'reason_code': 'SETTINGS_REVISION_CONFLICT', 'revision': revision})

@@ -13,6 +13,7 @@ from rclpy.parameter import parameter_value_to_python
 
 from .wire import RpcError, encode
 
+#: Mission parameter names mapped to their coverage action goal fields.
 SETTINGS = {
     'mowing_distance': 'distance', 'outline_offset': 'outer_offset', 'outline_count': 'outline_count',
     'outline_overlap_count': 'outline_overlap_count', 'skip_area_outline': 'skip_area_outline',
@@ -20,10 +21,12 @@ SETTINGS = {
     'allow_reverse': 'allow_reverse', 'allow_pivot': 'allow_pivot', 'min_turn_radius': 'min_turn_radius',
     'cut_width': 'cut_width', 'clearance_radius': 'clearance_radius',
 }
+#: Monotonic time budget in seconds for parameter lookup and coverage planning.
 PREVIEW_TIMEOUT = 8.0
 
 
 def polygon(points):
+    """Convert a bounded list of finite map coordinates to a ROS polygon."""
     if not isinstance(points, list) or not 3 <= len(points) <= 5000:
         raise RpcError(-32602, 'Each preview polygon needs between 3 and 5000 coordinates')
     values = []
@@ -64,7 +67,10 @@ def simplify(points, tolerance=0.01):
 
 
 class Preview:
+    """Coordinate one read-only coverage goal with the requesting app."""
+
     def __init__(self, gateway, provider_action):
+        """Connect to mission settings, the map-aware broker and an optional draft provider."""
         self.gateway = gateway
         self.parameters = gateway.create_client(GetParameters, 'openmower_mission/get_parameters')
         self.planner = ActionClient(gateway, PlanCoverage, 'coverage/plan')
@@ -72,6 +78,7 @@ class Preview:
         self.active = None
 
     def expire(self, now):
+        """Cancel an overdue accepted goal and return the timeout to its caller."""
         if self.active is None or now < self.active['deadline']:
             return
         work = self.active
@@ -81,6 +88,7 @@ class Preview:
         work['reply'](error=RpcError(-32001, 'Coverage preview timed out'))
 
     def request(self, params, packet, request_id):
+        """Route saved areas through the broker and unsaved geometry to the provider."""
         gateway = self.gateway
         if not isinstance(params, dict):
             raise RpcError(-32602, 'Expected preview parameters as an object')
@@ -140,6 +148,7 @@ class Preview:
                  'tracking_corridor', 'endpoint_tolerance']
 
         def configured(response, error):
+            """Combine live parameters, area overrides and angle progression before dispatch."""
             if self.active is not work:
                 return
             if error is not None:
@@ -167,6 +176,7 @@ class Preview:
         gateway.rpc.call(self.parameters, GetParameters.Request(names=names), configured)
 
     def accepted(self, work, goal, future):
+        """Watch an accepted goal or cancel it if the preview already expired."""
         try:
             handle = future.result()
         except Exception:
@@ -183,6 +193,7 @@ class Preview:
         handle.get_result_async().add_done_callback(lambda reply: self.result(work, goal, reply))
 
     def result(self, work, goal, future):
+        """Return simplified paths with source pose indices and a preview-only plan ID."""
         if self.active is not work:
             return
         try:
@@ -208,6 +219,7 @@ class Preview:
             self.finish(work, error=RpcError(-32603, 'Could not decode coverage preview'))
 
     def finish(self, work, result=None, error=None):
+        """Release and answer only the current preview so late callbacks are harmless."""
         if self.active is work:
             self.active = None
             work['reply'](result, error)

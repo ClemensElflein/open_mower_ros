@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newVersionCmd reports the build version used in render metadata.
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",

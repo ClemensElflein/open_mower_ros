@@ -37,10 +37,15 @@ from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 from transit_progress import verify_transit_progress
 
 
+#: Outer boundary of the rectangular navigation yard in meters.
 OUTLINE = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+#: Excluded rectangle that the planned route must avoid.
 HOLE = [(7.0, 4.0), (9.0, 4.0), (9.0, 6.0), (7.0, 6.0)]
+#: Reference chassis polygon for the costmap parameter checks.
 STOCK_FOOTPRINT = [[0.30, 0.22], [0.30, -0.22], [-0.30, -0.22], [-0.30, 0.22]]
+#: Lifecycle servers required for the navigation smoke test.
 NAVIGATION_NODES = ('planner_server', 'controller_server', 'behavior_server', 'bt_navigator', 'docking_server')
+#: Expected action names and ROS types for the installed stack.
 NAVIGATION_ACTIONS = {
     'compute_path_to_pose': ComputePathToPose,
     'compute_path_through_poses': ComputePathThroughPoses,
@@ -55,11 +60,15 @@ NAVIGATION_ACTIONS = {
 
 
 def area(identifier, kind, ring):
+    """Build a typed map area from a test polygon."""
     return {'id': identifier, 'properties': {'type': kind}, 'outline': [{'x': x, 'y': y} for x, y in ring]}
 
 
 class Plant(Node):
+    """Integrate navigation commands and supply the resulting transforms and sensor data."""
+
     def __init__(self):
+        """Connect the kinematic plant to velocity commands, transforms and hardware status."""
         super().__init__('navigation_smoke_plant')
         self.x, self.y, self.yaw = 2.0, 2.0, 0.0
         self.linear_response = self.angular_response = 1.0
@@ -77,14 +86,17 @@ class Plant(Node):
         self.create_timer(0.02, self.step)
 
     def velocity(self, message):
+        """Timestamp the most recent command so the plant can expire stale input."""
         self.command = message.twist
         self.command_time = time.monotonic()
 
     def recovery_velocity(self, message):
+        """Count recovery commands separately before applying them to the plant."""
         self.recovery_commands += 1
         self.velocity(message)
 
     def transform(self, parent, child, x, y, yaw):
+        """Create a stamped planar transform between the requested frames."""
         transform = TransformStamped()
         transform.header.stamp = self.get_clock().now().to_msg()
         transform.header.frame_id = parent
@@ -96,6 +108,7 @@ class Plant(Node):
         return transform
 
     def pose(self, x, y):
+        """Build a navigation target at the given map coordinates."""
         pose = PoseStamped()
         pose.header.stamp = self.get_clock().now().to_msg()
         pose.header.frame_id = 'map'
@@ -105,6 +118,7 @@ class Plant(Node):
         return pose
 
     def step(self):
+        """Integrate recent motion and publish the resulting odometry and hardware state."""
         now = time.monotonic()
         dt = min(now - self.last, 0.05)
         self.last = now
@@ -131,17 +145,20 @@ class Plant(Node):
         self.hardware.publish(status)
 
     def wait(self, future, timeout=10.0):
+        """Spin until a ROS future completes or its deadline expires."""
         rclpy.spin_until_future_complete(self, future, timeout_sec=timeout)
         if not future.done():
             raise TimeoutError('ROS request did not complete')
         return future.result()
 
     def call(self, service_type, name, request):
+        """Use a temporary client to issue a bounded service request."""
         with rclpy_client(self, service_type, name) as client:
             assert client.wait_for_service(timeout_sec=15.0), name
             return self.wait(client.call_async(request))
 
     def action(self, action_type, name, request, timeout=30.0, feedback_callback=None):
+        """Send a navigation goal and wait for its result within the test deadline."""
         client = ActionClient(self, action_type, name)
         try:
             assert client.wait_for_server(timeout_sec=10.0), name
@@ -156,18 +173,24 @@ class Plant(Node):
 
 
 class rclpy_client:
+    """Scope a temporary service client to one navigation check."""
+
     def __init__(self, node, service_type, name):
+        """Allocate a ROS service client owned by the supplied node."""
         self.node = node
         self.client = node.create_client(service_type, name)
 
     def __enter__(self):
+        """Expose the client for the duration of a service check."""
         return self.client
 
     def __exit__(self, *_):
+        """Release the client even when a service assertion fails."""
         self.node.destroy_client(self.client)
 
 
 def assert_costmaps(node, namespace, footprint, padding, inflation):
+    """Check each costmap's frame, footprint, padding and layer parameters."""
     wanted = ['footprint', 'footprint_padding', 'plugins', 'global_frame', 'robot_base_frame',
               'rolling_window', 'inflation_layer.inflation_radius']
     for index, (name, frame, rolling) in enumerate((('local_costmap', 'odom', True),
@@ -188,6 +211,7 @@ def assert_costmaps(node, namespace, footprint, padding, inflation):
 
 
 def assert_controller_costmap_policy(node):
+    """Verify the collision and cost settings for each path controller."""
     settings = ('use_collision_detection', 'use_cost_regulated_linear_velocity_scaling')
     expected = {f'{controller}.{setting}': enabled
                 for controller, enabled in (('FollowPath', True), ('DockPath', False))
@@ -200,6 +224,7 @@ def assert_controller_costmap_policy(node):
 
 @contextmanager
 def navigation_launch(log_path, *arguments):
+    """Capture navigation logs and stop the launch when the test leaves scope."""
     with log_path.open('wb') as log:
         command = ['ros2', 'launch', 'openmower_navigation', 'navigation.launch.py', *arguments]
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -222,6 +247,7 @@ def navigation_launch(log_path, *arguments):
 
 
 def assert_lifecycle_state(node, client, expected):
+    """Require the expected server state within a bounded discovery interval."""
     deadline = time.monotonic() + 10.0
     # Reserve the rest of the original request budget for one read-only retry.
     for attempt_budget in (2.0, 10.0):
@@ -243,6 +269,7 @@ def assert_lifecycle_state(node, client, expected):
 
 
 def verify_namespaced_costmaps(node):
+    """Check namespaced costmaps before and after lifecycle transitions."""
     namespace = '/alternate_nav'
     footprint = [[0.34, 0.21], [0.34, -0.21], [-0.27, -0.21], [-0.27, 0.21]]
     padding, inflation = (0.023, 0.031), (0.67, 0.71)
@@ -267,10 +294,12 @@ def verify_namespaced_costmaps(node):
             assert client.wait_for_service(timeout_sec=15.0), client.srv_name
 
         def assert_states(expected):
+            """Require all monitored lifecycle nodes to reach the same state."""
             for client in states:
                 assert_lifecycle_state(node, client, expected)
 
         def transition(command, expected):
+            """Request a managed lifecycle transition and verify the resulting states."""
             pending = manager.call_async(ManageLifecycleNodes.Request(command=command))
             try:
                 response = node.wait(pending)
@@ -292,6 +321,7 @@ def verify_namespaced_costmaps(node):
 
 
 def spin_until(node, predicate, description, seconds=4):
+    """Service plant callbacks until the named condition holds or times out."""
     deadline = time.monotonic() + seconds
     while not predicate():
         assert time.monotonic() < deadline, description
@@ -299,6 +329,7 @@ def spin_until(node, predicate, description, seconds=4):
 
 
 def read_yard_grid(node):
+    """Wait for the map server's retained occupancy grid."""
     maps = []
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     subscription = node.create_subscription(OccupancyGrid, 'map', maps.append, latched)
@@ -316,6 +347,7 @@ def read_yard_grid(node):
 
 
 def verify_outline_and_recovery(node):
+    """Check the temporary outline layer and recovery control against the saved grid."""
     grid = read_yard_grid(node)
     cells = []
     applied = []
@@ -324,6 +356,7 @@ def verify_outline_and_recovery(node):
     publisher = node.create_publisher(PoseStamped, 'mission/outline_approach', 1)
 
     def geometry(costmap):
+        """Identify the frame and grid layout used for cell comparisons."""
         metadata = costmap.metadata
         return (costmap.header.frame_id, metadata.size_x, metadata.size_y, metadata.resolution,
                 metadata.origin.position.x, metadata.origin.position.y)
@@ -341,12 +374,14 @@ def verify_outline_and_recovery(node):
         rclpy.spin_once(node, timeout_sec=0.05)
 
     def cell_index(x, y):
+        """Convert a world coordinate to a row-major occupancy index."""
         column = math.floor((x - info.origin.position.x) / info.resolution)
         row = math.floor((y - info.origin.position.y) / info.resolution)
         assert 0 <= column < info.width and 0 <= row < info.height, (x, y, wanted)
         return row * info.width + column
 
     def cost_at(x, y):
+        """Read the latest cost at the requested map coordinate."""
         costmap = cells[-1]
         assert geometry(costmap) == wanted, ('Global costmap geometry changed', geometry(costmap))
         assert len(costmap.data) == len(grid.data), 'Incomplete global costmap data'
@@ -409,6 +444,7 @@ def verify_outline_and_recovery(node):
 
 
 def smoke(node, provider, coverage_only=False):
+    """Qualify map and coverage services and optionally exercise navigation."""
     original = node.call(GetMap, 'map/get', GetMap.Request())
     assert original.success, original.reason
     document = {'areas': [area('yard', 'mow', OUTLINE), area('hazard', 'obstacle', HOLE)],
@@ -497,11 +533,14 @@ def smoke(node, provider, coverage_only=False):
 
 
 if __name__ == '__main__':
+    #: Select a coverage provider and the scope of the navigation check.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--provider', choices=['slic3r', 'example', 'fields2cover'], default='slic3r')
     parser.add_argument('--coverage-only', action='store_true')
+    #: Run settings supplied by the smoke test launcher.
     args = parser.parse_args()
     rclpy.init()
+    #: Simulated motion and sensor source shared by the test actions.
     node = Plant()
     try:
         if args.coverage_only:

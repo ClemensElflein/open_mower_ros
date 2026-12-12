@@ -7,15 +7,19 @@ use std::{env, fs, process};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Padded size in bytes of a full binary HTTP request.
 const PAD_SIZE: usize = 512 * 1024;
+/// Maximum framed payload in bytes, including room for encapsulation.
 const MAX_FRAME: usize = PAD_SIZE + 4096;
 
+/// Inner request format for a full report or a DAP contribution.
 enum Request {
     Full,
     Dap,
 }
 
 impl Request {
+    /// Select the HTTP method required by the receiving endpoint.
     fn method(&self) -> &[u8] {
         match self {
             Self::Full => b"POST",
@@ -23,6 +27,7 @@ impl Request {
         }
     }
 
+    /// Return the content type for the inner request body.
     fn media_type(&self) -> &[u8] {
         match self {
             Self::Full => b"application/json",
@@ -30,6 +35,7 @@ impl Request {
         }
     }
 
+    /// Return the fixed plaintext length in bytes for this request kind.
     fn pad_size(&self) -> usize {
         match self {
             Self::Full => PAD_SIZE,
@@ -38,6 +44,7 @@ impl Request {
     }
 }
 
+/// Read a bounded payload after its four-byte big-endian length.
 fn read_frame() -> Result<Vec<u8>> {
     let mut size = [0; 4];
     let mut input = io::stdin().lock();
@@ -51,6 +58,7 @@ fn read_frame() -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Prefix the payload with its byte count and flush it to the caller.
 fn write_frame(data: &[u8]) -> Result<()> {
     let mut output = io::stdout().lock();
     output.write_all(&u32::try_from(data.len())?.to_be_bytes())?;
@@ -59,6 +67,7 @@ fn write_frame(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Encapsulate one padded request and return the decoded response status.
 fn client(key: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     let mut request = Message::request(
         kind.method().to_vec(),
@@ -85,6 +94,7 @@ fn client(key: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     write_frame(&status.code().to_be_bytes())
 }
 
+/// Derive the receiver configuration from a 32-byte seed file.
 fn config(path: &str) -> Result<KeyConfig> {
     let seed = fs::read(path)?;
     if seed.len() != 32 {
@@ -98,6 +108,7 @@ fn config(path: &str) -> Result<KeyConfig> {
     )?)
 }
 
+/// Validate the inner request and wrap the caller's status in a padded response.
 fn server(seed: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     let gateway = Server::new(config(seed)?)?;
     let ciphertext = read_frame()?;
@@ -123,6 +134,7 @@ fn server(seed: &str, host: &str, path: &str, kind: Request) -> Result<()> {
     write_frame(&response.encapsulate(&output)?)
 }
 
+/// Select the framing role and report format or print the public key configuration.
 fn run() -> Result<()> {
     ohttp::init();
     let args: Vec<_> = env::args().skip(1).collect();
@@ -139,6 +151,7 @@ fn run() -> Result<()> {
     }
 }
 
+/// Return a failure status without logging request or response data.
 fn main() {
     // The encoder/decoder has no service access, logs, or plaintext network path.
     if run().is_err() {

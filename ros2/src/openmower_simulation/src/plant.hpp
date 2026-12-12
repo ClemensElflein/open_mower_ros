@@ -30,20 +30,24 @@ struct Placement {
 // Both backends use the same firmware watchdogs. Only one backend integrates motion.
 class Plant {
  public:
+  /// Start the simulated chassis at the specified dock pose.
   explicit Plant(bool external, double x, double y, double yaw)
       : Plant(external, {x, y, yaw}, {x, y, yaw}) {}
+  /// Configure external or internal physics with independent dock and starting poses.
   Plant(bool external, const Placement& dock, const Placement& initial_pose)
       : external_(external), dock_(dock) {
     sample_.x = initial_pose.x;
     sample_.y = initial_pose.y;
     sample_.yaw = initial_pose.yaw;
   }
+  /// Renew the watchdog and apply emergency masks while preserving an active stop latch.
   void heartbeat(uint16_t add, uint16_t clear) {
     std::lock_guard lock(mutex_);
     heartbeat_ = Clock::now();
     latched_ = (latched_ | add) & ~clear;
     if (stop_) latched_ |= latch;
   }
+  /// Simulate the stop input, latching the event and clearing both demands on activation.
   void stop(bool active) {
     std::lock_guard lock(mutex_);
     stop_ = active;
@@ -53,56 +57,69 @@ class Plant {
       blade_duty_ = 0.;
     }
   }
+  /// Bound finite drive speeds in m/s and rad/s and refresh the command timestamp.
   void drive(double vx, double wz) {
     std::lock_guard lock(mutex_);
     if (!std::isfinite(vx) || !std::isfinite(wz)) return;
     requested_ = {std::clamp(vx, -1., 1.), std::clamp(wz, -2., 2.)};
     drive_time_ = Clock::now();
   }
+  /// Record bounded signed blade duty and renew its watchdog.
   void blade(double duty) {
     std::lock_guard lock(mutex_);
     if (!std::isfinite(duty)) return;
     blade_duty_ = std::clamp(duty, -1.0, 1.0);
     blade_time_ = Clock::now();
   }
+  /// Set whether simulated contact may charge the battery.
   void charging_allowed(bool enabled) {
     std::lock_guard lock(mutex_);
     charger_ = enabled;
   }
+  /// Select the reported GNSS quality for receiver emulation.
   void gps(bool good) {
     std::lock_guard lock(mutex_);
     sample_.gps = good;
   }
+  /// Set the simulated rain sensor state.
   void rain(bool wet) {
     std::lock_guard lock(mutex_);
     sample_.rain = wet;
   }
+  /// Force the simulated blade's target RPM to zero while stalled.
   void stall(bool stalled) {
     std::lock_guard lock(mutex_);
     stalled_ = stalled;
   }
+  /// Simulate immobilization while allowing internal wheel feedback to show slip.
   void wheels_stuck(bool stuck) {
     std::lock_guard lock(mutex_);
     stuck_ = stuck;
   }
+  /// Select the low or nominal battery voltage preset.
   void low_battery(bool low) {
     std::lock_guard lock(mutex_);
     sample_.battery = low ? 22. : 28.4;
   }
+  /// Set a finite simulated pack voltage from zero to 100 V.
   bool set_voltage(double volts) {
     if (!std::isfinite(volts) || volts < 0 || volts > 100.) return false;
     std::lock_guard lock(mutex_);
     sample_.battery = volts;
     return true;
   }
+  /// Return the fixed dock pose used by the placement service.
   Placement dock() const { return dock_; }
+  /// Report whether chassis motion is supplied by external physics.
   bool external() const { return external_; }
+  /// Place the internal chassis at a pose, wrapping yaw to one revolution.
   void place(const Placement& target) {
     std::lock_guard lock(mutex_);
     sample_.x = target.x;
     sample_.y = target.y;
     sample_.yaw = std::remainder(target.yaw, 2 * std::acos(-1.));
   }
+  /// Track simulation time in nanoseconds and invalidate buffered state on clock rewind.
   void observe_clock(int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
     if (!external_ || stamp < 0) return;
@@ -119,10 +136,12 @@ class Plant {
     }
     if (physics_clock_.advance(stamp, received)) waiting_for_clock_after_reset_ = false;
   }
+  /// Accept a timestamped external observation of charge plate contact.
   void contact(bool touching, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
     if (external_ && observe(contact_sample_, stamp, received)) contact_ = touching;
   }
+  /// Record finite chassis pose and motion from an advancing external physics sample.
   void observe_pose(double x, double y, double yaw, int64_t stamp, Clock::time_point received = Clock::now(),
                     ChassisVelocity motion = {}) {
     std::lock_guard lock(mutex_);
@@ -135,16 +154,19 @@ class Plant {
     sample_.motion = motion;
     sample_.physics_stamp = stamp;
   }
+  /// Record independent wheel speed and turn rate for the external backend.
   void observe_wheels(double vx, double wz, int64_t stamp, Clock::time_point received = Clock::now()) {
     std::lock_guard lock(mutex_);
     if (!external_ || !std::isfinite(vx) || !std::isfinite(wz) || !observe(wheels_, stamp, received)) return;
     sample_.wheel_vx = vx;
     sample_.wheel_wz = wz;
   }
+  /// Copy a consistent plant observation under the state mutex.
   Observation snapshot() const {
     std::lock_guard lock(mutex_);
     return sample_;
   }
+  /// Advance dynamics by dt seconds, apply watchdogs and return the resulting drive request.
   Target step(double dt, Clock::time_point now) {
     std::lock_guard lock(mutex_);
     using namespace std::chrono_literals;
@@ -188,20 +210,25 @@ class Plant {
     int64_t stamp{};
     Clock::time_point received{};
 
+    /// Accept only increasing nanosecond stamps and remember their steady arrival time.
     bool advance(int64_t value, Clock::time_point arrival) {
       if (value <= stamp) return false;
       stamp = value;
       received = arrival;
       return true;
     }
+    /// Require a positive timestamp received within half a second.
     bool fresh(Clock::time_point now) const {
       return stamp > 0 && now - received < std::chrono::milliseconds(500);
     }
+    /// Test whether two physics timestamps differ by less than half a second.
     bool near(int64_t other) const { return std::abs(stamp - other) < 500'000'000; }
+    /// Require a recently received sample close to the simulator clock.
     bool matches(const PhysicsSample& clock, Clock::time_point now) const {
       return fresh(now) && clock.near(stamp);
     }
   };
+  /// Accept an advancing observation compatible with the current simulation clock epoch.
   bool observe(PhysicsSample& sample, int64_t stamp, Clock::time_point received) const {
     // Reject delayed samples from before a reset without poisoning the new sequence.
     return !waiting_for_clock_after_reset_ && stamp > 0 &&
@@ -209,7 +236,7 @@ class Plant {
            sample.advance(stamp, received);
   }
 
-  // Wire bit positions are defined by services/emergency_service.json.
+  /// Latch, physical stop and heartbeat timeout masks from services/emergency_service.json.
   static constexpr uint16_t latch = 1u, stop_bit = 1u << 2, heartbeat_bit = 1u << 6;
   mutable std::mutex mutex_;
   bool external_, stop_{}, charger_{true}, stalled_{}, stuck_{}, contact_{};

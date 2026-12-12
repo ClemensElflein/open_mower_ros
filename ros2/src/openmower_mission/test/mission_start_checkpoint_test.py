@@ -16,6 +16,7 @@ from mission_ros_test import Fixture, until
 
 
 def scenario(fixture, executable, chart, delay, directory):
+    """Expire blade feedback during the initial save and resume the same paused job."""
     checkpoint = directory / "checkpoint"
     markers = directory / "checkpoint-delay"
     release = directory / "release-start"
@@ -65,6 +66,7 @@ def scenario(fixture, executable, chart, delay, directory):
 
 
 def main():
+    """Run the start check with a controlled delay in checkpoint storage."""
     executable, chart, delay = map(Path, sys.argv[1:])
     rclpy.init()
     fixture = Fixture()

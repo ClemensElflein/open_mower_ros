@@ -15,7 +15,9 @@ add_library(plant_io STATIC src/plant_io.cpp)
 target_link_libraries(plant_io PUBLIC rclcpp::rclcpp PRIVATE
   ${openmower_interfaces_TARGETS} ${nav_msgs_TARGETS} ${geometry_msgs_TARGETS}
   ${std_srvs_TARGETS} ${std_msgs_TARGETS} ${ros_gz_interfaces_TARGETS} ${rosgraph_msgs_TARGETS})
+## Expose the simulated board through real xbot service bindings.
 set(XBOT_BUILD_LIB_SERVICE ON)
+## The ROS client runs in the separate mower_comms process.
 set(XBOT_BUILD_LIB_SERVICE_INTERFACE OFF)
 set(OPENMOWER_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../native" CACHE PATH "Native OpenMower hardware project")
 include("${OPENMOWER_NATIVE_DIR}/cmake/OpenMowerXbot.cmake")

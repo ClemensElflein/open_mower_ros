@@ -13,12 +13,15 @@
 
 namespace mower_comms {
 namespace {
+/// Maximum age of an RPM observation used to qualify blade standstill.
 constexpr auto blade_sample_max_age = 1500ms;
+/// Command validity measured from issue time, including transport delay.
 constexpr auto permit_lifetime = 250ms;
-// Upper bounds include the command watchdog, its scheduling interval and
-// transport/actuator margin. RPM delays bound caching before the wire report.
+/// V1 watchdog and scheduling margin, followed by the bound on cached RPM age.
 constexpr BladeTiming native_blade_timing{1200ms, 300ms};
+/// V2 maximum power hold and RPM reporting delay.
 constexpr BladeTiming v2_blade_timing{13s, 1s};
+/// Simulator bounds on retained blade power and RPM reporting delay.
 constexpr BladeTiming simulated_blade_timing{13900ms, 100ms};
 }  // namespace
 

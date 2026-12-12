@@ -23,26 +23,43 @@ from openmower_map.storage import EMPTY_MAP, selected_dock, xy
 
 # The fast and Gazebo plants normally report ground truth at least 20 Hz.
 # Stay within the same spatial jump limit as the swept-footprint verification.
+#: Largest time gap in nanoseconds that a measured path can span.
 MAX_POSE_GAP_NS = 100_000_000
+#: Largest position change in meters between connected samples.
 MAX_POSE_STEP_M = 0.10
 
+#: Fill for mowable ground on both report panels.
 LAWN_COLOR = "#edf1e8"
+#: Boundary of each lawn polygon.
 LAWN_EDGE = "#73816e"
+#: Fill for regions excluded by obstacles.
 OBSTACLE_COLOR = "#f2d9cf"
+#: Outline of excluded regions.
 OBSTACLE_EDGE = "#ab644c"
+#: Outline of access areas on the yard map.
 NAV_COLOR = "#8495a7"
+#: Planned cutting segments in the reference panel.
 PLAN_COLOR = "#3e5fb2"
+#: Planned travel between cutting segments.
 PLAN_TRANSIT = "#7b677e"
+#: Measured path with confirmed cutting speed.
 CUT_COLOR = "#086447"
+#: Unique area swept by the cutting deck.
 SWATH_COLOR = "#abdbb9"
+#: Observed travel with the blade stopped.
 TRAVEL_COLOR = "#294668"
+#: Travel with missing or ambiguous blade feedback.
 UNKNOWN_COLOR = "#9b6400"
+#: Boundary of the independently scored target area.
 TARGET_COLOR = "#a35a19"
+#: Foreground for report labels and annotations.
 INK = "#243448"
 
 
 @dataclass(frozen=True)
 class PoseSample:
+    """Measured position and blade evidence at a single timestamp. None means unknown cutting state."""
+
     stamp_ns: int
     x: float
     y: float
@@ -51,11 +68,14 @@ class PoseSample:
 
     @property
     def point(self):
+        """Return the planar coordinates of this measured pose."""
         return (self.x, self.y)
 
 
 @dataclass(frozen=True)
 class FieldGeometry:
+    """Separate cuttable ground, exclusions and access routes in map coordinates."""
+
     lawn: BaseGeometry
     cut_exclusions: BaseGeometry
     access: BaseGeometry
@@ -63,6 +83,7 @@ class FieldGeometry:
 
 
 def field_geometry(field, diagnostics=None):
+    """Separate lawn, access and exclusion polygons for plotting and scoring."""
     field = {**EMPTY_MAP, **field}
     mowable, access, exclusions = [], [], []
     if diagnostics is None:
@@ -92,6 +113,7 @@ def field_geometry(field, diagnostics=None):
 
 
 def contiguous_runs(samples):
+    """Split the trace at invalid samples, time gaps and position jumps."""
     run = []
     for sample in samples:
         if not all(map(math.isfinite, sample.point)):
@@ -112,6 +134,7 @@ def contiguous_runs(samples):
 
 
 def interval_blade_state(interval):
+    """Classify an interval only when both endpoint observations agree."""
     first, second = interval
     if first.blade_cutting == second.blade_cutting:
         return first.blade_cutting
@@ -119,6 +142,7 @@ def interval_blade_state(interval):
 
 
 def measured_paths(samples):
+    """Group connected intervals by blade state and retain isolated observations."""
     paths = {True: [], False: [], None: []}
     isolated = []
     for run in contiguous_runs(samples):
@@ -140,6 +164,7 @@ def buffered_swath(paths, lawn, tool_width_m):
 
 
 def draw_polygons(axes, geometry, *, face, edge, layer, ls="-"):
+    """Draw polygon exteriors and holes at the requested plot layer."""
     if geometry.is_empty:
         return
     if geometry.geom_type == "Polygon":
@@ -153,6 +178,7 @@ def draw_polygons(axes, geometry, *, face, edge, layer, ls="-"):
 
 
 def draw_map(axes, field):
+    """Render the yard geometry on a common spatial scale."""
     draw_polygons(axes, field.access, face="none", edge=NAV_COLOR, layer=1, ls=":")
     draw_polygons(axes, field.lawn, face=LAWN_COLOR, edge=LAWN_EDGE, layer=2)
     draw_polygons(axes, field.cut_exclusions, face=OBSTACLE_COLOR, edge=OBSTACLE_EDGE, layer=3)
@@ -168,6 +194,7 @@ def draw_map(axes, field):
 
 
 def draw_paths(axes, paths, color, width, style="-"):
+    """Add multiple disjoint paths without drawing lines between them."""
     if not paths:
         return
     axes.add_collection(LineCollection(paths, colors=color, linewidths=width,
@@ -175,6 +202,7 @@ def draw_paths(axes, paths, color, width, style="-"):
 
 
 def plan_paths(plan):
+    """Separate planned cuts from transit paths in the accepted coverage plan."""
     paths = {"cut": [], "transit": []}
     for segment in plan.get("segments", []):
         if segment["kind"] in paths and len(segment["points"]) >= 2:
@@ -183,6 +211,7 @@ def plan_paths(plan):
 
 
 def coverage_ratio(swath, region):
+    """Return the intersection area and percentage of the region covered."""
     if swath is None or region is None or region.area == 0:
         return None, None
     area = swath.intersection(region).area

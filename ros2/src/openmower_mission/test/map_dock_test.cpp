@@ -4,6 +4,7 @@
 
 using namespace openmower_mission;
 
+/// Verify first-station fallback, explicit dock selection and rejection of missing dock IDs.
 int main() {
   auto map = Json::parse(R"({"areas": [], "docking_stations": [
     {"id":"first","properties":{"active":false},"position":{"x":1,"y":0},"heading":0},

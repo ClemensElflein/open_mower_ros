@@ -13,6 +13,7 @@ from .configuration import ConfigError, fsync_directory
 
 
 def _files(roots):
+    """Index persistent files by archive path and capture metadata for change detection."""
     entries = {}
     for name, root in roots.items():
         if not root.is_dir():
@@ -32,6 +33,7 @@ def _files(roots):
 
 
 def _copy(source, target):
+    """Stream bytes to the target and return their hexadecimal SHA-256 digest."""
     digest = hashlib.sha256()
     while chunk := source.read(1024 * 1024):
         digest.update(chunk)
@@ -40,6 +42,7 @@ def _copy(source, target):
 
 
 def backup(config_dir, data_dir, destination):
+    """Publish a new ZIP with checksums only if the source inventory stays stable."""
     roots = {"config": Path(config_dir).resolve(), "data": Path(data_dir).resolve()}
     out = Path(destination).resolve()
     if (
@@ -72,6 +75,7 @@ def backup(config_dir, data_dir, destination):
 
 
 def restore(archive_path, destination):
+    """Verify member paths and checksums before publishing a new installation directory."""
     out = Path(destination).absolute()
     if out.exists():
         raise ConfigError("Restore into a new directory so the current installation stays available")

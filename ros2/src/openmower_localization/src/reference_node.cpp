@@ -39,16 +39,27 @@ using sensor_msgs::msg::NavSatFix;
 using Course = openmower_interfaces::msg::GnssCourse;
 using Status = openmower_interfaces::msg::LocalizationStatus;
 using Steady = std::chrono::steady_clock;
+/// Half a revolution in radians for heading wrap and reverse travel.
 constexpr double pi = 3.14159265358979323846;
+/// Maximum motion sampling gap in seconds for GNSS course alignment.
 constexpr double course_motion_window = 0.15;
+/// Minimum absolute forward speed in metres per second for course-derived heading.
 constexpr double course_min_speed = 0.1;
+/// Maximum turn rate in radians per second for near-straight course observations.
 constexpr double course_max_yaw_rate = 0.15;
+/// Upper bound on the wheel and gyro alignment window.
 constexpr double heading_motion_window = 0.15;       // seconds
+/// Averaging time for comparing encoder and gyro turn rates.
 constexpr double heading_rate_filter_time = 0.12;    // seconds
+/// Limit on accumulated heading error and disagreement with the filter.
 constexpr double max_heading_uncertainty = 0.30;    // radians
+/// Turn rate discrepancy tolerated without corroborating rotation.
 constexpr double max_unmatched_yaw_rate = 0.12;      // radians per second
+/// Additional discrepancy allowed when both sensors observe the same turn.
 constexpr double wheel_slip_allowance = 0.85;        // fraction of shared turn rate
+/// Constant contribution to integrated gyro uncertainty.
 constexpr double gyro_residual_bias = 0.003;         // radians per second
+/// Rate-dependent contribution to integrated gyro uncertainty.
 constexpr double gyro_scale_uncertainty = 0.01;      // fraction of measured angular velocity
 
 struct Sample {
@@ -70,10 +81,12 @@ struct TrackedHeading {
   double average_wheel = 0;
 };
 
+/// Convert a ROS stamp to fractional seconds for observation matching.
 double seconds(const builtin_interfaces::msg::Time& time) {
   return rclcpp::Time(time).seconds();
 }
 
+/// Encode a planar yaw in radians as a unit quaternion.
 geometry_msgs::msg::Quaternion quaternion(double yaw) {
   geometry_msgs::msg::Quaternion result;
   result.z = std::sin(yaw / 2);
@@ -81,6 +94,7 @@ geometry_msgs::msg::Quaternion quaternion(double yaw) {
   return result;
 }
 
+/// Build a stamped planar transform from the header frame to the requested child.
 TransformStamped transform(const std_msgs::msg::Header& header, const std::string& child, double x, double y,
                            double yaw) {
   TransformStamped t;
@@ -94,6 +108,7 @@ TransformStamped transform(const std_msgs::msg::Header& header, const std::strin
 
 class ReferenceNode : public rclcpp::Node {
  public:
+  /// Configure the reference estimator, sensor subscriptions and optional comparison outputs.
   ReferenceNode() : Node("localization"), tf_(*this) {
     max_age_ = declare_parameter("sensor_timeout", 1.0);
     max_sigma_ = declare_parameter("max_gps_accuracy", 0.2);
@@ -266,6 +281,7 @@ class ReferenceNode : public rclcpp::Node {
   }
 
  private:
+  /// Gate GNSS input and clear pending position and heading evidence on a mode change.
   void set_gnss(bool enable) {
     if (gps_enabled_ != enable) {
       fix_good_ = false;
@@ -276,17 +292,20 @@ class ReferenceNode : public rclcpp::Node {
     }
     gps_enabled_ = enable;
   }
+  /// Bound both ROS sample age and elapsed steady time since receipt.
   bool fresh(const Sample& sample, double timeout) const {
     const double age = now().seconds() - sample.stamp;
     return sample.stamp >= 0 && age >= -0.02 && age <= timeout &&
            std::chrono::duration<double>(Steady::now() - sample.received).count() <= timeout;
   }
+  /// Replace the last sample only with a fresh, advancing timestamp.
   bool accept(Sample& sample, const builtin_interfaces::msg::Time& stamp) {
     Sample candidate{seconds(stamp), Steady::now()};
     if (candidate.stamp <= sample.stamp || !fresh(candidate, max_age_)) return false;
     sample = candidate;
     return true;
   }
+  /// Drop position confidence and recovery history on a new invalid fix.
   void invalidate_fix(const builtin_interfaces::msg::Time& stamp) {
     if (accept(last_fix_input_, stamp)) {
       fix_good_ = false;
@@ -294,6 +313,7 @@ class ReferenceNode : public rclcpp::Node {
       recovery_.reset();
     }
   }
+  /// Fuse vehicle heading only with an accepted position from the same receiver epoch.
   void update_vehicle_heading() {
     if (!vehicle_heading_) return;
     if (!fresh(vehicle_heading_stamp_, max_age_) || vehicle_heading_stamp_.stamp < last_fix_input_.stamp) {
@@ -304,6 +324,7 @@ class ReferenceNode : public rclcpp::Node {
     heading(vehicle_heading_->yaw_rad, vehicle_heading_->variance_rad2, vehicle_heading_stamp_, true);
     vehicle_heading_.reset();
   }
+  /// Validate and unwrap yaw, then seed or correct the filter and update heading evidence.
   void heading(double yaw, double variance, const Sample& sample, bool absolute = false) {
     if (!std::isfinite(yaw) || !std::isfinite(variance) || variance <= 0 || variance > 0.09) return;
     PoseWithCovarianceStamped measured;
@@ -331,6 +352,7 @@ class ReferenceNode : public rclcpp::Node {
       accepted_heading_->publish(measured);
     }
   }
+  /// Append a motion observation and bound history by both sample and arrival time.
   void record_motion(MotionHistory& history, const Sample& sample, double value) {
     history.push_back({sample, value});
     const double keep = 2 * std::min(max_age_, course_motion_window);
@@ -339,6 +361,7 @@ class ReferenceNode : public rclcpp::Node {
       history.pop_front();
     }
   }
+  /// Interpolate a rate only between fresh observations with continuous timing.
   std::optional<double> motion_at(const MotionHistory& history, double stamp, double window) const {
     const auto after = std::lower_bound(history.begin(), history.end(), stamp, [](const auto& motion, double epoch) {
       return motion.observation.stamp < epoch;
@@ -352,23 +375,28 @@ class ReferenceNode : public rclcpp::Node {
     const double elapsed = after->observation.stamp - before->observation.stamp;
     return before->value + (after->value - before->value) * ((stamp - before->observation.stamp) / elapsed);
   }
+  /// Limit the heading alignment interval by the configured sensor age.
   double heading_window() const { return std::min(max_age_, heading_motion_window); }
 
+  /// Check that wheel yaw history starts early enough and still has a fresh tail.
   bool wheel_yaw_available(double stamp) const {
     return !heading_wheels_.empty() && stamp >= heading_wheels_.front().observation.stamp &&
            fresh(heading_wheels_.back().observation, heading_window());
   }
 
+  /// Test sample and arrival gaps against the same continuity window.
   bool continuous(const Sample& before, const Sample& after, double window) const {
     return before.stamp >= 0 && after.stamp - before.stamp <= window &&
            std::chrono::duration<double>(after.received - before.received).count() <= window;
   }
 
+  /// Drop the heading track and retain its failure reason for status reports.
   void lose_tracked_heading(const char* fault) {
     tracked_heading_.reset();
     last_heading_fault_ = fault;
   }
 
+  /// Seed independent heading tracking from a fresh, precise yaw backed by wheel observations.
   bool anchor_heading(double yaw, double variance, const Sample& sample) {
     if (!fresh(sample, heading_window()) || !wheel_yaw_available(sample.stamp) || !std::isfinite(variance) ||
         variance <= 0 || variance >= max_heading_uncertainty * max_heading_uncertainty) return false;
@@ -379,10 +407,12 @@ class ReferenceNode : public rclcpp::Node {
     return tracked_heading_.has_value();
   }
 
+  /// Bound angular error growth in radians per second from residual bias and scale uncertainty.
   static double gyro_error_rate(double gyro) {
     return gyro_residual_bias + gyro_scale_uncertainty * std::abs(gyro);
   }
 
+  /// Integrate gyro samples as wheel data arrives, dropping confidence on gaps or inconsistent turns.
   void update_tracked_heading() {
     if (!tracked_heading_) return;
     const double window = heading_window();
@@ -422,6 +452,7 @@ class ReferenceNode : public rclcpp::Node {
       lose_tracked_heading("HEADING_CONFIDENCE_EXHAUSTED");
   }
 
+  /// Return a tracking fault or null after comparing heading estimates at a common epoch.
   const char* tracked_heading_fault() {
     if (!tracked_heading_) return last_heading_fault_;
     const auto& track = *tracked_heading_;
@@ -443,6 +474,7 @@ class ReferenceNode : public rclcpp::Node {
     const auto residual = std::abs(std::remainder(filter_.getState().theta() - yaw, 2 * pi));
     return uncertainty + residual < max_heading_uncertainty ? nullptr : "HEADING_CONFIDENCE_EXHAUSTED";
   }
+  /// Match GNSS course to a fix and interpolated motion before correcting for the antenna offset.
   void update_course() {
     if (!course_) return;
     const double stamp = course_stamp_.stamp;
@@ -485,8 +517,7 @@ class ReferenceNode : public rclcpp::Node {
     double x, y, stamp;
     unsigned count;
   };
-  // After an outage, require a cluster of fixes near the independent wheel/IMU
-  // prediction. Repeated stationary outliers cannot move the map origin.
+  /// Require three consistent fixes near the wheel and IMU prediction after a GNSS outage.
   bool reacquired(double x, double y, double stamp) {
     const auto& state = filter_.getState();
     const auto yaw = state.theta();
@@ -508,6 +539,7 @@ class ReferenceNode : public rclcpp::Node {
     recovery_ = Recovery{x, y, stamp, count};
     return count >= 3;
   }
+  /// Gate a position update by uncertainty and travel, then test straight-line motion for heading.
   bool position(const builtin_interfaces::msg::Time& stamp, double x, double y, double varx, double vary) {
     if (!accept(last_fix_input_, stamp)) return false;
     fix_good_ = false;
@@ -581,6 +613,7 @@ class ReferenceNode : public rclcpp::Node {
       baseline_.reset();
     return true;
   }
+  /// Advance filter and odometry on timed gyro samples paired with fresh wheel speed.
   void imu(const Imu& msg) {
     const double angular = msg.angular_velocity.z - gyro_bias_;
     if (!std::isfinite(angular) || std::abs(angular) > 12) return;
@@ -636,6 +669,7 @@ class ReferenceNode : public rclcpp::Node {
     tf_.sendTransform(transform(header, "odom", state.x_pos() - std::cos(angle) * ox_ + std::sin(angle) * oy_,
                                 state.y_pos() - std::sin(angle) * ox_ - std::cos(angle) * oy_, angle));
   }
+  /// Publish independent validity flags for odometry, dock pose, position and heading.
   void publish_status() {
     update_course();
     update_tracked_heading();
@@ -708,6 +742,7 @@ class ReferenceNode : public rclcpp::Node {
 };
 }  // namespace
 
+/// Spin the reference localization node until ROS shutdown.
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<ReferenceNode>());

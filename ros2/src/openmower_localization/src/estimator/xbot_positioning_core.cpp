@@ -55,12 +55,6 @@ const xbot::positioning::StateT &
 xbot::positioning::xbot_positioning_core::updateSpeed(double vx, double vr, double covariance) {
     speed_m.vx() = vx;
     speed_m.vr() = vr;
-//
-//    Kalman::Covariance<SpeedMeasurementT> c;
-//    c.setIdentity();
-//    c *= covariance;
-//
-//    sm.setCovariance(c);
 
     return ekf.update(sm, speed_m);
 }
@@ -74,10 +68,6 @@ const Kalman::Covariance<xbot::positioning::StateT> &xbot::positioning::xbot_pos
 }
 
 xbot::positioning::xbot_positioning_core::xbot_positioning_core() {
-//    Kalman::Covariance<StateT> c;
-//    c.setIdentity();
-//    c *= 0.001;
-//    sys.setCovariance(c);
     setState(0,0,0,0,0);
 }
 

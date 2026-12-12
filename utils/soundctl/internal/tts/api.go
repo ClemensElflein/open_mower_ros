@@ -12,17 +12,13 @@ import (
 	"time"
 )
 
-// This file is the HTTP plumbing the two hosted engines share. Everything engine
-// specific (endpoint, payload, which header carries the key) stays in
-// elevenlabs.go and cartesia.go; the retry policy, the status classification, the
-// body limit and the error wording live here once.
-
+// Both hosted engines share the request budget and response size limit.
 const (
 	// DefaultRetryDelay is the first backoff step before a retry.
 	DefaultRetryDelay = 2 * time.Second
-	// maxAttempts bounds the retries on 429/5xx and network errors.
+	// maxAttempts includes the first request and all subsequent retries.
 	maxAttempts = 3
-	// defaultMaxBody bounds a response when a request does not say otherwise.
+	// defaultMaxBody limits bytes read when a request omits a response size limit.
 	defaultMaxBody = 32 << 20
 )
 
@@ -130,6 +126,7 @@ func (a apiClient) errorf(format string, args ...any) error {
 	return fmt.Errorf(a.Name+": "+format, args...)
 }
 
+// baseURL selects the configured endpoint or the engine default for a blank override.
 func (a apiClient) baseURL() string {
 	if strings.TrimSpace(a.BaseURL) != "" {
 		return a.BaseURL
@@ -137,6 +134,7 @@ func (a apiClient) baseURL() string {
 	return a.DefaultURL
 }
 
+// httpClient returns the injected client or constructs one with the engine timeout.
 func (a apiClient) httpClient() *http.Client {
 	if a.Client != nil {
 		return a.Client
@@ -144,6 +142,7 @@ func (a apiClient) httpClient() *http.Client {
 	return &http.Client{Timeout: a.Timeout}
 }
 
+// retryDelay chooses the initial interval for exponential backoff.
 func (a apiClient) retryDelay() time.Duration {
 	if a.RetryDelay > 0 {
 		return a.RetryDelay
@@ -155,6 +154,7 @@ func (a apiClient) retryDelay() time.Duration {
 // transport errors); a 401/422 will not get better by retrying.
 type retryableError struct{ error }
 
+// retryable reports whether the error chain marks a transient failure.
 func retryable(err error) bool {
 	var r retryableError
 	return errors.As(err, &r)
@@ -188,8 +188,7 @@ func isWAV(b []byte) bool {
 	return len(b) > 12 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WAVE"
 }
 
-// errorText shortens and flattens an error body for the log line. The API key is
-// sent in a header, never in the body, so nothing secret can leak here.
+// errorText flattens a response body and truncates it to 300 bytes for a log line.
 func errorText(body []byte) string {
 	s := strings.Join(strings.Fields(string(body)), " ")
 	if s == "" {

@@ -7,9 +7,13 @@ import time
 from .full import LOG_CODES, MAX_EVENTS, MAX_POINTS, MAX_RUN_SECONDS, MISSION_STATES, make_report
 from .local import parse_json, read_limited
 
+#: Mission states in which a newly observed job may start a FULL capture.
 START_STATES = {'Undocking', 'Acquire', 'Planning'}
+#: Mission states that close the current run even if its job ID is unchanged.
 END_STATES = {'Docked', 'Ready', 'Emergency'}
+#: Local data, format and storage failures that can interrupt optional capture.
 COLLECTION_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
+#: Detailed local causes exported under the common HEADING_UNCONFIRMED code.
 LOCAL_HEADING_CODES = frozenset({
     'HEADING_MOTION_STALE', 'HEADING_MOTION_UNAVAILABLE', 'HEADING_MOTION_DISAGREEMENT',
     'HEADING_CONFIDENCE_EXHAUSTED',
@@ -17,7 +21,10 @@ LOCAL_HEADING_CODES = frozenset({
 
 
 class RunCapture:
+    """Collect bounded plan, path and event data for a job that starts after consent."""
+
     def __init__(self, path, *, clock=time.monotonic):
+        """Set up an idle capture with a map source and a clock for relative timestamps."""
         self.map_path = path
         self.clock = clock
         self.last_job = None
@@ -35,6 +42,7 @@ class RunCapture:
         self.last_faults = set()
 
     def mission(self, job, state, blade_off_test):
+        """Track job boundaries and state transitions and return any completed report."""
         if self.last_job is None:
             # The first snapshot may be transient-local from before consent.
             self.last_job = job
@@ -51,6 +59,7 @@ class RunCapture:
         return report
 
     def _start(self, job):
+        """Snapshot the map and its revision before collecting samples for a new job."""
         try:
             document = parse_json(read_limited(self.map_path, 4 * 1024 * 1024))
             canonical = json.dumps(document, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
@@ -69,6 +78,7 @@ class RunCapture:
         self.last_faults = set()
 
     def _finish(self):
+        """Build a report only with a plan and trace and always release the raw run data."""
         self.job = None
         try:
             if len(self.trace) >= 2 and self.plans:
@@ -84,6 +94,7 @@ class RunCapture:
         return None
 
     def plan(self, message):
+        """Retain each matching plan once, invalidating a run that exceeds its point budget."""
         if self.job is None or len(message) > 1024 * 1024:
             return
         try:
@@ -106,6 +117,7 @@ class RunCapture:
             return
 
     def _invalidate(self):
+        """Discard an incomplete or oversized run without producing a report."""
         self.job = None
         self.document = None
         self.plans.clear()
@@ -113,6 +125,7 @@ class RunCapture:
         self.events.clear()
 
     def pose(self, x, y, yaw, velocity):
+        """Sample map position, yaw and optional velocity at most twice per second."""
         if self.job is not None:
             now = self.clock()
             if now - self.start > MAX_RUN_SECONDS or len(self.trace) >= 8000:
@@ -121,10 +134,12 @@ class RunCapture:
                 self.trace.append({'point': [x, y], 'heading': yaw, 'velocity': velocity, 'at': now})
 
     def _event(self, event_type, **kwargs):
+        """Append a timestamped event while the run is active and within its event budget."""
         if self.job is not None and len(self.events) < MAX_EVENTS:
             self.events.append({'type': event_type, 'at': self.clock(), **kwargs})
 
     def blade(self, valid, rpm):
+        """Record transitions between measured motion, standstill and unknown feedback."""
         if self.job is not None:
             state = ('measured_moving' if abs(rpm) >= 1.0 else 'measured_stationary') if valid else 'unconfirmed'
             if state != self.last_blade:
@@ -132,6 +147,7 @@ class RunCapture:
                 self.last_blade = state
 
     def faults(self, codes):
+        """Add newly observed reportable faults after grouping local heading failures."""
         if self.job is not None:
             allowed = LOG_CODES.intersection('HEADING_UNCONFIRMED' if code in LOCAL_HEADING_CODES else code
                                              for code in codes)

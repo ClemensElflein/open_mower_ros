@@ -17,14 +17,20 @@ from .local import read_limited, sync_directory
 from .low_policy import MAX_DAP_BYTES, WINDOW, low_deployment, packet_window
 from .privacy import SENDER_SOCKET, _https_address, deployment
 
+#: Installed OHTTP helper used for encapsulation and response validation.
 CODEC = '/usr/local/bin/openmower-telemetry-codec'
+#: Maximum payload length in bytes for a local length-prefixed frame.
 MAX_FRAME = 512 * 1024 + 4096
+#: Delivery attempt limit for each queued FULL report.
 MAX_ATTEMPTS = 3
+#: Media type for encrypted requests sent to the relay.
 OHTTP_REQUEST = 'message/ohttp-req'
+#: Required media type for an encrypted relay response.
 OHTTP_RESPONSE = 'message/ohttp-res'
 
 
 def read_frame(stream, limit=MAX_FRAME):
+    """Read a big-endian length and reject oversized or incomplete frame data."""
     size = stream.read(4)
     if len(size) != 4:
         raise ValueError('Missing frame size')
@@ -38,12 +44,14 @@ def read_frame(stream, limit=MAX_FRAME):
 
 
 def write_frame(stream, data):
+    """Write and flush a payload with its four-byte big-endian length prefix."""
     stream.write(len(data).to_bytes(4, 'big'))
     stream.write(data)
     stream.flush()
 
 
 def post_oblivious(relay, ciphertext, timeout=4, tls=None):
+    """Post ciphertext to the relay and return a bounded OHTTP response or None."""
     connection = http.client.HTTPSConnection(relay.hostname, relay.port, timeout=timeout,
                                              context=tls or ssl.create_default_context())
     try:
@@ -62,11 +70,13 @@ def post_oblivious(relay, ciphertext, timeout=4, tls=None):
 
 
 def send_ohttp(profile, report, *, codec=CODEC, post=post_oblivious):
+    """Validate a FULL report and require the receiver's acceptance status."""
     decode_report(report)
     return _send_encapsulated(profile, report, 'client', {202}, codec, post)
 
 
 def send_dap_ohttp(profile, payload, *, codec=CODEC, post=post_oblivious, now=None):
+    """Check the metric and window before forwarding a LOW packet to its DAP leader."""
     raw_metric, separator, packet = payload.partition(b'\0')
     if not separator or len(raw_metric) > 24 or len(packet) > MAX_DAP_BYTES:
         return False
@@ -82,6 +92,7 @@ def send_dap_ohttp(profile, payload, *, codec=CODEC, post=post_oblivious, now=No
 
 
 def _send_encapsulated(profile, payload, operation, accepted, codec, post):
+    """Exchange ciphertext through the relay and check the codec's inner response status."""
     receiver = _https_address(profile['receiver'])
     relay = _https_address(profile['relay'])
     if receiver.hostname == relay.hostname:
@@ -105,6 +116,7 @@ def _send_encapsulated(profile, payload, operation, accepted, codec, post):
 
 
 def local_send(report, revision, path=SENDER_SOCKET):
+    """Submit a prepared report and deployment revision to the local delivery worker."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(12)
         conn.connect(str(path))
@@ -117,6 +129,7 @@ class Outbox:
     """Started only after an active consent and qualified receiver have been observed."""
 
     def __init__(self, privacy, epoch, *, exchange=local_send):
+        """Start a background worker tied to one FULL consent epoch."""
         self.privacy = privacy
         self.epoch = epoch
         self.exchange = exchange
@@ -126,15 +139,18 @@ class Outbox:
         self.thread.start()
 
     def offer(self, report):
+        """Hand off a report without blocking, dropping it if the pending slot is full."""
         try:
             self.pending.put_nowait(report)
         except queue.Full:
             pass
 
     def close(self):
+        """Signal the worker to stop accepting delivery attempts."""
         self.finished.set()
 
     def _loop(self):
+        """Persist offered reports and schedule randomized attempts independently of arrivals."""
         random = secrets.SystemRandom()
         next_attempt = time.monotonic() + random.uniform(60, 300)
         while not self.finished.is_set():
@@ -153,6 +169,7 @@ class Outbox:
                 next_attempt = time.monotonic() + random.uniform(60, 300)
 
     def attempt(self):
+        """Recheck consent under lock and try one eligible report within its retry budget."""
         try:
             with self.privacy.lock():
                 epoch, profile = self.privacy.grant()
@@ -183,6 +200,7 @@ class Outbox:
 
 
 def main():
+    """Handle a single socket-activated request using its matching deployment revision."""
     # systemd connects stdin and stdout to the private Unix socket. The service
     # sees one prepared report and deployment policy, with no mower config/data.
     full_profile, low_profile = deployment(), low_deployment(_https_address)

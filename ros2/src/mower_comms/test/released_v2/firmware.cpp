@@ -24,25 +24,31 @@ using namespace xbot::service;
 using xbot::datatypes::RpcStatus;
 namespace ids = xbot::service_ids;
 
-// Released firmware MotorDriver::ESCState::ESCStatus bytes (before xbot enums).
+/// Released MotorDriver byte for a healthy idle controller.
 constexpr uint8_t esc_ok = 200;
+/// Released MotorDriver byte for a running controller.
 constexpr uint8_t esc_running = 201;
+/// Unrecognized status byte used to test rejection of malformed feedback.
 constexpr uint8_t esc_malformed = 204;
 
 class Meta final : public MetaServiceBase {
  public:
+  /// Configure the fixture's firmware string and optional major-version RPC.
   Meta(std::string_view firmware, bool major_supported)
       : MetaServiceBase(ids::META), firmware_(firmware), major_supported_(major_supported) {}
 
+  /// Check that the client has committed the expected robot variant.
   bool has_configured_variant(std::string_view expected) const {
     if (!__atomic_load_n(&RobotFirmware.valid, __ATOMIC_ACQUIRE)) return false;
     return std::string_view(RobotFirmware.value, RobotFirmware.length) == expected;
   }
 
  private:
+  /// Return the firmware tag selected by the wire test.
   void RPCGetFirmwareVersion(uint16_t id, char*, uint16_t*) override {
     SendRpcResponse(id, RpcStatus::SUCCESS, firmware_.data(), firmware_.size());
   }
+  /// Answer supported major-version requests and simulate a timeout otherwise.
   void RPCGetMajorVersion(uint16_t id) override {
     if (!major_supported_) return;
     constexpr uint16_t major = 1;
@@ -54,12 +60,15 @@ class Meta final : public MetaServiceBase {
 
 class Emergency final : public EmergencyServiceBase {
  public:
+  /// Register the fixture's emergency reason service.
   Emergency() : EmergencyServiceBase(ids::EMERGENCY) {}
 
  private:
+  /// Update the simulated reason mask from a complete add and clear pair.
   void OnHighLevelEmergencyChanged(const uint16_t* values, uint32_t length) override {
     if (length == 2) reasons_.store(static_cast<uint16_t>((reasons_.load() | values[0]) & ~values[1]));
   }
+  /// Publish the current emergency bits on the scheduled heartbeat.
   void tick() { SendEmergencyReason(reasons_.load()); }
   std::atomic<uint16_t> reasons_{};
   ManagedSchedule schedule_{scheduler_, IsRunning(), 50'000,
@@ -68,10 +77,12 @@ class Emergency final : public EmergencyServiceBase {
 
 class Drive final : public DiffDriveServiceBase {
  public:
+  /// Monitor fixture files that request malformed status or externally induced motion.
   Drive(const std::filesystem::path& malformed, const std::filesystem::path& pushed)
       : DiffDriveServiceBase(ids::DIFF_DRIVE), malformed_(malformed), pushed_(pushed) {}
 
  private:
+  /// Remember planar demand and signal the first nonzero command to the test harness.
   void OnControlTwistChanged(const double* values, uint32_t length) override {
     if (length != 6) return;
     linear_.store(values[0]);
@@ -80,6 +91,7 @@ class Drive final : public DiffDriveServiceBase {
       std::osyncstream(std::cout) << "Nonzero drive command" << std::endl;
     }
   }
+  /// Emulate signed wheel feedback and configurable ESC status in one drive transaction.
   void tick() {
     const bool malformed = std::filesystem::exists(malformed_);
     double velocity[]{linear_.load(), 0, 0, 0, 0, 0};
@@ -114,14 +126,17 @@ class Drive final : public DiffDriveServiceBase {
 
 class Mower final : public MowerServiceBase {
  public:
+  /// Configure independent malformed-status and missing-RPM test controls.
   Mower(const std::filesystem::path& malformed, const std::filesystem::path& rpm_missing)
       : MowerServiceBase(ids::MOWER), malformed_(malformed), rpm_missing_(rpm_missing) {}
 
  private:
+  /// Record the requested duty and log changes for the harness.
   void OnMowerSpeedChanged(const float& value) override {
     const auto previous = duty_.exchange(value);
     if (value != previous) std::osyncstream(std::cout) << "Mower duty " << value << std::endl;
   }
+  /// Publish duty-dependent blade feedback with optional status and RPM faults.
   void tick() {
     const bool malformed = std::filesystem::exists(malformed_);
     const auto duty = duty_.load();
@@ -143,10 +158,12 @@ class Mower final : public MowerServiceBase {
 
 class Power final : public PowerServiceBase {
  public:
+  /// Attach the fixture's missing-voltage switch to the power service.
   explicit Power(const std::filesystem::path& voltage_missing)
       : PowerServiceBase(ids::POWER), voltage_missing_(voltage_missing) {}
 
  private:
+  /// Simulate charger communication loss with a cached reading and no ADC fallback.
   void tick() {
     const bool unavailable = std::filesystem::exists(voltage_missing_);
     const std::string_view state = unavailable ? "Comms Error" : "Idle";
@@ -165,9 +182,11 @@ class Power final : public PowerServiceBase {
 
 class Imu final : public ImuServiceBase {
  public:
+  /// Register the stationary IMU fixture.
   Imu() : ImuServiceBase(ids::IMU) {}
 
  private:
+  /// Send a nine-axis sample with gravity along positive Z.
   void tick() {
     const double values[]{0, 0, 9.81, 0, 0, 0, 0, 0, 0};
     SendAxes(values, 9);
@@ -178,9 +197,11 @@ class Imu final : public ImuServiceBase {
 
 class Bms final : public BmsServiceBase {
  public:
+  /// Register the smart battery fixture for the selected schema.
   Bms() : BmsServiceBase(ids::BMS) {}
 
  private:
+  /// Emit schema-specific pack fields, including ambiguous extra bytes on BMS v1.
   void tick() {
     const float cells[]{3.5F, 3.75F};
     StartTransaction();
@@ -202,6 +223,7 @@ class Bms final : public BmsServiceBase {
     CommitTransaction();
   }
 #ifndef RELEASED_BMS_V1
+  /// Return a fixed JSON pack identity on schemas supporting device information.
   void RPCGetDeviceInfo(uint16_t id, char*, uint16_t*) override {
     constexpr std::string_view identity = R"({"name":"wire fixture"})";
     SendRpcResponse(id, RpcStatus::SUCCESS, identity.data(), identity.size());
@@ -212,6 +234,7 @@ class Bms final : public BmsServiceBase {
 };
 }  // namespace
 
+/// Run a released-schema peer on loopback, starting peripherals after robot configuration.
 int main(int argc, char** argv) {
   if (argc != 8) return 2;
   const std::string_view firmware = argv[1];

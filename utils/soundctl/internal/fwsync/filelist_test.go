@@ -9,11 +9,13 @@ import (
 // Mirror of the FileList wire layout (services/file_service.json): every entry is
 // a NUL padded char[132] path plus the uint32 hash of its sidecar.
 const (
-	testListPathLen   = 132
-	testListEntryLen  = testListPathLen + 4
-	testListHeaderLen = 8
+	testListPathLen   = 132                 // Padded pathname width in bytes.
+	testListEntryLen  = testListPathLen + 4 // Path plus the four-byte hash.
+	testListHeaderLen = 8                   // Directory size and page count.
 )
 
+// TestParseFileListPayload checks that page length, directory size and file hash stay
+// distinct.
 func TestParseFileListPayload(t *testing.T) {
 	// Payload: total=2, count=1, one entry.
 	payload := make([]byte, testListHeaderLen+testListEntryLen)
@@ -40,6 +42,7 @@ func TestParseFileListPayload(t *testing.T) {
 	}
 }
 
+// TestParseFileListPayloadEmpty accepts a header-only response for an empty directory.
 func TestParseFileListPayloadEmpty(t *testing.T) {
 	payload := make([]byte, testListHeaderLen)
 	binary.LittleEndian.PutUint32(payload[0:4], 0)
@@ -54,8 +57,8 @@ func TestParseFileListPayloadEmpty(t *testing.T) {
 	}
 }
 
+// TestParseFileListPayloadTruncated rejects a missing entry promised by the header.
 func TestParseFileListPayloadTruncated(t *testing.T) {
-	// total=1 but the entry payload is cut off → must error, not panic.
 	payload := make([]byte, testListHeaderLen)
 	binary.LittleEndian.PutUint32(payload[0:4], 1)
 	binary.LittleEndian.PutUint32(payload[4:8], 1)
@@ -65,6 +68,7 @@ func TestParseFileListPayloadTruncated(t *testing.T) {
 	}
 }
 
+// TestParseFileListPayloadLongPath preserves a path at the maximum firmware length.
 func TestParseFileListPayloadLongPath(t *testing.T) {
 	// A path exactly at the schema limit of FileWrite.Path (128 characters), NUL terminated
 	// inside the 132-byte field: the 4 bytes behind it stay zero (terminator + alignment).

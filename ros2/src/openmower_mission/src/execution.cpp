@@ -18,27 +18,41 @@ namespace openmower_mission {
 namespace {
 
 using namespace std::chrono_literals;
+/// Grace interval for the usual result callback after terminal status appears.
 constexpr auto kResultRetryDelay = 250ms;
+/// Maximum wait for a terminal goal's result before reporting missing completion evidence.
 constexpr auto kResultTimeout = 2s;
+/// Initial spacing between cancellation attempts for a journaled goal.
 constexpr auto kRecoveryCancelInterval = 500ms;
+/// Retry spacing after the initial burst of cancellation requests.
 constexpr auto kRecoverySlowInterval = 4s;
+/// Lifetime of an unanswered cancellation request before it can be replaced.
 constexpr auto kRecoveryReplyTimeout = 1s;
+/// Number of cancellation attempts at the initial retry rate.
 constexpr unsigned kFastRecoveryAttempts = 5;
+/// Cancellation attempt budget for each newly observed goal phase.
 constexpr unsigned kRecoveryAttempts = 12;
+/// Maximum wait for the transform of a queued controller pose.
 constexpr auto kTrackingTransformWait = 200ms;
+/// Upper bound on ordered observations waiting for transforms.
 constexpr std::size_t kMaxPendingTrackingObservations = 16;
+/// Target distance in metres for each approach recovery leg.
 constexpr double kRecoveryDistance = 0.18;
+/// Speed magnitude in metres per second for approach recovery.
 constexpr double kRecoverySpeed = 0.08;
 
+/// Project a ROS pose onto the planar tracking coordinates.
 Point point(const geometry_msgs::msg::Pose& pose) {
   return {pose.position.x, pose.position.y};
 }
 
+/// Check the position tolerance and a wrapped yaw error within 0.35 radians.
 bool aligned(const geometry_msgs::msg::Pose& actual, const geometry_msgs::msg::Pose& target, double tolerance) {
   return distance(point(actual), point(target)) <= tolerance &&
          std::abs(std::remainder(yaw(actual) - yaw(target), 2 * std::numbers::pi)) <= 0.35;
 }
 
+/// Serialize a goal UUID as fixed-width lowercase hexadecimal for the checkpoint.
 std::string uuid_text(const rclcpp_action::GoalUUID& id) {
   std::ostringstream result;
   result << std::hex << std::setfill('0');
@@ -46,11 +60,13 @@ std::string uuid_text(const rclcpp_action::GoalUUID& id) {
   return result.str();
 }
 
+/// Recognize succeeded, cancelled or aborted ROS action statuses.
 bool terminal_status(std::int8_t status) {
   using Status = action_msgs::msg::GoalStatus;
   return status >= Status::STATUS_SUCCEEDED && status <= Status::STATUS_ABORTED;
 }
 
+/// Preserve fractional seconds when comparing configured timeouts with steady durations.
 std::chrono::duration<double> seconds(double duration) {
   return std::chrono::duration<double>(duration);
 }

@@ -1,3 +1,5 @@
+"""Launch one mower installation using its hardware or simulation profile."""
+
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import os
@@ -33,10 +35,12 @@ from openmower_bringup.sound_sync import sound_parameters
 
 
 def share(package):
+    """Resolve the installed share directory for a ROS package."""
     return Path(get_package_share_directory(package))
 
 
 def seed_simulation_map(path, seed):
+    """Install a complete starter map only if the destination is still free."""
     # A simultaneous bringup must never replace a user-created map.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent) as tmp:
@@ -51,6 +55,7 @@ def seed_simulation_map(path, seed):
 
 
 def start(context):
+    """Resolve launch options, prepare installation files and select the profile's nodes."""
     option = lambda key: LaunchConfiguration(key).perform(context)
     config_path = Path(option("config")).expanduser().resolve()
     cfg = read_yaml(config_path)
@@ -71,6 +76,7 @@ def start(context):
         bundled = Path(get_package_prefix("openmower_bringup")) / "bin" / bridge_binary
         if bundled.is_file():
             bridge_binary = str(bundled)
+    # Keep Gazebo's map-derived yard separate from the synthetic simulation fixture.
     if simulated:
         default_data_name = "ros2-gazebo" if map_derived_yard else "ros2-simulation"
         default_data = Path.home() / ".local/share/openmower" / default_data_name
@@ -101,10 +107,12 @@ def start(context):
         )
 
     def node(package, executable, values, *, respawn=True):
+        """Apply the shared clock setting and optional two-second respawn delay."""
         return Node(package=package, executable=executable, output="screen", parameters=[values, common],
                     respawn=respawn, respawn_delay=2.0)
 
     def include(package, filename, args):
+        """Pass arguments to a Python launch file from an installed package."""
         src = PythonLaunchDescriptionSource(str(share(package) / "launch" / filename))
         return IncludeLaunchDescription(src, launch_arguments=args.items())
 
@@ -131,6 +139,7 @@ def start(context):
             if initial_pose is not None:
                 plant_args["initial_pose"] = yaml.safe_dump(initial_pose, default_flow_style=True).strip()
 
+        # V1 uses the serial emulator and native bridge. Gazebo supplies only the plant.
         if simulated_firmware == "v1":
             from openmower_bringup.v1_simulation import v1_simulation_actions
 
@@ -179,6 +188,7 @@ def start(context):
     else:
         if sound is not None:
             actions.append(node("openmower_bringup", "sound_sync", sound, respawn=False))
+    # Route manual input through teleop so only the selected source reaches the mission.
     if option("start_mission") == "true":
         actions.extend([
             node("openmower_teleop", "teleop_node", params["teleop"]),
@@ -252,6 +262,7 @@ def start(context):
 
 
 def generate_launch_description():
+    """Declare mower launch options and defer profile selection until launch time."""
     root = share("openmower_bringup")
     return LaunchDescription(
         [

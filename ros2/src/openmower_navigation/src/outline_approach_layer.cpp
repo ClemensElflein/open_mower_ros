@@ -17,6 +17,7 @@ namespace openmower_navigation {
 class OutlineApproachLayer final : public nav2_costmap_2d::Layer
 {
 public:
+  /// Subscribe to recent, ordered approach requests and advertise placement acknowledgements.
   void onInitialize() override
   {
     auto node = node_.lock();
@@ -38,11 +39,15 @@ public:
     enabled_ = true;
   }
 
+  /// Enable the lifecycle publisher for applied obstacle poses.
   void activate() override {applied_->on_activate();}
+  /// Suspend publication of placement acknowledgements.
   void deactivate() override {applied_->on_deactivate();}
 
+  /// Keep generic costmap clearing from removing the mission's approach constraint.
   bool isClearable() override {return false;}
 
+  /// Discard the pending placement and mark the layer current.
   void reset() override
   {
     std::lock_guard lock(mutex_);
@@ -50,6 +55,7 @@ public:
     current_ = true;
   }
 
+  /// Include both footprints in the update region and expire stale or invalid placements.
   void updateBounds(double, double, double, double * min_x, double * min_y,
                     double * max_x, double * max_y) override
   {
@@ -86,6 +92,7 @@ public:
     include(*active_);
   }
 
+  /// Mark lethal cells around the approach while leaving rear access open, then acknowledge placement.
   void updateCosts(nav2_costmap_2d::Costmap2D & map, int min_i, int min_j,
                    int max_i, int max_j) override
   {

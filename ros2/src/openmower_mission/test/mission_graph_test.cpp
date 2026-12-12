@@ -4,6 +4,7 @@
 
 using namespace openmower_mission;
 
+/// Check command and event coverage against the XML chart and execute a representative mission route.
 int main(int argc, char** argv) {
   if (argc != 2) throw std::invalid_argument("Provide the mission XML");
   Conditions c;

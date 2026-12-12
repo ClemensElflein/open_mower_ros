@@ -103,6 +103,7 @@ struct StatusEvent
   std::string message;
 };
 
+/// Return the uppercase status name published by the ROS node, defaulting to INFO.
 std::string toString(StatusCode code);
 
 enum class FailureCategory
@@ -118,12 +119,18 @@ public:
   using DataCallback = std::function<void(const std::vector<std::uint8_t>&)>;
   using StatusCallback = std::function<void(const StatusEvent&)>;
 
+  /// Store caster settings and reserve parsing space without opening a connection.
   explicit NtripClient(NtripClientConfig config);
+  /// Stop the client and close the worker notification pipe.
   ~NtripClient();
 
+  /// Launch the worker and callback dispatcher. A data callback is required and only one run may be active.
   bool start(DataCallback data_callback, StatusCallback status_callback = StatusCallback());
+  /// Interrupt socket I/O and stop dispatch, allowing shutdown from a callback.
   void stop();
+  /// Replace the cached uplink position and wake an accepted session. An empty sentence clears it.
   void updateGgaSentence(const std::string& gga_sentence);
+  /// Copy cumulative byte, frame and rejection counters under the client mutex.
   NtripClientCounters getCounters() const;
 
 private:
@@ -179,39 +186,73 @@ private:
     int transport_attempts = 0;
   };
 
+  /// Run caster sessions until stopped or the failed-cycle budget is exhausted.
   void workerLoop();
+  /// Try resolved addresses with optional TLS and return the connected descriptor or -1.
   int connectToCaster();
+  /// Configure trust and optional client identity, then negotiate TLS on the connected socket.
   bool configureTlsForSocket(int socket_fd);
+  /// Transfer socket and TLS ownership out of the active state while holding the client mutex.
   TransportState detachActiveTransportLocked();
+  /// Release detached TLS resources and close the socket outside the client lock.
   void cleanupDetachedTransport(TransportState transport);
+  /// Send the HTTP mountpoint request and classify a failed write as a transport error.
   bool sendRequest(int socket_fd);
+  /// Classify the caster reply, enable accepted uplinks and parse any RTCM bytes read with the headers.
   bool readResponseHeaders(int socket_fd, std::string& headers);
+  /// Service GGA updates and RTCM input with separate deadlines for startup and an active stream.
   bool streamData(int socket_fd);
+  /// Wait for a retry interval in seconds, returning false if shutdown interrupts the wait.
   bool sleepForSeconds(double seconds) const;
+  /// Lazily create a nonblocking pipe for interrupting the worker's socket wait.
   bool ensureWakePipe();
+  /// Release both wake pipe descriptors and clear their stored handles.
   void closeWakePipe();
+  /// Signal pending work without blocking the caller on socket I/O.
   void notifyWorker();
+  /// Consume accumulated notifications so the next socket wait can block.
   void drainWakePipe();
+  /// Launch a dedicated thread to deliver queued data and status events in order.
   void startCallbackDispatcher(DataCallback data_callback, StatusCallback status_callback);
+  /// Request dispatcher shutdown and join it unless called from the dispatcher itself.
   void stopCallbackDispatcher();
+  /// Drain callbacks outside the queue lock and isolate exceptions thrown by client code.
   static void callbackLoop(std::shared_ptr<CallbackDispatcherState> dispatcher);
+  /// Check whether OpenSSL already holds decrypted data for this socket.
   bool hasPendingTlsReadData(int socket_fd) const;
+  /// Send a pending position and report whether the queued generation changed during the send.
   bool sendQueuedGgaIfNeeded(int socket_fd);
+  /// Read from TLS or TCP. Return zero for EOF, -2 for timeout and -1 for other failures.
   ssize_t readSome(int socket_fd, void* buffer, std::size_t buffer_size);
+  /// Write a possibly partial TLS or TCP payload and return the byte count or -1.
   ssize_t writeSome(int socket_fd, const void* buffer, std::size_t buffer_size);
+  /// Send the latest nonempty sentence, clearing only a matching queued generation.
   bool sendCurrentGga(int socket_fd);
+  /// Account for incoming data and retain the newest bytes within the parser buffer limit.
   void processRtcmBytes(const std::uint8_t* data, std::size_t size);
+  /// Queue complete RTCM frames and report stream recovery on the first valid frame.
   bool dispatchRtcmFrames();
+  /// Extract one CRC-verified frame, skipping corrupt bytes and retaining incomplete input.
   bool extractRtcmFrame(std::vector<std::uint8_t>& frame);
+  /// Calculate the RTCM CRC-24Q over the header and payload bytes.
   std::uint32_t computeRtcmChecksum(const std::uint8_t* data, std::size_t size) const;
+  /// Track service failures in the adaptive burst and prolonged-outage windows.
   void recordFailureAttempt();
+  /// Clear the adaptive failure history after a valid frame.
   void resetFailureTracking();
+  /// Reset session counters and framing under lock while retaining the latest GGA position.
   void resetSessionStateLocked();
+  /// Return the stricter delay in seconds from burst limits and prolonged service failure.
   double computeAdaptiveMinimumDelaySec() const;
+  /// Retry partial writes until all bytes are sent, the client stops or the transport fails.
   bool sendRaw(int socket_fd, const std::string& bytes);
+  /// Compute the service retry delay in seconds, applying jitter after the exponential cap.
   double computeBackoffDelaySec(int attempt_number) const;
+  /// Compute the independently configured transport retry delay in seconds with jitter.
   double computeTransportBackoffDelaySec(int attempt_number) const;
+  /// Wait for queue space and transfer a complete frame to the running dispatcher.
   void enqueueDataCallback(std::vector<std::uint8_t> data) const;
+  /// Enqueue a status event in delivery order when a status callback is active.
   void setStatus(StatusCode code, const std::string& status) const;
 
   NtripClientConfig config_;

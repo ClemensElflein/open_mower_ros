@@ -29,15 +29,18 @@ using openmower_interfaces::msg::HardwareTelemetry;
 using AcknowledgeEmergency = openmower_interfaces::srv::AcknowledgeEmergency;
 using namespace xbot::service_ids;
 
+/// Test whether an observation exists and lies within its steady-clock age limit.
 bool fresh(Clock::time_point stamp, Clock::time_point now, Clock::duration max_age) {
   return stamp != Clock::time_point{} && stamp <= now && now - stamp < max_age;
 }
 
+/// Require all core service claims needed by the supervisor.
 bool safety_services_claimed(const Samples& sample) {
   return sample.claimed[META] && sample.claimed[EMERGENCY] && sample.claimed[DIFF_DRIVE] && sample.claimed[MOWER] &&
       sample.claimed[POWER] && sample.claimed[IMU] && sample.claimed[HIGH_LEVEL];
 }
 
+/// Combine fresh ESC status, encoder counts and any matching V1 controller measurements.
 EscTelemetry esc_telemetry(const Samples& sample, size_t index, Clock::time_point now, bool linked) {
   EscTelemetry result;
   result.current = result.rpm = result.temperature_pcb = result.temperature_motor = NAN;
@@ -66,6 +69,7 @@ EscTelemetry esc_telemetry(const Samples& sample, size_t index, Clock::time_poin
   return result;
 }
 
+/// Map available power fields into telemetry, marking missing measurements as NaN.
 ChargerTelemetry charger_telemetry(const PowerReading& reading, bool available) {
   ChargerTelemetry result;
   result.available = available;
@@ -83,6 +87,7 @@ ChargerTelemetry charger_telemetry(const PowerReading& reading, bool available) 
   return result;
 }
 
+/// Expose pack telemetry only while the link and voltage sample are current.
 BmsTelemetry bms_telemetry(const Samples& sample, Clock::time_point now, bool linked) {
   if (linked && fresh_pack(sample.pack, now)) return sample.bms;
   BmsTelemetry result;
@@ -91,6 +96,7 @@ BmsTelemetry bms_telemetry(const Samples& sample, Clock::time_point now, bool li
   return result;
 }
 
+/// Expand firmware reason bits into human-readable emergency diagnostics.
 std::string emergency_description(uint16_t value) {
   const std::pair<uint16_t, const char*> explanations[]{
     {EmergencyReason::LATCH, "latched"}, {EmergencyReason::STOP, "stop pressed"},
@@ -117,6 +123,7 @@ std::string emergency_description(uint16_t value) {
 
 class Supervisor final {
  public:
+  /// Wire command intake, latch acknowledgement and status publication to shared hardware state.
   Supervisor(rclcpp::Node::SharedPtr node, const Settings& config, ChannelState& shared, Channels& channels)
       : node_(std::move(node)), config_(config), shared_(shared), channels_(channels),
         authority_(config.emergency_latch_file, config.commissioned),
@@ -135,6 +142,7 @@ class Supervisor final {
               reply->reason = reply->accepted ? "Acknowledgement requested" : "A fresh, cleared cause and a latched emergency are required";
             })) {}
 
+  /// Persist pending latch changes outside the control lock and record the cutoff on release.
   void store_latch(std::stop_token stop) {
     while (!stop.stop_requested()) {
       std::optional<bool> request;
@@ -156,6 +164,7 @@ class Supervisor final {
     }
   }
 
+  /// Evaluate live hardware evidence, apply command permits and publish status until shutdown.
   void run(std::stop_token stop) {
     Clock::time_point next_heartbeat{}, next_diagnostic{}, next_telemetry{};
     while (!stop.stop_requested() && rclcpp::ok()) {
@@ -313,6 +322,7 @@ class Supervisor final {
   }
 
  private:
+  /// Validate session, frame and timestamp before projecting command age into steady time.
   void command(const ActuatorCommand& msg) {
     const rclcpp::Time stamp(msg.header.stamp, node_->get_clock()->get_clock_type());
     const auto arrival = Clock::now();
@@ -342,6 +352,7 @@ class Supervisor final {
     }
   }
 
+  /// Publish hardware faults, power sources and sensor availability as ROS diagnostics.
   void diagnostic(const HardwareStatus& status, const Samples& sample, bool temperature_known,
                   VoltageReading battery, VoltageReading contact, BatteryCondition battery_condition) {
     diagnostic_msgs::msg::DiagnosticArray array;
@@ -414,6 +425,7 @@ class Supervisor final {
 }  // namespace
 }  // namespace mower_comms
 
+/// Run xbot clients and ROS callbacks with dedicated supervision, metadata and latch workers.
 int main(int argc, char** argv) {
   using namespace mower_comms;
   rclcpp::init(argc, argv);

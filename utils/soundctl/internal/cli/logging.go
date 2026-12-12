@@ -114,6 +114,7 @@ func newPrefixWriter(w io.Writer, prefix string) *prefixWriter {
 	return &prefixWriter{w: w, prefix: prefix, bol: true}
 }
 
+// prefixWriter serializes writes and tracks line boundaries across partial writes.
 type prefixWriter struct {
 	w      io.Writer
 	prefix string

@@ -11,6 +11,7 @@ from openmower_teleop.profiles import AUTO, DOCK, MOWING, NAVIGATION, POLYGON, S
     ('switch_pro', (1, 0), 0, 1, 3, (2, 10), (2, 9)),
 ])
 def test_linux_positions(name, axes, deadman, polygon, dock, nav, mow):
+    """Check axis and button mappings against the Linux joystick event order."""
     profile = PROFILES[name]
     axis = [0.0] * 10
     axis[axes[0]], axis[axes[1]] = 0.35, -0.75
@@ -24,10 +25,12 @@ def test_linux_positions(name, axes, deadman, polygon, dock, nav, mow):
 
 
 def pressed(*indices):
+    """Form a joystick button vector with only the requested indices active."""
     return [int(index in indices) for index in range(21)]
 
 
 def test_xbox_turbo_hat_and_sample_buttons():
+    """Check Xbox speed selection, directional pad and recording combinations."""
     profile = PROFILES['xbox360']
     axis = [0.0] * 8
     axis[1], axis[0] = 0.5, 0.25

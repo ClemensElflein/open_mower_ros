@@ -26,17 +26,20 @@ from ros_process import check_launch_log
 
 
 def planar_pose(pose):
+    """Extract world position and yaw in radians from a ROS pose."""
     q = pose.orientation
     yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
     return pose.position.x, pose.position.y, yaw
 
 
 def close_to(observed, expected, tolerance):
+    """Compare planar positions and account for heading wrap at the angle boundary."""
     return (math.dist(observed[:2], expected[:2]) < tolerance
             and abs(math.remainder(observed[2] - expected[2], math.tau)) < tolerance)
 
 
 def mesh_top(mesh):
+    """Reconstruct the ground projection of the mesh's upper surface."""
     vertices = []
     for line in mesh.read_text().splitlines():
         fields = line.split()
@@ -49,6 +52,7 @@ def mesh_top(mesh):
 
 
 def verify_visuals(data, document):
+    """Compare generated yard geometry and wheel assemblies with the fixture."""
     world_path, = data.glob('run/gazebo-yard-*/mower_yard.sdf')
     world = ET.parse(world_path).getroot().find('world')
     drive, obstacles = active_shapes(document, [])
@@ -88,7 +92,10 @@ def verify_visuals(data, document):
 
 
 class Probe:
+    """Compare the selected map dock with independent physical and wheel observations."""
+
     def __init__(self):
+        """Subscribe to dock, pose and charging evidence and connect to Nav2."""
         self.node = rclpy.create_node('starter_yard_probe')
         self.dock = self.odom = self.hardware = None
         self.pose_sensor = self.wheel_odom = None
@@ -105,10 +112,12 @@ class Probe:
         self.navigation = self.node.create_client(Trigger, '/lifecycle_manager_navigation/is_active')
 
     def observe_dock(self, msg):
+        """Keep the dock position only when expressed in the map frame."""
         if msg.header.frame_id == 'map':
             self.dock = planar_pose(msg.pose)
 
     def until(self, description, predicate, timeout):
+        """Spin until a dock check succeeds or report the latest observations."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             rclpy.spin_once(self.node, timeout_sec=0.05)
@@ -119,10 +128,12 @@ class Probe:
                              f'charge contact {self.hardware and self.hardware.dock_contact}')
 
     def charging_at(self, expected):
+        """Require charging contact at the expected physical pose."""
         return (self.odom and close_to(self.odom, expected, 0.06) and self.hardware and self.hardware.online
                 and self.hardware.dock_contact and self.hardware.charging)
 
     def wait_for_navigation(self):
+        """Wait for the lifecycle manager to confirm that navigation is active."""
         self.until('navigation manager', self.navigation.service_is_ready, 15)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -134,6 +145,7 @@ class Probe:
         raise AssertionError('Nav2 did not activate at the recorded dock')
 
     def parked_at(self, expected, after):
+        """Require a fresh hardware sample and consistent odometry while charging."""
         if not self.charging_at(expected) or not self.odometry_frames_at(expected):
             return False
         for sample in (self.pose_sensor, self.wheel_odom):
@@ -144,6 +156,7 @@ class Probe:
         return timestamp(self.hardware.header.stamp) > after
 
     def odometry_frames_at(self, expected):
+        """Compare world pose at the dock with wheel odometry at its local origin."""
         if self.pose_sensor is None or self.wheel_odom is None:
             return False
         pose_frames = (self.pose_sensor.header.frame_id, self.pose_sensor.child_frame_id)
@@ -155,6 +168,7 @@ class Probe:
 
 
 def run(artifacts, source_map, firmware):
+    """Start a recorded yard and verify stationary charging for one firmware profile."""
     raw_map = source_map.read_bytes()
     document = json.loads(raw_map)
     dock = document['docking_stations'][0]
@@ -184,6 +198,7 @@ def run(artifacts, source_map, firmware):
 
 
 def main():
+    """Check the selected firmware and map and retain startup evidence."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--source-map', type=Path, required=True)

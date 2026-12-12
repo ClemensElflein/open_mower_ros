@@ -35,6 +35,7 @@ func TestEnsureWritableDirPinsTheMountHint(t *testing.T) {
 	}
 }
 
+// TestEnsureWritableDirCreates verifies creation of both overlay and language directories.
 func TestEnsureWritableDirCreates(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "overlay", "en")
 	if err := ensureWritableDir(dir); err != nil {
@@ -48,12 +49,15 @@ func TestEnsureWritableDirCreates(t *testing.T) {
 // fakeEngine satisfies Engine; Synthesize must never be reached in these tests.
 type fakeEngine struct{}
 
+// Available lets render tests pass the engine availability check without external setup.
 func (fakeEngine) Available() error { return nil }
 
+// Synthesize reports an error if a validation or cache test reaches the engine.
 func (fakeEngine) Synthesize(context.Context, fwsync.TTSIdentity, string) (time.Duration, error) {
 	return 0, errors.New("fake engine must not run")
 }
 
+// Describe returns a stable engine label for test output.
 func (fakeEngine) Describe(fwsync.TTSIdentity) string { return "fake" }
 
 // TestRenderTextNeedsText pins the only branch of RenderText that does not need

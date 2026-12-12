@@ -15,7 +15,9 @@ from openmower_coverage.geometry import Settings, stable_id, validate_path
 from openmower_coverage.planners import PlanCanceled, plan_slic3r, prepare_area, sample_line
 
 
+#: Reference mower dimensions and linear fill settings.
 STOCK = Settings(0, 0.35, 0.18, 0., 0, 0, True, True, False, False, True, 0., 0.22, 0.38)
+#: Named lawn geometries and mower settings for planner comparisons.
 PROFILES = (
     pytest.param('stock-like', STOCK,
                  [(0, 0), (12, 0), (12, 8), (0, 8)],
@@ -28,6 +30,7 @@ PROFILES = (
 
 
 def worker(variable):
+    """Get the installed planner executable or skip the optional integration test."""
     path = os.environ.get(variable)
     if path is None:
         pytest.skip(f'{variable} needs the built planner worker')
@@ -35,6 +38,7 @@ def worker(variable):
 
 
 def measure(planner, executable, outline, holes, settings):
+    """Measure clearance, swath overlap and coverage from the returned paths."""
     cut_area = Polygon(outline).difference(unary_union([Polygon(hole) for hole in holes]))
     eligible = prepare_area(outline, holes, settings.clearance).buffer(settings.cut_width / 2).intersection(cut_area)
     timings = []
@@ -70,6 +74,7 @@ def measure(planner, executable, outline, holes, settings):
 
 @pytest.mark.parametrize('name,settings,outline,holes', PROFILES)
 def test_linear_fields2cover_profile(name, settings, outline, holes):
+    """Assess each linear plan and compare with Slic3r when available."""
     result = measure(plan_fields2cover, worker('OPENMOWER_FIELDS2COVER_WORKER'), outline, holes, settings)
     assert result['eligible_cut_pct'] >= 95.0
     print(f'{name} Fields2Cover {result}')
@@ -82,6 +87,7 @@ def test_linear_fields2cover_profile(name, settings, outline, holes):
 
 
 def test_unsupported_profiles_and_cancellation():
+    """Check profile rejection, cancellation and timeout handling in the worker."""
     executable = worker('OPENMOWER_FIELDS2COVER_WORKER')
     outline = [(0, 0), (10, 0), (10, 8), (0, 8)]
     for settings, reason in (

@@ -10,6 +10,7 @@ import yaml
 
 
 def read_limited(path, limit):
+    """Read a regular file, rejecting content past the supplied byte limit."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError('Expected a regular file')
@@ -20,11 +21,14 @@ def read_limited(path, limit):
 
 
 def json_bytes(value):
+    """Encode compact UTF-8 JSON with a trailing newline and reject nonfinite numbers."""
     return json.dumps(value, separators=(',', ':'), allow_nan=False).encode() + b'\n'
 
 
 def parse_json(raw):
+    """Decode diagnostic JSON while rejecting ambiguous objects and invalid constants."""
     def unique(pairs):
+        """Build a JSON object only when its keys are distinct."""
         result = {}
         for key, value in pairs:
             if key in result:
@@ -33,12 +37,14 @@ def parse_json(raw):
         return result
 
     def reject_constant(_):
+        """Reject nonstandard NaN and infinity literals."""
         raise ValueError('Invalid JSON number')
 
     return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
 
 
 def atomic_write(path, data):
+    """Atomically replace private diagnostic state and sync the directory entry."""
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
@@ -54,6 +60,7 @@ def atomic_write(path, data):
 
 
 def sync_directory(path):
+    """Flush pending file creation, rename or removal in the specified directory."""
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -62,10 +69,12 @@ def sync_directory(path):
 
 
 class UniqueKeys(yaml.SafeLoader):
+    """Keep strict diagnostic YAML parsing local to this loader."""
     pass
 
 
 def _unique_yaml(loader, node):
+    """Reject duplicate or non-text configuration keys while constructing a mapping."""
     result = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node)
@@ -79,6 +88,7 @@ UniqueKeys.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _uniq
 
 
 def read_config(path):
+    """Return original file bytes and a checked YAML mapping for revision-aware updates."""
     raw = read_limited(path, 1024 * 1024)
     try:
         document = yaml.load(raw, Loader=UniqueKeys)

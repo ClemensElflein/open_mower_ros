@@ -6,6 +6,7 @@ import (
 	"github.com/ClemensElflein/open_mower_ros/utils/soundctl/internal/fwsync"
 )
 
+// soundPathHelp describes the shared override for the read-only sound directory.
 const soundPathHelp = "override the YAML sound_path (for a checkout or custom install prefix)"
 
 // newLayout resolves files like the runtime does. soundPath overrides the

@@ -1,3 +1,4 @@
+# Plan passes for one mowing area in a specific revision of the saved map.
 uint8 FILL_LINEAR=0
 uint8 FILL_CONCENTRIC=1
 std_msgs/Header header
@@ -6,7 +7,9 @@ string area_id
 geometry_msgs/Polygon outline
 geometry_msgs/Polygon[] holes
 uint8 fill_type
+# Fill angle in radians. All distances and radii below are in metres.
 float64 angle
+# Spacing between adjacent passes.
 float64 distance
 float64 outer_offset
 uint8 outline_count
@@ -22,6 +25,7 @@ float64 clearance_radius
 # Additional clearance for allowed tracking and endpoint error, in metres.
 # Zero lets an external caller use the broker's minimum.
 float64 tracking_margin
+# A preview gets a separate plan ID and cannot authorize motion.
 bool preview_only
 ---
 bool success

@@ -39,6 +39,7 @@ struct Loop {
 
 using Groups = std::vector<Polygons>;
 
+/// Visit nested loops child first, starting a path group at each leaf.
 void collect(const Loop &loop, bool reverse, Groups &groups) {
   if (loop.children.empty()) {
     groups.emplace_back();
@@ -54,6 +55,7 @@ void collect(const Loop &loop, bool reverse, Groups &groups) {
   groups.back().push_back(loop.polygon);
 }
 
+/// Move a loop into the first parent containing its starting vertex, if any.
 bool move_to_parent(Loop &loop, std::vector<Loop> &parents) {
   for (auto &parent : parents) {
     if (parent.polygon.contains(loop.polygon.first_point())) {
@@ -64,6 +66,7 @@ bool move_to_parent(Loop &loop, std::vector<Loop> &parents) {
   return false;
 }
 
+/// Read and scale an input ring, removing duplicates and normalizing winding for holes.
 Polygon read_ring(bool is_hole) {
   size_t count = 0;
   if (!(std::cin >> count) || count < 3 || count > 100'000) {
@@ -96,7 +99,7 @@ struct PlannedPath {
 };
 using PlannedPaths = std::vector<PlannedPath>;
 
-// Treat each loop as a separate cut. A transit controller must connect different loops.
+/// Append separate cuts starting near the prior endpoint. Transit between loops belongs to the controller.
 void add_group(const Polygons &group, bool obstacle, Point *last_point, PlannedPaths &paths) {
   for (const auto &polygon : group) {
     Polyline line = polygon.split_at_first_point();
@@ -115,6 +118,7 @@ void add_group(const Polygons &group, bool obstacle, Point *last_point, PlannedP
   }
 }
 
+/// Generate nested boundary passes, order obstacle loops and fill the remaining interior.
 void plan(const ExPolygon &area, const Settings &settings, PlannedPaths &paths) {
   Polygons last = area;
   Polygons inner = last;
@@ -212,6 +216,7 @@ void plan(const ExPolygon &area, const Settings &settings, PlannedPaths &paths) 
 }
 }  // namespace
 
+/// Validate planner settings and island geometry, then write outline flags and unscaled XY paths.
 int main() {
   try {
     Settings settings{};

@@ -16,6 +16,7 @@
 
 namespace mower_comms {
 struct Settings {
+  /// Declare and validate the supervisor's profile, link, calibration and device parameters.
   explicit Settings(rclcpp::Node& node);
   std::string profile, bind_ip, peer_ip, firmware_variant, input_config_file, emergency_latch_file;
   std::string base_frame, imu_frame, gps_frame;
@@ -59,7 +60,9 @@ struct Samples {
 };
 
 struct ChannelState {
+  /// Track claim changes and invalidate readings from a disconnected or reclaimed service.
   void connected(uint16_t id, bool connected);
+  /// Copy the current sample set under its mutex.
   Samples get();
   std::mutex mutex;
   Samples samples;
@@ -67,11 +70,18 @@ struct ChannelState {
 
 class Channels {
  public:
+  /// Start the configured xbot clients and their ROS nodes using the supplied transport.
   Channels(rclcpp::Node& supervisor, const Settings& settings, ChannelState& state, xbot::serviceif::Context context);
+  /// Release the channel clients and their discovery observer.
   ~Channels();
+  /// Return the child nodes to register with the ROS executor.
   std::vector<rclcpp::Node::SharedPtr> nodes() const;
+  /// Poll firmware compatibility and optional pack identity outside the control loop.
   void refresh_metadata();
+  /// Send the emergency heartbeat only when discovery identifies one consistent peer.
   void heartbeat(bool clear, bool incompatible);
+  /// Send drive and blade demand, substituting zero on endpoint mismatch. Return link and blade-send
+  /// success.
   bool send_target(Target target);
 
  private:

@@ -22,20 +22,26 @@ namespace {
 using namespace std::chrono_literals;
 using ReceiveOutcome = std::function<std::string()>;
 using ReceiveInterrupt = std::function<std::optional<std::string>()>;
+/// Blackboard key for the host's blocking outcome receiver.
 constexpr char kMissionInput[] = "openmower_mission_event_source";
+/// Blackboard key for the interrupt receiver polled by passive plugins.
 constexpr char kPassiveInterrupt[] = "openmower_mission_passive_interrupt";
+/// XML plugin identifier reserved for host-controlled mission behaviors.
 constexpr char kMissionClass[] = "openmower_mission/MissionState";
 
+/// Read a required nonempty XML attribute or report its name in the chart error.
 std::string required(const tinyxml2::XMLElement& element, const char* attribute) {
   const auto* value = element.Attribute(attribute);
   if (!value || !*value) throw std::runtime_error(std::string("Missing chart attribute ") + attribute);
   return value;
 }
 
+/// Identify outcomes reserved for host interruption and shutdown.
 bool interrupt_outcome(std::string_view value) {
   return value == "hardware_trip" || value == "fault" || value == "Shutdown";
 }
 
+/// Extend plugin outcomes with host interrupts, rejecting naming conflicts.
 yasmin::Outcomes add_interrupts(yasmin::Outcomes outcomes) {
   for (const auto& value : outcomes) {
     if (interrupt_outcome(value)) throw std::invalid_argument("Passive state outcome is reserved: " + value);
@@ -68,11 +74,14 @@ std::string PassiveMissionState::execute(yasmin::Blackboard::SharedPtr blackboar
 
 class MissionState final : public yasmin::State {
  public:
+  /// Register the complete built-in outcome set for plugin construction.
   MissionState() : yasmin::State(mission_outcomes()) {
   }
+  /// Limit the state's accepted outcomes to those supplied by the chart.
   explicit MissionState(yasmin::Outcomes outcomes) : yasmin::State(std::move(outcomes)) {
   }
 
+  /// Block until the mission supplies the next outcome through the blackboard.
   std::string execute(yasmin::Blackboard::SharedPtr blackboard) override {
     return blackboard->get<ReceiveOutcome>(kMissionInput)();
   }
@@ -94,12 +103,14 @@ class Graph::Mailbox {
   bool stopping{false};
   bool finished{false};
 
+  /// Wait for a host request and consume it, giving shutdown precedence.
   std::string receive() {
     std::unique_lock lock(mutex);
     changed.wait(lock, [this] { return stopping || !requested.empty(); });
     return stopping ? "Shutdown" : std::exchange(requested, {});
   }
 
+  /// Wait briefly for an interrupt so passive plugins can continue observing.
   std::optional<std::string> receive_interrupt() {
     std::unique_lock lock(mutex);
     changed.wait_for(lock, 50ms, [this] { return stopping || !requested.empty(); });
@@ -108,6 +119,7 @@ class Graph::Mailbox {
     return std::exchange(requested, {});
   }
 
+  /// Record the active state and enqueue committed transitions for the mission thread.
   void visit(const std::string& state, bool transition) {
     std::lock_guard lock(mutex);
     active = state;
@@ -115,6 +127,7 @@ class Graph::Mailbox {
     changed.notify_all();
   }
 
+  /// Propagate worker failure or an unexpected chart exit while holding the mailbox lock.
   void check() const {
     if (error) std::rethrow_exception(error);
     if (finished) throw std::runtime_error("Mission chart stopped unexpectedly");

@@ -15,25 +15,37 @@ from ament_index_python.packages import get_package_share_directory
 
 from .owner import OWNER_METHODS
 
+#: Lifetime in seconds of each signed-in browser session.
 TTL_SECONDS = 12 * 60
+#: Upper bound on simultaneous owner connections maintained by the browser server.
 MAX_SESSIONS = 4
+#: Browser cookie identifying an in-memory owner session.
 COOKIE = 'openmower_owner'
+#: Loopback route prefix shared by owner operations and the session cookie.
 API = '/owner/api/'
+#: Public UI routes mapped to installed filenames and response media types.
 ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'application/javascript'),
           '/consent.mjs': ('consent.mjs', 'application/javascript')}
+#: Browser resource and framing policy sent with owner responses.
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 
 
 class OwnerError(Exception):
+    """Request failure with an HTTP status and a message suitable for the local UI."""
+
     def __init__(self, status, message):
+        """Attach the response status to an operator-facing error."""
         super().__init__(message)
         self.status = status
 
 
 class OwnerSession:
+    """Connect a browser session to the local broker's owner RPC channel."""
+
     def __init__(self, host, port, prefix, tls, username, password):
+        """Start the MQTT client and establish the session's fixed expiration time."""
         self.expires = time.monotonic() + TTL_SECONDS
         self.request_topic = prefix + 'owner/rpc/request'
         self.response_topic = prefix + 'owner/rpc/response'
@@ -56,21 +68,25 @@ class OwnerSession:
         self.client.loop_start()
 
     def on_connect(self, client, _userdata, _flags, reason, _properties):
+        """Subscribe to replies on connection or wake the login waiter on failure."""
         if reason.is_failure:
             self.ready.set()
         else:
             client.subscribe(self.response_topic)
 
     def on_subscribe(self, _client, _userdata, _mid, reasons, _properties):
+        """Mark the session usable only after the broker accepts the response subscription."""
         self.connected = bool(reasons and all(not reason.is_failure for reason in reasons))
         self.ready.set()
 
     def on_disconnect(self, *_args):
+        """Invalidate the connection and release any login or reply waiters."""
         self.connected = False
         self.ready.set()
         self.answer_ready.set()
 
     def on_message(self, _client, _userdata, msg):
+        """Wake the pending call only for a matching, non-retained JSON response."""
         if msg.retain:
             return
         try:
@@ -82,6 +98,7 @@ class OwnerSession:
             self.answer_ready.set()
 
     def call(self, method, params):
+        """Send one owner RPC at a time and wait up to seven seconds for its reply."""
         if not self.connected:
             raise OwnerError(503, 'Local owner broker connection is unavailable.')
         if not self.call_lock.acquire(blocking=False):
@@ -101,14 +118,19 @@ class OwnerSession:
             self.call_lock.release()
 
     def close(self):
+        """Disconnect this session and stop the MQTT network thread."""
         self.client.disconnect()
         self.client.loop_stop()
 
 
 class OwnerServer(ThreadingHTTPServer):
+    """Serve installed owner UI assets and manage local browser sessions on loopback."""
+
+    #: Allow shutdown to proceed while browser request threads finish.
     daemon_threads = True
 
     def __init__(self, http_port, broker_host, broker_port, prefix, tls):
+        """Load the asset allowlist and start the HTTP server on the requested local port."""
         self.broker = (broker_host, broker_port, prefix, tls)
         self.sessions = {}
         self.lock = threading.Lock()
@@ -123,6 +145,7 @@ class OwnerServer(ThreadingHTTPServer):
         self.runner.start()
 
     def service_actions(self):
+        """Remove expired sessions under lock, then close their MQTT connections."""
         now = time.monotonic()
         with self.lock:
             expired = [self.sessions.pop(token) for token, session in list(self.sessions.items())
@@ -131,6 +154,7 @@ class OwnerServer(ThreadingHTTPServer):
             session.close()
 
     def login(self, data):
+        """Check broker access and owner capabilities before registering a limited session."""
         username, password = data.get('username'), data.get('password')
         if (not isinstance(username, str) or not 1 <= len(username) <= 128 or
                 not isinstance(password, str) or not 1 <= len(password) <= 256):
@@ -162,17 +186,20 @@ class OwnerServer(ThreadingHTTPServer):
         return token
 
     def get_session(self, token):
+        """Return the matching session only while its fixed lifetime remains valid."""
         with self.lock:
             session = self.sessions.get(token)
             return session if session is not None and session.expires > time.monotonic() else None
 
     def logout(self, token):
+        """Remove a browser session and close its broker connection if present."""
         with self.lock:
             session = self.sessions.pop(token, None)
         if session is not None:
             session.close()
 
     def close(self):
+        """Stop serving requests and release all remaining owner sessions."""
         self.shutdown()
         self.server_close()
         self.runner.join(timeout=1)
@@ -184,15 +211,19 @@ class OwnerServer(ThreadingHTTPServer):
 
 
 class OwnerHandler(BaseHTTPRequestHandler):
+    """Serve the owner UI and dispatch same-origin JSON operations."""
+
     def setup(self):
+        """Bound socket waits before initializing the HTTP request streams."""
         self.request.settimeout(8)
         super().setup()
 
     def log_message(self, *_args):
-        # Cookies, submitted broker credentials and telemetry previews stay in memory.
+        """Suppress request logging to keep local owner data out of access logs."""
         pass
 
     def reply(self, status, content, content_type='application/json', cookie=None):
+        """Write a non-cacheable owner response and optionally set or clear its cookie."""
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(content)))
@@ -208,9 +239,11 @@ class OwnerHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def finish_json(self, status, value, cookie=None):
+        """Encode a JSON result as UTF-8 and apply the shared response policy."""
         self.reply(status, json.dumps(value, ensure_ascii=False).encode(), cookie=cookie)
 
     def do_GET(self):
+        """Serve only installed asset routes addressed to the configured loopback host."""
         if self.headers.get('Host') != self.server.authority:
             self.finish_json(403, {'error': 'Open the owner view on its loopback address.'})
         elif resource := self.server.assets.get(self.path):
@@ -219,6 +252,7 @@ class OwnerHandler(BaseHTTPRequestHandler):
             self.finish_json(404, {'error': 'Page not found.'})
 
     def do_POST(self):
+        """Translate owner results and request errors into JSON responses."""
         try:
             result, cookie = self.post()
             self.finish_json(200, result, cookie)
@@ -228,6 +262,7 @@ class OwnerHandler(BaseHTTPRequestHandler):
             self.finish_json(400, {'error': 'Invalid owner request.'})
 
     def post(self):
+        """Check origin and JSON bounds before handling login, logout or an allowed RPC."""
         if (self.headers.get('Host') != self.server.authority or
                 self.headers.get('Origin') != self.server.origin or
                 self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin'):

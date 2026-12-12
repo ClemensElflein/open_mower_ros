@@ -16,7 +16,10 @@ from mission_ros_test import Fixture, until
 
 
 class CoastFixture(Fixture):
+    """Keep simulated rotor speed independent of the current blade command."""
+
     def __init__(self):
+        """Set up independent control of coasting, cached speed and feedback loss."""
         super().__init__()
         self.x = -0.15
         self.emergency_active = False
@@ -29,26 +32,31 @@ class CoastFixture(Fixture):
         self.approach_goals = 0
 
     def receive(self, message):
+        """Remember whether a permit has ever energized the blade."""
         super().receive(message)
         self.blade_energized |= message.enable_blade
 
     def blade_evidence(self, hardware, output, active):
+        """Simulate an old stopped sample inside a fresh hardware status."""
         super().blade_evidence(hardware, output, active)
         if self.cached_zero and hardware.blade_request_state == HardwareStatus.BLADE_REST_CONFIRMED:
             # A cached pre-stop sample is being republished under a new aggregate header.
             hardware.blade_request_state = HardwareStatus.BLADE_REQUEST_NONE
 
     def measured_blade_rpm(self, output, active):
+        """Model residual blade speed after the permit removes power."""
         if self.cached_zero or (self.suppress_power_rpm and output.enable_blade):
             return 0.0
         powered = super().measured_blade_rpm(output, active)
         return powered or (350.0 if self.coasting and self.blade_energized else 0.0)
 
     def navigate(self, goal):
+        """Count approaches to detect motion before confirmed blade rest."""
         self.approach_goals += 1
         return super().navigate(goal)
 
     def coverage(self, goal):
+        """Return a fixed cutting path for the stop and restart checks."""
         cut = CoverageSegment(id="path-0", kind=CoverageSegment.CUT, direction=CoverageSegment.FORWARD)
         transfer = CoverageSegment(id="path-1", kind=CoverageSegment.TRANSFER, direction=CoverageSegment.FORWARD)
         for segment, xs in ((cut, self.samples), (transfer, [0.6, 0.8, 1.0])):
@@ -61,12 +69,14 @@ class CoastFixture(Fixture):
 
 
 def assert_stopped(fixture, duration=0.25):
+    """Verify that no drive permit or blade command appears during the interval."""
     count = fixture.enabled_drive_count
     time.sleep(duration)
     assert fixture.enabled_drive_count == count and not fixture.output.enable_blade
 
 
 def scenario(fixture, executable, chart, path):
+    """Check blade rest after cutting, restart and manual operation."""
     with mission(executable, chart, path) as process:
         fixture.await_state(lambda value: value.state == "Ready" and "StartMowing" in value.allowed_commands,
                             "first authorized mowing job")
@@ -126,6 +136,7 @@ def scenario(fixture, executable, chart, path):
 
 
 def main():
+    """Run blade-stop scenarios with the installed mission graph."""
     executable, chart = map(Path, sys.argv[1:])
     rclpy.init()
     fixture = CoastFixture()

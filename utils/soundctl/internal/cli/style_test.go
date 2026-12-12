@@ -48,8 +48,7 @@ func TestColorEnabled(t *testing.T) {
 	}
 }
 
-// TestLevelColorWriterLeavesPlainOutputAlone: with colours off the log lines must
-// be byte-identical to what they were before the feature existed.
+// TestLevelColorWriterLeavesPlainOutputAlone checks byte-for-byte output when colour is off.
 func TestLevelColorWriterLeavesPlainOutputAlone(t *testing.T) {
 	var buf bytes.Buffer
 	w := newLevelColorWriter(&buf, false, "[soundctl sync] ")

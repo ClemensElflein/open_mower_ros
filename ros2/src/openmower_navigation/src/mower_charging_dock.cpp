@@ -22,6 +22,7 @@ class MowerChargingDock : public opennav_docking_core::ChargingDock
   using Clock = ChargeObservation::Clock;
 
 public:
+  /// Validate forward docking parameters and subscribe to session-scoped hardware feedback.
   void configure(
     const nav2::LifecycleNode::WeakPtr & parent, const std::string & name,
     nav2::TransformBuffer::SharedPtr) override
@@ -55,6 +56,7 @@ public:
       }, rclcpp::SensorDataQoS());
   }
 
+  /// Release the status subscription and discard contact and approach state.
   void cleanup() override
   {
     status_.reset();
@@ -62,9 +64,12 @@ public:
     observation_.reset();
     approaching_ = false;
   }
+  /// Keep the configured subscription active across lifecycle activation.
   void activate() override {}
+  /// End contact detection when the plugin is deactivated.
   void deactivate() override {stopDetectionProcess();}
 
+  /// Offset the staging pose backwards along the dock axis by the configured distance.
   PoseStamped getStagingPose(const Pose & pose, const std::string & frame) override
   {
     PoseStamped staging;
@@ -76,6 +81,7 @@ public:
     return staging;
   }
 
+  /// Accept Nav2's framed pose unchanged only while hardware feedback is fresh.
   bool getRefinedPose(PoseStamped & pose, std::string) override
   {
     // Nav2 initializes this pose in its fixed odom frame after staging.
@@ -83,6 +89,7 @@ public:
     return observation_ && observation_->fresh(Clock::now()) && !pose.header.frame_id.empty();
   }
 
+  /// Report fresh contact only during an active approach.
   bool isDocked() override
   {
     std::lock_guard lock(mutex_);
@@ -91,18 +98,21 @@ public:
     return approaching_ && observation_ && observation_->contact(Clock::now());
   }
 
+  /// Check for settled charging contact on the current session.
   bool isCharging() override
   {
     std::lock_guard lock(mutex_);
     return observation_ && observation_->charging(Clock::now());
   }
 
+  /// Acknowledge the request on fresh feedback. This plugin sends no charger command.
   bool disableCharging() override
   {
     std::lock_guard lock(mutex_);
     return observation_ && observation_->fresh(Clock::now());
   }
 
+  /// Check fresh charging state against the configured energized-undock policy.
   bool hasStoppedCharging() override
   {
     std::lock_guard lock(mutex_);
@@ -111,6 +121,7 @@ public:
            (allow_energized_undock_ || observation_->stopped_charging(now));
   }
 
+  /// Begin approach detection only with fresh hardware feedback.
   bool startDetectionProcess() override
   {
     std::lock_guard lock(mutex_);
@@ -118,6 +129,7 @@ public:
     return approaching_;
   }
 
+  /// Stop treating contact as completion of an approach.
   bool stopDetectionProcess() override
   {
     std::lock_guard lock(mutex_);

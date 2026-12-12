@@ -14,16 +14,24 @@ from .owner import OWNER_METHODS, PRIVATE_WRITES
 from .simulation import TWIST
 from .wire import MAX_HISTORY_RESPONSE, MAX_PACKET, RpcError, decode, encode, parse_rpc
 
+#: Registration lifetime in seconds before a custom method provider must renew.
 LEASE = 15
+#: Monotonic time budget in seconds for each ROS service or provider response.
 RPC_TIMEOUT = 5.0
+#: Combined limit on outstanding ROS service calls and provider requests.
 MAX_PENDING = 32
+#: Permitted syntax and length for provider identifiers and RPC method names.
 METHOD_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\Z')
+#: Methods eligible for the larger history response budget and publication limit.
 HISTORY_READS = {'events.history', 'position.history'}
+#: Method prefixes unavailable for registration by external ROS providers.
 RESERVED = ('meta.', 'ext.', 'mission.', 'map.', 'rpc.', 'diagnostics.', 'telemetry.', 'params.')
 
 
 @dataclass
 class Pending:
+    """Track a response deadline and completion callback for one asynchronous call."""
+
     deadline: float
     done: object
     client: object = None
@@ -31,7 +39,10 @@ class Pending:
 
 
 class Rpc:
+    """Route MQTT requests to gateway methods, ROS services and leased providers."""
+
     def __init__(self, gateway):
+        """Register built-in handlers and expose optional capabilities from the gateway."""
         self.gateway = gateway
         self.pending = {}
         self.providers = {}
@@ -58,6 +69,7 @@ class Rpc:
                 self.mutations.add(name)
 
     def register(self, req, res):
+        """Renew a provider's exclusive method lease or release it with an empty list."""
         expires = time.monotonic() + LEASE
         previous = self.providers.get(req.node_id)
         methods = set(req.methods)
@@ -81,6 +93,7 @@ class Rpc:
         return res
 
     def expire(self, now):
+        """Drop expired registrations and complete overdue calls with a timeout error."""
         for node_id, (_, expires) in list(self.providers.items()):
             if now >= expires:
                 del self.providers[node_id]
@@ -92,6 +105,7 @@ class Rpc:
                 pending.done(None, RpcError(-32001, 'ROS request timed out'))
 
     def request(self, packet):
+        """Validate the request and broker permissions before dispatching a method."""
         request_id = None
         try:
             request = parse_rpc(packet.payload)
@@ -144,6 +158,7 @@ class Rpc:
 
     @staticmethod
     def reply(packet, request_id, result=None, error=None, *, history=False):
+        """Publish a bounded response only to the requesting broker connection generation."""
         if not packet.source.valid(packet.generation):
             return
         response = {'jsonrpc': '2.0', 'id': request_id}
@@ -172,6 +187,7 @@ class Rpc:
             packet.source.publish(topic, payload)
 
     def call(self, client, request, done):
+        """Schedule a ROS service call and track its deadline without blocking MQTT work."""
         if not client.service_is_ready() or len(self.pending) >= MAX_PENDING:
             done(None, RpcError(-32001, 'ROS service unavailable or gateway is busy'))
             return
@@ -183,6 +199,7 @@ class Rpc:
         self.pending[future] = Pending(time.monotonic() + RPC_TIMEOUT, done, client)
 
         def completed(finished):
+            """Complete the pending call once, ignoring replies received after expiry."""
             pending = self.pending.pop(finished, None)
             if pending:
                 try:
@@ -195,10 +212,12 @@ class Rpc:
         future.add_done_callback(completed)
 
     def provider(self, method):
+        """Return the registered node ID for a method or None if unclaimed."""
         return next((node_id for node_id, (methods, _) in self.providers.items()
                      if method in methods), None)
 
     def forward(self, provider, method, params, packet, request_id):
+        """Assign an internal call ID and send a request to a registered ROS provider."""
         if len(self.pending) >= MAX_PENDING:
             raise RpcError(-32001, 'Gateway is busy')
         call_id = uuid.uuid4().hex
@@ -209,6 +228,7 @@ class Rpc:
         self.gateway.provider_pub.publish(msg)
 
     def provider_response(self, msg):
+        """Resolve a matching provider call after checking response size and JSON."""
         pending = self.pending.get(msg.call_id)
         if pending is None or pending.provider != msg.node_id:
             return
@@ -227,9 +247,11 @@ class Rpc:
 
     @staticmethod
     def ping(*_args):
+        """Confirm that the gateway can answer an RPC without calling ROS."""
         return 'pong'
 
     def list_methods(self, _params, packet, _request_id):
+        """List methods visible to this broker and request channel."""
         names = set(self.methods)
         if packet.topic == 'owner/rpc/request':
             return sorted({'rpc.methods', 'rpc.ping', *self.owner_methods})
@@ -242,18 +264,21 @@ class Rpc:
         return sorted(names.union(*(methods for methods, _ in self.providers.values())))
 
     def snapshot(self, _params, packet, _request_id):
+        """Return the mission state retained for the requesting broker."""
         data = self.gateway.retained.get((packet.source, 'mission/state/json'))
         if not data:
             raise RpcError(-32001, 'Mission snapshot is unavailable')
         return decode(data)
 
     def diagnostics(self, _params, packet, _request_id):
+        """Return the operator snapshot retained for this connection when available."""
         data = self.gateway.retained.get((packet.source, 'diagnostics/json'))
         if not data:
             raise RpcError(-32001, 'Operator diagnostics are unavailable')
         return decode(data)
 
     def command(self, params, packet, request_id):
+        """Submit a validated mission command with an optional expected revision."""
         if not isinstance(params, dict):
             raise RpcError(-32602, 'Expected command, optional argument and expected_revision')
         command = params.get('command')
@@ -265,6 +290,7 @@ class Rpc:
             raise RpcError(-32602, 'Invalid mission command or revision')
 
         def done(reply, error):
+            """Report the accepted revision or include the mission's rejection reason."""
             if error is None and not reply.accepted:
                 error = RpcError(-32002, reply.message or 'Mission rejected the command',
                                  {'reason_code': reply.reason_code, 'revision': reply.revision})
@@ -275,11 +301,13 @@ class Rpc:
         self.gateway.mission_command(command, argument, 'mqtt:' + request_id, revision, done)
 
     def map_get(self, _params, _packet, _request_id):
+        """Return the cached vector map and revision together."""
         if self.gateway.map_document is None:
             raise RpcError(-32001, 'Map service is unavailable')
         return {'map': self.gateway.map_document, 'revision': self.gateway.map_revision}
 
     def map_replace(self, params, packet, request_id):
+        """Submit a revision-checked replacement while preserving unedited app extensions."""
         gateway = self.gateway
         if gateway.map_document is None or gateway.map_writing:
             raise RpcError(-32001, 'Map service is unavailable or saving a previous request')
@@ -314,6 +342,7 @@ class Rpc:
         gateway.map_writing = True
 
         def done(reply, error):
+            """Schedule a map refresh and reply using the caller's positional or named format."""
             gateway.map_writing = False
             gateway.map_refresh = 0
             if error is None and not reply.success:
@@ -330,6 +359,7 @@ class Rpc:
 
     @staticmethod
     def parameter(params, name):
+        """Read one optional bounded string from named or positional parameters."""
         if isinstance(params, list):
             if len(params) > 1:
                 raise RpcError(-32602, f'Expected at most one {name}')
@@ -343,26 +373,33 @@ class Rpc:
         return value
 
     def events(self, params, *_args):
+        """Return event history for a selected local date or today."""
         return self.gateway.history.events(self.parameter(params, 'date'))
 
     def dates(self, *_args):
+        """List dates with available event history in descending order."""
         return self.gateway.history.dates()
 
     def delete_events(self, params, *_args):
+        """Remove history for the selected date, or all event days when omitted."""
         return self.gateway.history.delete_events(self.parameter(params, 'date'))
 
     def positions(self, params, *_args):
+        """Return the recorded track for a selected job or the latest one."""
         return self.gateway.history.track(self.parameter(params, 'job_id'))
 
     def jobs(self, *_args):
+        """List jobs that have recorded positions."""
         return self.gateway.history.jobs()
 
     def delete_positions(self, params, *_args):
+        """Remove selected or all stored tracks except those for active jobs."""
         mission = self.gateway.mission.message
         return self.gateway.history.delete_track(self.parameter(params, 'job_id'),
                                                  mission.job_id if mission else '')
 
     def logs(self, params, packet, _request_id):
+        """Return recent local ROS logs filtered by time, severity and result count."""
         if not packet.source.local:
             raise RpcError(-32601, 'Method "logs.recent" not found')
         if not isinstance(params, dict):
@@ -379,6 +416,7 @@ class Rpc:
 
 
 def merge_record(original, edited):
+    """Overlay app edits while retaining unknown record fields and nested properties."""
     return {**original, **edited, 'properties': {
         **original.get('properties', {}), **edited.get('properties', {}),
     }}

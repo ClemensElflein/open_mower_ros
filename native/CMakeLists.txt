@@ -15,7 +15,9 @@ target_link_libraries(openmower_v1_serial PUBLIC Boost::headers)
 
 option(OPENMOWER_BUILD_XBOT "Build the shipping xbot bridge and firmware emulator" ON)
 if(OPENMOWER_BUILD_XBOT)
+  ## The V1 bridge provides firmware services to the ROS client.
   set(XBOT_BUILD_LIB_SERVICE ON)
+  ## Only the wire tests need the client side of these services.
   set(XBOT_BUILD_LIB_SERVICE_INTERFACE ${BUILD_TESTING})
   include(cmake/OpenMowerXbot.cmake)
   add_library(openmower_v1_services STATIC src/bridge.cpp src/bridge_io.cpp)

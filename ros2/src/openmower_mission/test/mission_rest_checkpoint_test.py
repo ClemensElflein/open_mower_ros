@@ -22,7 +22,10 @@ from mission_ros_test import until
 
 
 class RestCheckpointFixture(CoastFixture):
+    """Decouple ROS observation time from the duration of a blocked checkpoint write."""
+
     def __init__(self):
+        """Collect permit history and pose samples on a controllable ROS clock."""
         super().__init__()
         self.permits = []
         self.inspect = self.create_client(GetMissionState, "mission/get_state")
@@ -33,10 +36,12 @@ class RestCheckpointFixture(CoastFixture):
         self.hardware_observation = None
 
     def receive(self, message):
+        """Retain every actuator command so a transient enable cannot go unnoticed."""
         super().receive(message)
         self.permits.append(message)
 
     def plant(self):
+        """Advance the simulated clock and retain the corresponding tracking pose."""
         clock = self.clock_hold or self.get_clock().now()
         self.clock_publisher.publish(Clock(clock=clock.to_msg()))
         self.published_clock = clock
@@ -44,19 +49,23 @@ class RestCheckpointFixture(CoastFixture):
         self.tracking_poses.appendleft(self.pose(self.x))
 
     def message_stamp(self):
+        """Stamp observations with the clock value published to the mission."""
         return self.published_clock.to_msg()
 
     def tracking_pose(self):
+        """Pick a pose from a clock tick already visible to the mission."""
         # Action feedback can arrive before /clock. Use a real fixture pose
         # from a clock tick the mission has already applied.
         acknowledged = stamp_ns(self.state)
         return next((pose for pose in tuple(self.tracking_poses) if stamp_ns(pose) <= acknowledged), None)
 
     def blade_evidence(self, hardware, output, active):
+        """Cache the hardware sample for later controlled delivery."""
         super().blade_evidence(hardware, output, active)
         self.hardware_observation = hardware
 
     def hold_future_rest(self, request_id):
+        """Freeze the stream and prepare a slightly future-dated rest observation."""
         self.publish_hardware = False
         self.clock_hold = epoch = self.get_clock().now()
         until(lambda: stamp_ns(self.state) == epoch.nanoseconds, "mission receives held ROS clock", timeout=0.5)
@@ -69,15 +78,18 @@ class RestCheckpointFixture(CoastFixture):
 
 
 def stamp_ns(message):
+    """Convert a ROS header stamp to integer nanoseconds."""
     stamp = message.header.stamp
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 def rest_required(checkpoint):
+    """Read the persistent blade-rest requirement from the job record."""
     return shlex.split(checkpoint.read_text().splitlines()[1])[-1] == "1"
 
 
 def assert_inhibited(fixture, start_index, request_id):
+    """Check that every permit stays disabled and retains the stop request ID."""
     commands = fixture.permits[start_index:]
     assert len(commands) >= 5
     assert all(not command.enable_drive and not command.enable_blade for command in commands)
@@ -85,6 +97,7 @@ def assert_inhibited(fixture, start_index, request_id):
 
 
 def scenario(fixture, executable, chart, delay, directory, *, fail_write):
+    """Check permit renewal and the durable stop requirement during a blocked write."""
     checkpoint = directory / "checkpoint"
     markers = directory / "checkpoint-delays"
     release = directory / "release-blade-rest"
@@ -167,6 +180,7 @@ def scenario(fixture, executable, chart, delay, directory, *, fail_write):
 
 
 def main():
+    """Run successful and failed checkpoint writes against the simulated clock."""
     executable, chart, delay = map(Path, sys.argv[1:4])
     rclpy.init()
     fixture = RestCheckpointFixture()

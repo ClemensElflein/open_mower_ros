@@ -1,39 +1,112 @@
-# OpenMower ROS 2 communications
+# ROS 2 firmware interface
 
-The `mower_comms` executable uses one pinned xbot transport context for either the V1 bridge or V2 firmware. It owns separate ROS nodes for meta, emergency, differential drive, blade, power, IMU, the high-level panel, and optional GPS, BMS and input services. Use bringup to select `profile`, model calibration, an explicit `bind_ip` and `peer_ip`, and the persistent `emergency_latch_file`.
+[Architecture](../../docs/architecture.md) · [Hardware setup](../../docs/installation.md) · [V1 serial bridge](../../../native/README.md)
 
-`hardware/status` exposes the live session, readiness, emergency and measured blade feedback. The final writer accepts stamped `hardware/command` permits for the active session and requires an increasing sequence and timestamp. Permits expire after 250 ms on a steady clock. The xbot reader also checks sender sequence and sample age against the active claim before updating feedback. Acknowledgement through `hardware/acknowledge` waits for fresh cleared firmware evidence and durable latch storage within the active session. The writer discards permits issued before that acknowledgement completes. A subsequent permit is required before motion can resume. `commissioned` and `enable_blade` default false.
+`mower_comms` uses one xbot connection context for the V1 bridge or V2 board.
+The process runs ROS nodes for board identity, emergency, drive, blade, power, inertial measurements and panel.
+It adds GPS, battery management (BMS) and input services when configured.
 
-Sensors publish on `hardware/imu`, `hardware/twist`, `hardware/battery`, `hardware/fix` and `hardware/gnss_local` as applicable. `hardware/rtcm` accepts byte arrays. Panel and input actions use `mission/command`; results appear on `hardware/panel_result`. The V2 input configuration is JSON with the firmware driver groups and per-button action mappings. Pack identity on `hardware/bms_identity` is transient-local and becomes empty when voltage telemetry expires or five seconds pass without a successful identity reply. A replacement stays unidentified until a new voltage sample and a confirming RPC arrive.
+## ROS interfaces
 
-The writer correlates blade evidence with the permit's request ID. It reports when the direction guard holds a request or when the writer sends nonzero duty. The mission starts its powered deadline on the latter and confirms spin-up using a later RPM measurement.
+| Name | Data flow |
+| --- | --- |
+| [`/hardware/status`](../openmower_interfaces/msg/HardwareStatus.msg) | The client reports session, drive readiness, emergency state and blade feedback. |
+| [`/hardware/command`](../openmower_interfaces/msg/ActuatorCommand.msg) | The mission sends time-limited drive and blade permissions. |
+| `/hardware/acknowledge` | The mission requests emergency acknowledgement for the active session. |
+| `/hardware/imu`, `/hardware/twist` | The client supplies inertial measurements and wheel motion to localization. |
+| `/hardware/fix`, `/hardware/gnss_local` | The receiver supplies absolute or local positions. |
+| `/hardware/gga`, `/hardware/rtcm` | The NTRIP client receives the rover position and returns corrections as byte arrays. |
+| `/hardware/battery`, [`/hardware/telemetry`](../openmower_interfaces/msg/HardwareTelemetry.msg) | Battery, motor controller (ESC), charger and BMS measurements. Check validity flags and NaN values for missing data. |
+| `/mission/command`, `/hardware/panel_result` | The panel requests a [mission command](../openmower_mission/README.md). The client reports its result. |
 
-Reversible blades require a stopped motor before the first powered command after startup or reconnection, and before changing direction. The same watchdog and measurement bounds apply when the mission needs to confirm standstill after removing blade power. Verified stock V2 releases v1.4.0 through v1.4.3, v1.5.0 and the pinned 1193063 build require at least 14 seconds from the last possible powered command or the new hardware session. That covers the 10-second watchdog, its 500 ms tick, the 1-second ESC cache, the 500 ms report period, and dedicated-link timing margin. The native bridge requires at least 1.5 seconds. A zero-duty UDP send cannot confirm that firmware applied it. The writer confirms rest only with an RPM sample taken after the applicable watchdog bound and the current neutral request. Firmware whose timing is unverified inhibits blade power and reports `HARDWARE_BLADE_TIMING_UNVERIFIED`. Explicit blade-off navigation tests are still available when their motion prerequisites are satisfied.
+## Motion and feedback
 
-The motor temperature hold enters at `motor_hot_temperature` and clears with a fresh reading at or below `motor_cold_temperature`. `motor_temperature_required` blocks the blade when that measurement is unavailable. The aggregate diagnostics expose that uncertainty.
+`commissioned` and `enable_blade` default to `false`.
+The [command receiver](src/authority.cpp) checks the active session, increasing sequence and timestamp.
+Permits expire 250 ms after issue on a steady clock.
+The xbot reader checks the claim, sender sequence and sample age before accepting feedback.
 
-The reliable transient-local `hardware/telemetry` message carries measured ESC, charger, and BMS observations. Unsupported or expired readings use validity flags and NaN. Pinned V2 wheel firmware reports controller status, PCB temperature, current, and ticks. V1 bridges report the additional ESC readings supported by their serial protocol. An xESC 2040 does not report RPM.
+Emergency acknowledgement requires fresh firmware data that shows the cause has cleared.
+The client saves the latch change before accepting a new permit.
+It discards permits from before acknowledgement. Give a separate motion command.
 
-Local-XY V2 rover coordinates are reversed from UTM offsets using the configured datum for NTRIP. The caster position is separate from the RTK qualification of the mower pose. V2 peers that supply measured absolute yaw publish it in the map grid with a matching fix stamp. The pinned V2 firmware only transmits position and velocity, so it continues to use the reference estimator's independent heading qualification.
+### Blade feedback
 
-Select `UBX` or `NMEA` with `firmware.services.gps.protocol` in the central YAML. Each new xbot position transaction represents the firmware's current receiver observation. Both protocols use fix quality, measured accuracy and freshness for localization. Both forward RTCM and can supply live rover GGA to an NTRIP caster. With local coordinates, configure the surveyed datum so the bridge can convert them to latitude and longitude for the caster. A new measurement at the same coordinates is valid while stationary.
+The client matches the request ID to the direction hold, actual nonzero output and measured RPM.
+The mission starts the spin-up timer when the client sends power. A later RPM sample must confirm spin-up.
 
-Older V2 NMEA firmware can repeat the previous RTK-fixed observation after a no-fix or accuracy sentence. A client cannot distinguish that packet from a fresh stationary fix. Check the installed firmware against the upstream fix before qualifying a physical NMEA receiver. [V2 firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96)
+For reversible blades, the client must verify rest after startup, reconnect and before each direction change.
+A zero-duty packet alone cannot confirm a stop.
+The client needs an RPM sample after the neutral request and the applicable delay.
+Measure the delay from the latest possible power command or the new hardware session.
 
-A caster can optionally use a fixed rover location. Set `nodes.ntrip.use_fixed_gga_position: true`, `fixed_latitude_deg`, `fixed_longitude_deg` and `fixed_altitude_m` to the surveyed location. Set `send_initial_gga` or `gga_send_interval_sec` according to the caster's requirements. Fixed caster coordinates supply corrections and carry no navigation authority.
+| Firmware | Minimum delay | Basis |
+| --- | ---: | --- |
+| Native V1 bridge | 1.5 s | 1.2 s power hold plus 0.3 s RPM delay |
+| V2 releases below and pinned `1193063` | 14 s | 13 s power hold including watchdog and link margin, plus 1 s RPM delay |
 
-Optional V2 power settings live under `firmware.services.power`. The `charge_re_charge_voltage` register values 0–3 select 93.0%, 94.3%, 95.2%, and 97.6% respectively. `system_current` is the wall supply limit in amperes. Firmware hardware current limits remain active.
+Unknown timing blocks blade power with `HARDWARE_BLADE_TIMING_UNVERIFIED`.
+`StartNavigationTest` remains available when the drive checks pass.
 
-Battery and dock voltage use the board ADC first. V2 can fall back to smart-pack battery frames received within five seconds and then charger readings. V1 uses its board ADC. A V2 charger communication failure invalidates the charger IC's retained voltage, current and charge state. Independently measured board ADC and smart-pack readings remain eligible. A critical voltage requests return immediately. The ordinary empty threshold uses the maximum over a 20-second window to ignore brief droop. Smart-pack diagnostics expose cycle count, normalized status bits, and the raw pack register when present.
+At `motor_hot_temperature` the controller blocks blade use until a fresh reading reaches `motor_cold_temperature` or lower.
+With `motor_temperature_required`, a missing reading also blocks blade use.
 
-The released unified V2 `v1.4.0`–`v1.4.3` and `v1.5.0` firmware reports major compatibility 1 with Meta v1, DiffDrive v1 and Mower v2. These releases have no variant query. On Yard Force boards that wait for stage-two configuration, set `firmware.board` to the firmware's exact `YardForce` or `YardForce-V4` variant. The YFR4 publishes PCB temperature only. Sabo selects its robot from the carrier EEPROM. Set `hardware.model: Sabo` for a commissioned Sabo to identify that variant on the host. A blade-less `xBot` can identify itself, but motion stays inhibited because the mower safety graph requires the Mower service.
+## V2 compatibility
 
-BMS v1 packets can contain retained measurements after a failed physical read. Live pack telemetry and battery safety use independently qualified readings. BMS v2 supplies live pack measurements, cell voltages and pack identity when available.
+The [released firmware fixtures](test/released_v2/schemas/README.md) cover `v1.4.0` through `v1.4.3` and `v1.5.0`.
+These releases report major compatibility 1 with Meta v1, DiffDrive v1 and Mower v2.
+They have no variant query.
 
-Known physical V2 wheel firmware publishes half the right-minus-left linear wheel speed. The commissioned ROS 2 adapter divides the full difference by the wheel track to report `hardware/twist` yaw in rad/s. When the firmware or physical calibration is unqualified, the adapter reports yaw as NaN and still publishes available linear observations. The native V1 bridge already reports yaw in rad/s.
+| Board | Configuration |
+| --- | --- |
+| Yard Force | For stage-two configuration, match `firmware.board` to `YardForce` or `YardForce-V4`. The YFR4 reports circuit board temperature only. |
+| Sabo | The carrier EEPROM selects the robot. Set `hardware.model: Sabo` on the host. |
+| `xBot` | This board lacks the required Mower service. Motion stays disabled. |
+
+Known V2 firmware sends half the right-minus-left wheel speed.
+The calibrated adapter divides the full difference by the wheel track to report yaw in rad/s.
+If firmware or calibration is unknown, it reports NaN for yaw and keeps available linear data.
+V1 already reports yaw in rad/s.
 
 ## V2 input layouts
 
-Choose a [stock layout](../openmower_bringup/config/inputs) with `hardware.input_profile` after checking each input against the actual board. A custom `nodes.mower_comms.input_config_file` uses a JSON object with one ordered array per firmware driver. Driver and input order determine event indices. Supply 1 to 64 inputs. The firmware receives the driver fields and emergency definitions. The host retains `name` and `actions`.
+Check each [stock layout](../openmower_bringup/config/inputs) against the board before selecting `hardware.input_profile`.
+For `nodes.mower_comms.input_config_file`, use a JSON object with one ordered array per driver.
+Supply 1 to 64 inputs. Driver and input order determine event indices.
+Firmware receives the driver fields and emergency definitions. The host keeps `name` and `actions`.
 
-Action keys combine a panel context and gesture, such as `idle/short`, `mowing/short` and `paused/short`. Values name the guarded mission commands directly, for example `StartMowing`, `Pause` and `Resume`. A configured long press can request `AcknowledgeEmergency` after the cause clears. A subsequent motion command is required. Verify every stop and lift input during inhibited bench testing.
+Action keys combine context and gesture. For example, `idle/short` can request `StartMowing`,
+`mowing/short` can request `Pause` and `paused/short` can request `Resume`.
+A long press can request `AcknowledgeEmergency` after the cause clears.
+Verify every stop and lift input during bench tests with the actuators disabled.
+
+## Positioning
+
+Select `UBX` or `NMEA` with `firmware.services.gps.protocol`.
+Localization checks fix quality, measured accuracy and age.
+A stationary receiver can send the same coordinates on each new measurement.
+Older V2 NMEA firmware can repeat an old fix after signal loss. The host cannot detect the difference.
+Check [firmware issue 96](https://github.com/xtech/fw-openmower-v2/issues/96) before qualification.
+
+For local XY coordinates, set `datum_lat` and `datum_long` under `firmware.services.gps`.
+The client converts grid offsets into geographic coordinates for live NTRIP GGA.
+If a V2 peer supplies absolute yaw, the host publishes it in the map grid with the matching fix timestamp.
+The pinned firmware sends only position and velocity. [Localization](../../docs/installation.md#position-and-heading) determines heading separately.
+
+A caster can instead use a surveyed location.
+Set `nodes.ntrip.use_fixed_gga_position: true` and supply `fixed_latitude_deg`, `fixed_longitude_deg` and `fixed_altitude_m`.
+Set `send_initial_gga` or `gga_send_interval_sec` as required. Fixed coordinates apply only to the correction server.
+
+## Power and charging
+
+- **Voltage.** V1 and V2 use the board's analogue inputs first. V2 can also use recent smart-pack battery frames (within five seconds), then charger data.
+  Charger communication loss invalidates the charger's stored voltage, current and charge state. Independent readings remain eligible.
+- **Return to dock.** Critical voltage requests an immediate return. The ordinary empty condition uses the maximum voltage over 20 seconds to ignore brief drops.
+- **V2 settings.** Under `firmware.services.power`, `system_current` limits the wall supply in amperes. Hardware limits still apply.
+  `charge_re_charge_voltage` values 0, 1, 2 and 3 select 93.0%, 94.3%, 95.2% and 97.6%. Use `-1` for the firmware default.
+- **Battery identity.** BMS v1 can repeat retained readings after a failed read. The host requires independent data.
+  BMS v2 adds live readings, cell voltages and pack identity. Diagnostics include cycle count, status bits and the raw register when available.
+  `/hardware/bms_identity` clears when voltage expires or after five seconds without an identity reply.
+  A new pack needs a voltage sample and a confirming reply.
+
+`/hardware/telemetry` uses reliable, transient-local delivery. The identity topic also retains its latest sample.

@@ -1,3 +1,4 @@
+# Target the current hardware session. Acknowledgement does not authorize motion.
 string session_id
 ---
 bool accepted

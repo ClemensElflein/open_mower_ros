@@ -9,15 +9,18 @@ from openmower_bringup.sound_sync import SoundSupervisor, sound_parameters, sync
 
 
 def config(profile="v2", **settings):
+    """Build a minimal firmware sound configuration for the selected profile."""
     return {"hardware": {"profile": profile}, "firmware": {"services": {"sound": settings}}}
 
 
 def parameters(tmp, cfg, profile="v2", peer="192.0.2.2"):
+    """Resolve the sound command against a temporary installation and test peer."""
     return sound_parameters(cfg, tmp / "config/mower.yaml", tmp / "data", tmp / "share",
                             {"profile": profile, "bind_ip": "192.0.2.1", "peer_ip": peer})
 
 
 def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
+    """Check language, zero volume and the order of private and stock sound paths."""
     assert parameters(tmp_path, config("simulation")) is None
     assert parameters(tmp_path, config("v1", enabled=True), "v1") is None
     settings = parameters(tmp_path, config(enabled=True, language="de", volume=0))
@@ -32,6 +35,7 @@ def test_selects_language_volume_private_overlay_and_stock_paths(tmp_path):
 
 
 def test_resolves_custom_config_paths(tmp_path):
+    """Resolve relative paths beside the configuration and reject invalid overrides."""
     absolute = parameters(tmp_path, config(enabled=True,
                           config_file="/mnt/mower-config/sounds_fi.yaml"))
     assert absolute["definition"] == "/mnt/mower-config/sounds_fi.yaml"
@@ -49,6 +53,7 @@ def test_resolves_custom_config_paths(tmp_path):
 
 
 def test_simulation_ignores_copied_physical_sound_settings(tmp_path):
+    """Keep physical sound synchronization off in simulation."""
     cfg = config(enabled=True, volume=42)
     assert parameters(tmp_path, cfg) is not None
     cfg["hardware"].update(profile="simulation", simulation_firmware="v2")
@@ -57,25 +62,32 @@ def test_simulation_ignores_copied_physical_sound_settings(tmp_path):
 
 @pytest.mark.parametrize("peer", ["", "127.0.0.1", "224.1.2.3", "0.0.0.0", "192.0.2.1", 42])
 def test_supervisor_requires_an_explicit_remote_peer(tmp_path, peer):
+    """Require a distinct unicast firmware address for sound uploads."""
     with pytest.raises(ValueError, match="remote mower_comms IPv4 peer"):
         parameters(tmp_path, config(enabled=True), peer=peer)
 
 
 class Clock:
+    """Keep retry timing independent of subprocess startup and wall time."""
+
     value = 20.0
 
     def __call__(self):
+        """Return the simulated time used by the retry timer."""
         return self.value
 
     def advance(self, delta):
+        """Advance the test clock by the given number of seconds."""
         self.value += delta
 
 
 @pytest.fixture
 def make(tmp_path):
+    """Provide a supervisor factory and close every worker after the test."""
     supervisors = []
 
     def fixture(code, *, timeout=None):
+        """Run a substitute sound command with a controllable clock and captured output."""
         state, logs = [], []
         clock = Clock()
         command = [sys.executable, "-u", "-c", code]
@@ -91,6 +103,7 @@ def make(tmp_path):
 
 
 def wait(worker, test, timeout=3.0):
+    """Tick the supervisor until the expected state or the wall-clock deadline."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         worker.tick()
@@ -101,6 +114,7 @@ def wait(worker, test, timeout=3.0):
 
 
 def test_missing_render_reports_partial_success_without_retries(make):
+    """Count skipped clips without repeating a completed upload."""
     worker, clock, _, logs = make(
         'print("WARN ignoring a stale render file=covered.mp3"); '
         'print("WARN skipping a stale render file=missing.mp3"); print("INFO sync complete")'
@@ -118,6 +132,7 @@ def test_missing_render_reports_partial_success_without_retries(make):
 
 
 def test_reconnect_cancels_stale_worker_before_claiming_again(make):
+    """Check that a new session takes ownership only after the previous child exits."""
     worker, _, _, _ = make("import time; time.sleep(30)")
     worker.update_link("one", True)
     worker.tick()
@@ -130,6 +145,7 @@ def test_reconnect_cancels_stale_worker_before_claiming_again(make):
 
 
 def test_file_lock_excludes_a_second_supervisor(make):
+    """Prevent concurrent uploads from two supervisors for the same installation."""
     first, _, _, _ = make("import time; time.sleep(30)")
     second, clock, _, _ = make('print("INFO sync complete")')
     first.update_link("one", True)
@@ -145,6 +161,7 @@ def test_file_lock_excludes_a_second_supervisor(make):
 
 
 def test_stale_status_stops_child_and_does_not_restart_while_offline(make):
+    """Cancel the upload on link loss and wait for fresh status before retrying."""
     worker, clock, _, _ = make("import time; time.sleep(30)")
     worker.update_link("one", True)
     worker.tick()
@@ -160,6 +177,7 @@ def test_stale_status_stops_child_and_does_not_restart_while_offline(make):
 
 
 def test_no_firmware_audio_and_timeout_have_bounded_retries(make):
+    """Check retry limits when the sound service is absent or the child hangs."""
     worker, clock, _, _ = make('print("INFO no SoundService reachable — nothing to configure")')
     for _ in range(3):
         worker.update_link("one", True)
@@ -174,6 +192,7 @@ def test_no_firmware_audio_and_timeout_have_bounded_retries(make):
 
 
 def test_positive_exit_needs_completed_wire_sync(make):
+    """Require the completion record even when the child exits successfully."""
     worker, _, _, _ = make('print("program returned before synchronization")')
     worker.update_link("one", True)
     wait(worker, lambda: worker.child is None and worker.code == "SOUND_SYNC_FAILED")

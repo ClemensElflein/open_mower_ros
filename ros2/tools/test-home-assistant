@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Qualify the installed ROS workspace against an isolated, disposable HACS installation.
 set -euo pipefail
+## Source tree mounted read-only in the ROS test container.
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+## Built ROS workspace with the installed gateway and test dependencies.
 workspace=$(realpath "${1:?Usage: test-home-assistant BUILT_WORKSPACE HA_INTEGRATION [ROS_IMAGE]}")
+## Released HACS archive or local integration checkout to install.
 integration=$(realpath "${2:?Supply the HACS OpenMower v0.6.3 release ZIP or a local integration checkout}")
+## ROS image that runs the gateway integration test.
 image=${3:-openmower-ros2:local}
+## Home Assistant version paired with the tested integration.
 ha_image=ghcr.io/home-assistant/home-assistant:2026.11.3
 test -r "$workspace/install/setup.bash"
 if [[ -f "$integration" ]]; then
@@ -16,8 +21,11 @@ if [[ -f "$integration" ]]; then
 else
     test -r "$integration/custom_components/openmower/manifest.json"
 fi
+## Private configuration and registry for one disposable installation.
 fixture=$(mktemp -d "$workspace/ha-contract.XXXXXXXX")
+## Unique Home Assistant container name derived from this fixture.
 name="om-ha-${fixture##*.}"
+## ROS container that owns the shared loopback network.
 test_container="${name}-ros"
 mkdir -p "$fixture/custom_components"
 if [[ -f "$integration" ]]; then
@@ -28,6 +36,7 @@ import json
 from pathlib import Path
 import sys
 
+#: Release identifier reported by the unpacked integration.
 version = json.loads(Path(sys.argv[1]).read_text())['version']
 if version != '0.6.3':
     raise SystemExit(f'Expected HACS OpenMower version 0.6.3, got {version}')
@@ -39,7 +48,9 @@ cp "$repo_dir/ros2/src/openmower_gateway/test/ha/configuration.yaml" "$fixture/"
 echo '[]' > "$fixture/automations.yaml"
 # Keep credentials and registry in this private, synthetic data directory.
 echo "Home Assistant fixture: $fixture"
+## Only containers started by this test are eligible for cleanup.
 containers=()
+## Remove the test containers and preserve the fixture for inspection.
 cleanup() {
     for container in "${containers[@]}"; do docker rm -f "$container" >/dev/null || true; done
 }

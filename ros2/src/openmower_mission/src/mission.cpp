@@ -284,8 +284,7 @@ struct DestinationRule {
   bool allow_passive_hold{false};
 };
 
-// These are authority constraints for XML edges. The chart chooses the actual
-// destination. A hook may only compose an operation authorized by its entry outcome.
+/// Authorized destinations and optional passive holds for each XML transition outcome.
 constexpr std::array rules{
     DestinationRule{"idle_entered", State::Ready, true},
     DestinationRule{"start_from_dock", State::Undocking},

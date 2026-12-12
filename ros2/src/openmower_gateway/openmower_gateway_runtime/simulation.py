@@ -9,18 +9,23 @@ from std_srvs.srv import SetBool, Trigger
 
 from .wire import RpcError
 
+#: Boolean simulation RPCs mapped to service name, request field and inversion flag.
 CONTROLS = {
     'sim.emergency.set': ('stop', 'active', False),
     'sim.movement.set': ('stuck', 'allowed', True),
     'sim.battery.set': ('low_battery', 'full', True),
     'sim.gps.set': ('gps_good', 'good', False),
 }
+#: Ephemeral simulator velocity method routed through the manual input checks.
 TWIST = 'sim.twist.set'
+#: Bit indicating a latched emergency in the simulator status mask.
 EMERGENCY_LATCH = 1
+#: Bit used to confirm the simulated stop input from telemetry.
 EMERGENCY_STOP = 4
 
 
 def number(params, key, low, high, default=None):
+    """Read a bounded numeric simulator argument and return it as a float."""
     value = params.get(key, default)
     if type(value) not in (int, float) or not low <= value <= high:
         raise RpcError(-32602, f'Simulator requires {key} between {low} and {high}')
@@ -28,6 +33,7 @@ def number(params, key, low, high, default=None):
 
 
 def boolean(params, key, default=None):
+    """Require a true JSON boolean for a simulator switch."""
     value = params.get(key, default)
     if type(value) is not bool:
         raise RpcError(-32602, f'Simulator requires a boolean {key} value')
@@ -35,7 +41,10 @@ def boolean(params, key, default=None):
 
 
 class Simulation:
+    """Bridge app simulator requests to ROS services and confirm observable changes."""
+
     def __init__(self, gateway, latched):
+        """Create simulator service clients and observe the latched movement state."""
         self.gateway = gateway
         self.clients = {name: gateway.create_client(SetBool, 'simulation/' + service)
                         for name, (service, _, _) in CONTROLS.items()}
@@ -51,9 +60,11 @@ class Simulation:
                                                     self.receive_movement, latched)
 
     def receive_movement(self, message):
+        """Cache the latest simulated movement permission for state reports."""
         self.movement_allowed = message.data
 
     def state(self):
+        """Assemble live simulator observations and the currently available controls."""
         now = time.monotonic()
         hw = self.gateway.fresh(self.gateway.hardware, now)
         battery = self.gateway.fresh(self.gateway.battery, now)
@@ -82,15 +93,18 @@ class Simulation:
         }
 
     def report(self):
+        """Publish retained simulator state or clear it when observations are unavailable."""
         try:
             self.gateway.publish_json('sim/state/json', self.state(), retained=True)
         except RpcError:
             self.gateway.publish('sim/state/json', b'', retained=True)
 
     def get(self, *_args):
+        """Answer an RPC with a fresh simulator snapshot."""
         return self.state()
 
     def twist(self, params, packet):
+        """Apply requested m/s and rad/s through manual input arbitration and report state."""
         enabled = boolean(params, 'enabled', True)
         linear = number(params, 'linear', -1.0, 1.0, 0.0) if enabled else 0.0
         angular = number(params, 'angular', -2.0, 2.0, 0.0) if enabled else 0.0
@@ -102,6 +116,7 @@ class Simulation:
         return self.state()
 
     def change(self, name, params, packet, request_id):
+        """Validate a simulator change and wait for confirmation after the service reply."""
         if name == 'sim.dock.move' and params == []:
             params = {}
         if not isinstance(params, dict):
@@ -144,6 +159,7 @@ class Simulation:
         self.pending = (None, None, packet, request_id)
 
         def done(reply, error):
+            """Report a service rejection or start the two-second observation window."""
             if error is None and not reply.success:
                 error = RpcError(-32002, reply.message or 'Simulator rejected the command')
             if error is not None:
@@ -155,6 +171,7 @@ class Simulation:
         rpc.call(client, request, done)
 
     def tick(self, now):
+        """Complete a pending change on matching feedback or report its timeout."""
         if self.pending is None or self.pending[0] is None:
             return
         deadline, ready, packet, ident = self.pending

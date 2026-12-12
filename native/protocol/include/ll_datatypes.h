@@ -31,7 +31,7 @@
 #define LL_EMERGENCY_BIT_STOP  (1 << 1)  // Stop
 #define LL_EMERGENCY_BIT_LIFT  (1 << 2)  // Lift (or tilt)
 
-// CoverUI will stay with the old emergency_bitmask definition
+// CoverUI uses separate emergency bits for its switches and bump sensors.
 #define LL_EMERGENCY_BIT_CU_LATCH (1 << 0)  // Any emergency latch
 #define LL_EMERGENCY_BIT_CU_STOP1 (1 << 1)  // Stop1
 #define LL_EMERGENCY_BIT_CU_STOP2 (1 << 2)  // Stop2
@@ -54,22 +54,11 @@
 struct ll_status {
   // Type of this message. Has to be PACKET_ID_LL_STATUS.
   uint8_t type;
-  // Bitmask for rain, sound, powers etc
-  // Bit 0: Initialized (i.e. setup() was a success). If this is 0, all other bits are meaningless.
-  // Bit 1: Raspberry Power
-  // Bit 2: GPS Power
-  // Bit 3: ESC Power
-  // Bit 4: Rain detected
-  // Bit 5: Sound available
-  // Bit 6: Sound busy
-  // Bit 7: UI Board available
+  // Interpret LL_STATUS_BIT_* flags only when LL_STATUS_BIT_INITIALIZED is set.
   uint8_t status_bitmask;
   // USS range in m
   float uss_ranges_m[5];
-  // Emergency bitmask:
-  // Bit 0: Emergency latch
-  // Bit 1: Emergency/Lift (or tilt)
-  // Bit 2: Emergency/Stop
+  // Use LL_EMERGENCY_BIT_CU_* on CoverUI and the mainboard masks otherwise.
   uint8_t emergency_bitmask;
   // Charge voltage
   float v_charge;
@@ -88,7 +77,7 @@ struct ll_imu {
   uint8_t type;
   // Time since last message in milliseconds.
   uint16_t dt_millis;
-  // Acceleration[m^s2], Gyro[rad/s] and magnetic field[uT]
+  // Acceleration (m/s²), angular velocity (rad/s) and magnetic field (µT).
   float acceleration_mss[3];
   float gyro_rads[3];
   float mag_uT[3];
@@ -137,7 +126,7 @@ struct ConfigOptions {
   OptionState dfp_is_5v : 2;
   OptionState background_sounds : 2;
   OptionState ignore_charging_current : 2;
-  // Need to block/waster the bits now, to be prepared for future enhancements
+  // Reserved bits keep the packed options field exactly two bytes wide.
   OptionState reserved_for_future_use1 : 2;
   OptionState reserved_for_future_use2 : 2;
   OptionState reserved_for_future_use3 : 2;
@@ -153,11 +142,12 @@ enum class HallMode : unsigned int {
   OFF = 0,
   LIFT_TILT,  // Wheel lifted and wheels tilted functionality
   STOP,       // Stop mower
-  UNDEFINED   // This is used by foreign side to inform that it doesn't has a configuration for this sensor
+  UNDEFINED   // The peer has no configuration for this sensor.
 };
 
 #pragma pack(push, 1)
 struct HallConfig {
+  /// Set a Hall input's function and polarity. An undefined mode leaves the input unspecified.
   HallConfig(HallMode t_mode = HallMode::UNDEFINED, bool t_active_low = false)
       : mode(t_mode), active_low(t_active_low){};
 
@@ -171,10 +161,9 @@ struct HallConfig {
 // LL/HL config packet, bi-directional, flexible-length
 #pragma pack(push, 1)
 struct ll_high_level_config {
-  // ATTENTION: This is a flexible length struct. It is allowed to grow independently to HL without loosing
-  // compatibility, but never change or restructure already published member, except you really know their consequences.
+  // Both peers exchange the prefix they understand. Append fields only and keep offsets stable.
 
-  // uint8_t type; Just for illustration. Get set later in wire buffer with type PACKET_ID_LL_HIGH_LEVEL_CONFIG_*
+  // The wire encoder prepends PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ or _RSP.
 
   // clang-format off
   ConfigOptions options = {.dfp_is_5v = OptionState::OFF, .background_sounds = OptionState::OFF, .ignore_charging_current = OptionState::OFF};
@@ -186,13 +175,12 @@ struct ll_high_level_config {
   float v_battery_full = -1;                 // Full battery voltage used for % calc of capacity (-1 = unknown)
   uint16_t lift_period = 0xffff;             // Period (ms) for >=2 wheels to be lifted in order to count as emergency (0 = disable, 0xFFFF = unknown)
   uint16_t tilt_period = 0xffff;             // Period (ms) for a single wheel to be lifted in order to count as emergency (0 = disable, 0xFFFF = unknown)
-  uint8_t shutdown_esc_max_pitch = 0xff;     // Do not shutdown ESCs if absolute pitch angle is greater than this (0 = disable, 0xff = unknown) (to be implemented, see OpenMower PR #97)
+  uint8_t shutdown_esc_max_pitch = 0xff;     // Requested maximum absolute pitch for ESC shutdown (0 = disabled, 0xff = unknown)
   iso639_1 language = {'e', 'n'};            // ISO 639-1 (2-char) language code (en, de, ...)
   uint8_t volume = 0xff;                     // Volume (0-100%) feedback (if directly changed i.e. via CoverUI) (0xff = do not change)
   HallConfig hall_configs[MAX_HALL_INPUTS];  // Set all to UNDEFINED
-  // INFO: Before adding a new member here: Decide if and how much hall_configs spares do we like to have
 
-  // uint16_t crc;  Just for illustration, that it get appended later within the wire buffer
+  // The wire encoder appends the CRC after the selected prefix.
   // clang-format on
 } __attribute__((packed));
 #pragma pack(pop)

@@ -1,25 +1,40 @@
-# Saved OpenMower maps used in CI
+# Test a saved garden
 
-Put each saved map in its own directory, for example `ros2/test/maps/my-yard/map.json`. CI discovers it on the next run. Keep the saved coordinates, active flags, exclusions and docking stations together so the test exercises the same geometry the mower sees.
+[Run the demo](../../README.md#run-locally-with-pixi) · [Whole-property plan](../../docs/starter-garden-plan.png) · [Measured path](../../docs/starter-garden-dock-run.png)
 
-The `starter-garden` fixture comes from a real mower map shipped in commit `99a9fdf`. The fixture repairs one crossing in *Zur Liegewiese* and three in *Zum Plateau*. Each repaired outline follows the outer edges of the recorded loops, joining them at their exact intersections. No access boundary was extended beyond the traced perimeter. The other 16 areas and the docking station are unchanged. [Test map](starter-garden/map.json) · [Map detail](../../docs/starter-garden-clearance.png)
+Use `ros2/test/maps/<yard-name>/map.json` for a new CI map.
+Keep the coordinates, active flags, exclusions and docks together.
+Tests use working copies. **Use only maps suitable for publication.** The plots reveal the garden shape.
+
+The [starter garden](starter-garden/map.json) comes from commit `99a9fdf`.
+The fixture repairs one crossing in *Zur Liegewiese* and three in *Zum Plateau*.
+It joins recorded loops at the exact intersections without extending the boundary.
+The other 16 areas and the dock are unchanged. [Inspect the access paths](../../docs/starter-garden-clearance.png).
 
 ## Run the map tests
 
-To watch the recorded starter yard on Linux x86_64, follow the [local Pixi setup](../../README.md#run-locally-with-pixi). Run `./pixi run --locked demo` in `ros2/native-sim`. For another saved garden, run `./pixi shell` there and source `install/setup.bash` in Bash or `install/setup.zsh` in Zsh. Replace `starter-garden` in this command with the garden's directory name.
+In `ros2/native-sim`, run `./pixi run --locked demo` for the recorded dock start.
+For a different map, run `./pixi shell` and load `install/setup.bash` in Bash or `install/setup.zsh` in Zsh with `source`.
+Replace `starter-garden` with your directory name.
 
 ```sh
 python ../src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
   --map ../test/maps/starter-garden/map.json --artifacts "$PWD/artifacts"
 ```
 
-The world uses the saved dock pose, lawn and access boundaries, and collision meshes for active obstacles. The demo confirms charging and standstill before asking the mission to mow. The dock may extend outside the mapped drive area. Direct undocking and final approach run blade-off using local odometry. Nav2 plans the trip between the approach point and the lawn using the costmap. Omit `--gui` for a headless run. A blocked drive saves the error and exits with status 1 in either mode.
+Omit `--gui` for a headless run.
+The world uses the saved dock, lawn, access boundaries and obstacle meshes.
+The test checks standstill and charging before departure. A blocked drive saves the failure and exits with status 1.
 
-The test checks the swept chassis between consecutive physical poses. Both samples need fresh dock-state and stopped-blade evidence to allow crossing the map boundary. The transition to mapped travel must fit on the map in both directions. Obstacle clearance and pose continuity are checked throughout the drive. [Measured Gazebo round trip](../../docs/starter-garden-dock-run.png)
+For the separate lawn start, use `./pixi run --locked lawn-test`.
+For headless operation, replace `--gui` with `--use-fixture-start` in the Python command.
+This option requires one `--map` and `drive_start_pose` in the matching `expectations.json`.
+Use map x and y in metres and yaw in radians.
+The pose must fit inside the lawn from the first physics step.
 
-Run `./pixi run --locked lawn-test` to watch the separate four-pass CI scenario. It starts directly on *Liegefläche* with the charger still at its recorded location. To run it headless, use the Python command above with `--use-fixture-start` in place of `--gui`. [Gazebo result](../../docs/starter-garden-gazebo.png)
+### Test all maps in Docker
 
-In the [ROS 2 build container](../../README.md#run-the-ci-simulator-build), source the completed workspace to run the automatic planner and fast drive tests.
+In the [build container](../../docs/development.md#open-a-shell-in-the-build-container), run
 
 ```sh
 source /work/build/install/setup.bash
@@ -30,16 +45,32 @@ ROS_DOMAIN_ID=72 python3 /repo/ros2/src/openmower_simulation/test/real_map_missi
   --maps /repo/ros2/test/maps --artifacts /work/build/artifacts/real-maps
 ```
 
-The planner test checks the published map, selected dock, every occupancy cell and stock Slic3r paths for every active mowing area. The overview shows the fraction of the mapped lawn in the plan and the area the blade can reach at the configured chassis clearance. The JSON includes the total mapped lawn in square meters. Dock connectivity is assessed separately.
+## Read the results
 
-The fast drive test runs the production V2 mission in one selected area per map. It checks up to three fill passes. Both backends start at the dock by default. A failed drive never selects a different starting pose. The separate `--use-fixture-start` test requires one explicit `--map` and a `drive_start_pose` in its hash-pinned `expectations.json`. The three values are map x and y in metres and yaw in radians. The pose must be inside a lawn with enough clearance. The simulator sets this initial condition before the first physics step.
+| CI directory under `artifacts/` | Required result |
+| --- | --- |
+| `real-maps/<yard>/` | Load the map, select the dock, check each grid cell and plan every active mowing area with Slic3r. |
+| `real-maps/<yard>/driven/` | Start V2 at the dock in the fast model. Check up to three passes in one area and return to charge. |
+| `starter-yard/<firmware>/` | Confirm the recorded dock pose, charging and standstill in Gazebo for V1 and V2. |
+| `gazebo-maps/starter-garden/driven/` | Complete a [V2 dock start](../../docs/starter-garden-dock-run.png) with four passes. |
+| `lawn-tests/<backend>/starter-garden/driven/` | Stop on the lawn after [three fast passes](../../docs/starter-garden-drive.png) or [four Gazebo passes](../../docs/starter-garden-gazebo.png). Both dock starts must pass independently. |
 
-CI checks the recorded starter yard separately in Gazebo. Both firmware profiles must confirm the dock position, charging and standstill. Both V2 dock-start tests must pass. Their results go to `real-maps/starter-garden/driven` and `gazebo-maps/starter-garden/driven`. CI also runs lawn tests under `lawn-tests/<backend>/starter-garden/driven`. The starter map's `gazebo_cut_passes` expectation requires four fill passes. These results cannot override a dock failure.
+Open `coverage-plan.png` for the whole map and `driven/mowing-path.png` for the actual drive.
+Read the companion JSON files for area and overlap.
+`driven/measured-clearance.json` separates dock overhang and mowing inset from measured clearance.
+Recordings stay under `driven/run-*/`. [Regenerate a plot](../../docs/development.md#regenerate-a-recorded-path-plot).
 
-Open `<yard>/coverage-plan.png` for the whole property and `<yard>/driven/mowing-path.png` for the measured path. Their companion JSON files contain the numeric results. `<yard>/driven/measured-clearance.json` reports dock overhang and the mowing inset separately from measured chassis clearance. Each drive keeps its own recording under `<yard>/driven/run-*/`. [Whole-property example](../../docs/starter-garden-plan.png) · [Driven example](../../docs/starter-garden-drive.png) · [Replay a recording](../../README.md#regenerate-a-recorded-path-plot)
+The demo tests one area. It can request `Dock` before the full job ends.
+In this case, `full_job_finished_and_charged` stays `false` even if charging starts.
+Use `Verified driven cutting` to confirm that the demo passed.
 
-New maps require successful planning and a clean raster. Expectations apply only to the exact source SHA-256. The starter map requires zero raster warnings. Its `minimum_planned_cut_percent_of_mowable_union` is 45. A shorter plan that falls below this floor fails even if the planner accepts it. [Starter expectations](starter-garden/expectations.json)
+### Acceptance limits
 
-The drive gate compares each credited pass with the swath measured while that pass was cutting. It requires at least 75% overlap on every pass and 90% on their combined area, with overlaps counted once. The starter map also requires 1.05 m² of credited overlap through `minimum_driven_cut_area_m2`. This fixed area catches regressions that shorten the plan and the measured drive together.
-
-The tests run on working copies. The published plots show the shape of the garden, so use maps intended for repository and CI use here.
+- **Plan.** New maps need successful planning and a clean grid.
+  [Starter expectations](starter-garden/expectations.json) apply to the exact SHA-256 only.
+  They require zero raster warnings and at least 45% planned coverage of the mowable area.
+- **Travel.** Check the swept chassis between consecutive poses.
+  Both samples need fresh evidence of direct docking or undocking with the blade stopped to cross the map boundary.
+  The mower must fit on mapped ground at both transitions. Check obstacles and pose continuity throughout.
+- **Cut.** The measured swath must overlap at least 75% of each credited pass and 90% of the combined area.
+  Count overlaps once. The starter map also requires 1.05 m² of credited overlap.

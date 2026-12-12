@@ -109,6 +109,7 @@ func playFile(cmd *cobra.Command, player, file string) error {
 	return nil
 }
 
+// newSayCmd renders a single ElevenLabs utterance for local playback or export.
 func newSayCmd() *cobra.Command {
 	f := &sayFlags{}
 	cmd := &cobra.Command{

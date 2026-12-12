@@ -14,12 +14,14 @@
 #   sound-store.sh suffix <ref>   the tag suffix of a branch or tag name
 set -eu
 
+## Repository root used to enumerate shipped sound definitions.
 root=$(cd "$(dirname "$0")/../.." && pwd)
 
 # "/" and everything outside [A-Za-z0-9._-] become "-", because that is what an OCI tag
 # allows; printf, not echo, or the trailing newline would become a "-" as well. A tag is at
 # most 128 characters and "<lang>-" takes some of it, so a name longer than 80 is cut and
 # gets a short hash of the full ref: two long names with a common prefix must not share a tag.
+## Convert a Git ref to a bounded registry tag suffix.
 suffix() {
   clean=$(printf '%s' "$1" | tr '/' '-' | tr -c 'a-zA-Z0-9._-' '-')
   if [ "${#clean}" -gt 80 ]; then
@@ -30,6 +32,7 @@ suffix() {
 
 case "${1:-}" in
   languages)
+    ## Space-separated language codes discovered in the sound configuration.
     langs=""
     for f in "${root}"/ros2/src/openmower_bringup/config/sounds/sounds_*.yaml; do
       [ -e "${f}" ] || { echo "sound-store.sh: no sounds_*.yaml in ros2/src/openmower_bringup/config/sounds" >&2; exit 1; }

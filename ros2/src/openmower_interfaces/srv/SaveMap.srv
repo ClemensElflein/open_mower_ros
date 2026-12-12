@@ -1,3 +1,4 @@
+# Submit the complete JSON document against the revision returned by GetMap.
 string expected_revision
 string map_json
 ---

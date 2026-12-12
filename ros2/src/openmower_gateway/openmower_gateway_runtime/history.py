@@ -9,13 +9,19 @@ import uuid
 
 from .wire import MAX_HISTORY_RESPONSE, RpcError, decode, encode
 
+#: Maximum number of retained rows in each event or position history.
 HISTORY_LIMIT = 5000
+#: Number of distinct mutation IDs tracked before new reservations are refused.
 REPLAY_LIMIT = 4096
+#: Time in seconds for which a mutation ID remains reserved across broker sessions.
 REPLAY_SECONDS = 7 * 86400
 
 
 class History:
+    """Keep local SQLite history, active outing identity and request reservations."""
+
     def __init__(self, path):
+        """Open the database and initialize missing tables for persisted or in-memory use."""
         if path != ':memory:':
             path = pathlib.Path(path).expanduser()
             path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -31,6 +37,7 @@ class History:
         ''')
 
     def close(self):
+        """Release the SQLite connection when the gateway stops."""
         self.db.close()
 
     def reserve(self, request_id):
@@ -48,6 +55,7 @@ class History:
         return True
 
     def sync_outing(self, mission, job, sequence):
+        """Reuse a session ID for the same outing and clear it when no outing is active."""
         identity = (mission, job, str(sequence))
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
@@ -62,6 +70,7 @@ class History:
         return ''
 
     def event(self, kind, attributes):
+        """Store a timestamped event by local calendar day and return it for publication."""
         now = time.time()
         event = {'id': uuid.uuid4().hex, 't': now, 'type': kind, **attributes}
         day = datetime.datetime.fromtimestamp(now).strftime('%Y%m%d')
@@ -71,6 +80,7 @@ class History:
         return event
 
     def point(self, x, y, attributes):
+        """Append a track sample only when both the job and outing are identified."""
         if attributes['job_id'] and attributes['session_id']:
             with self.db:
                 self.db.execute('INSERT INTO points(stamp, job, attrs, x, y) VALUES (?, ?, ?, ?, ?)',
@@ -78,11 +88,13 @@ class History:
                 self._prune('points')
 
     def _prune(self, table):
+        """Trim older sequence numbers while keeping the most recent history window."""
         self.db.execute(
             f'DELETE FROM {table} WHERE seq <= (SELECT MAX(seq) - ? FROM {table})', (HISTORY_LIMIT,),
         )
 
     def events(self, date):
+        """Return a day's events in insertion order if they fit the MQTT response budget."""
         if date is None:
             date = datetime.datetime.now().strftime('%Y%m%d')
         size = self.db.execute(
@@ -96,14 +108,17 @@ class History:
         )]
 
     def dates(self):
+        """List local dates with stored events, newest first."""
         return [row[0] for row in self.db.execute('SELECT DISTINCT day FROM events ORDER BY day DESC')]
 
     def jobs(self):
+        """List recorded jobs by descending start time using their first retained points."""
         return [{'job_id': job, 'timestamp': stamp} for job, stamp in self.db.execute(
             'SELECT job, MIN(stamp) AS start FROM points GROUP BY job ORDER BY start DESC, job',
         )]
 
     def track(self, job):
+        """Group consecutive samples by attributes, defaulting to the latest recorded job."""
         if not job:
             jobs = self.jobs()
             job = jobs[0]['job_id'] if jobs else ''
@@ -121,6 +136,7 @@ class History:
         return {'segments': segments, 'buffer': []}
 
     def delete_events(self, date):
+        """Delete one or all event days and return the number of days removed."""
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             selected = self.dates()
@@ -130,6 +146,7 @@ class History:
         return {'deleted': len(selected)}
 
     def delete_track(self, job, current_job):
+        """Remove selected job tracks while retaining both current and persisted active jobs."""
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             outing = self.db.execute('SELECT job FROM active_outing WHERE slot = 1').fetchone()

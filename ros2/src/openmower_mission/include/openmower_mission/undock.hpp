@@ -11,6 +11,7 @@ struct UndockPose {
   double heading;
 };
 
+/// Sample reverse travel in metres, followed by a fixed turn or arc through the given angle in radians.
 std::vector<UndockPose> undock_trajectory(UndockPose start, double straight_distance, double angled_distance,
                                           double angle, bool curve);
 

@@ -1,3 +1,5 @@
+"""Play local mower observations under /replay with an optional RViz viewer."""
+
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -11,6 +13,7 @@ from openmower_bringup.recording import playback_command
 
 
 def start(context):
+    """Build playback and optional RViz actions using the isolated replay clock and transforms."""
     config = Path(get_package_share_directory("openmower_bringup")) / "config" / "replay.rviz"
     return [
         ExecuteProcess(cmd=playback_command(LaunchConfiguration("bag").perform(context)), output="screen"),
@@ -22,6 +25,7 @@ def start(context):
 
 
 def generate_launch_description():
+    """Declare the recording path and optional RViz viewer for local playback."""
     return LaunchDescription([
         DeclareLaunchArgument("bag", description="Path to a local ROS 2 recording"),
         DeclareLaunchArgument("rviz", default_value="false", choices=["true", "false"]),

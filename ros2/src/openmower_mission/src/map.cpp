@@ -9,12 +9,14 @@
 namespace openmower_mission {
 namespace {
 
+/// Extract a finite coordinate or angle from the map JSON.
 double finite_number(const Json& value) {
   const auto number = value.get<double>();
   if (!std::isfinite(number)) throw std::invalid_argument("Non-finite map coordinate");
   return number;
 }
 
+/// Build a polygon with at least three vertices and reject overflow at ROS float precision.
 geometry_msgs::msg::Polygon polygon(const Json& values) {
   if (!values.is_array() || values.size() < 3) throw std::invalid_argument("Area has an invalid polygon");
   geometry_msgs::msg::Polygon result;
@@ -28,6 +30,7 @@ geometry_msgs::msg::Polygon polygon(const Json& values) {
   return result;
 }
 
+/// Combine a map point and planar heading into a ROS pose.
 geometry_msgs::msg::Pose pose(const Json& point, double heading) {
   geometry_msgs::msg::Pose result;
   result.position.x = finite_number(point.at("x"));

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Boot the packaged program without a checkout, network or mower devices.
 set -euo pipefail
+## Local runtime image to verify without host devices.
 tag="${1:?Usage: test-image LOCAL_IMAGE}"
+## Temporary storage shared across simulator restarts.
 volume="$(docker volume create)"
+## Running simulator ID, empty until Docker successfully starts it.
 container=
+## Report startup failures and release the container and temporary volume.
 cleanup() {
   result=$?
   if [[ -n "$container" ]]; then
@@ -28,6 +32,7 @@ from openmower_interfaces.msg import ActuatorCommand, HardwareStatus, MissionSta
 
 assert os.geteuid() != 0
 assert os.access(Path(get_package_prefix("openmower_bringup")) / "bin/openmower-v1-bridge", os.X_OK)
+#: Installed hardware templates and simulator assets.
 stock = Path(get_package_share_directory("openmower_bringup")) / "config"
 for generation in ("v1", "v2"):
     source = stock / f"hardware-{generation}.yaml"
@@ -40,14 +45,22 @@ for generation in ("v1", "v2"):
 assert (stock / "sounds/sounds_en.yaml").is_file()
 assert (stock / "starter-garden-map.json").is_file()
 rclpy.init()
+#: Observer in the packaged simulator's ROS domain.
 node = rclpy.create_node("installed_image_check")
+#: Latest observations by topic role, independent of delivery order.
 samples = {}
+
+
 def observe(key):
+    """Build a subscription callback that keeps the newest sample for this role."""
     return lambda msg: samples.update({key: msg})
+
+
 node.create_subscription(HardwareStatus, "/hardware/status", observe("hardware"), qos_profile_sensor_data)
 node.create_subscription(ActuatorCommand, "/hardware/command", observe("permit"), 10)
 node.create_subscription(MissionState, "/mission/state", observe("mission"),
                          QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+#: Wall-clock limit for receiving a complete charging snapshot.
 deadline = time.monotonic() + 90
 while time.monotonic() < deadline:
     rclpy.spin_once(node, timeout_sec=0.25)
@@ -68,6 +81,7 @@ import json
 import subprocess
 import time
 
+#: Allow time for the diagnostics journal to reflect the running simulator.
 deadline = time.monotonic() + 20
 while True:
     status = json.loads(subprocess.check_output(["mower-entrypoint", "sim-doctor", "--json"]))

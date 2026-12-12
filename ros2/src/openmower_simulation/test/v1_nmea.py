@@ -25,6 +25,7 @@ from physics_startup import running
 
 
 def wait(node, predicate, description, timeout=15):
+    """Process ROS observations until the requested condition holds or times out."""
     deadline = time.monotonic() + timeout
     while not predicate() and time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.05)
@@ -32,6 +33,7 @@ def wait(node, predicate, description, timeout=15):
 
 
 def set_gps(node, enabled):
+    """Select a good or degraded receiver fix in the simulator."""
     client = node.create_client(SetBool, "simulation/gps_good")
     try:
         assert client.wait_for_service(timeout_sec=5)
@@ -43,6 +45,7 @@ def set_gps(node, enabled):
 
 
 def sentences(fd, quality):
+    """Validate the serial frames and collect GGA and GST for the requested quality."""
     buffer = b""
     gga = {}
     deadline = time.monotonic() + 5
@@ -67,11 +70,13 @@ def sentences(fd, quality):
 
 
 def coordinate(value, hemisphere, width):
+    """Check NMEA precision and convert a hemisphere coordinate to signed degrees."""
     assert re.fullmatch(rf"\d{{{width + 2}}}\.\d{{7}}", value), value
     return (-1 if hemisphere in ("S", "W") else 1) * (int(value[:width]) + float(value[width:]) / 60)
 
 
 def verify_serial(node, work):
+    """Check position, time and uncertainty on the emulated receiver port."""
     path = work / "receiver.conf"
     log = work / "serial.log"
     latitude, longitude = -33.12345671, -70.45678912
@@ -99,6 +104,7 @@ def verify_serial(node, work):
 
 
 def verify_bridge(node, work, bridge):
+    """Verify ROS fix covariance and the absence of unsupported direction data."""
     share = Path(get_package_share_directory("openmower_bringup"))
     cfg = yaml.safe_load((share / "config" / "simulation.yaml").read_text())
     cfg["firmware"].setdefault("services", {}).setdefault("gps", {})["protocol"] = "NMEA"
@@ -112,6 +118,7 @@ def verify_bridge(node, work, bridge):
         node.create_subscription(msg, f"hardware/{topic}", samples.append, qos_profile_sensor_data)
 
     def fixed():
+        """Wait for a corrected fix from the serial bridge."""
         return (fixes and fixes[-1].status.status == NavSatStatus.STATUS_GBAS_FIX and
                 localization and localization[-1].position_valid)
 
@@ -134,6 +141,7 @@ def verify_bridge(node, work, bridge):
 
 
 def main():
+    """Check raw receiver output and the same protocol through the V1 bridge."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--bridge", default="openmower-v1-bridge")

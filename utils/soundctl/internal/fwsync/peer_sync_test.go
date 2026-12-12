@@ -21,6 +21,8 @@ import (
 	"github.com/xtech/xbot_framework/xbot_service_interface_go/xbot"
 )
 
+// TestSyncPinsAllOperationsToFirmwarePeer checks service selection across a firmware
+// restart.
 func TestSyncPinsAllOperationsToFirmwarePeer(t *testing.T) {
 	loopback, err := net.InterfaceByName("lo")
 	if err != nil {

@@ -31,6 +31,7 @@ from .planners import (EXAMPLE_VERSION, SLIC3R_VERSION, PlanCanceled, check_runn
 
 
 def settings_of(request):
+    """Validate action settings and supply the default tracking margin when omitted."""
     settings = Settings(request.fill_type, request.angle, request.distance, request.outer_offset,
                         request.outline_count, request.outline_overlap_count, request.skip_area_outline,
                         request.skip_obstacle_outlines, request.skip_fill, request.allow_reverse,
@@ -41,16 +42,19 @@ def settings_of(request):
 
 
 def coordinates(polygon):
+    """Extract XY pairs from a ROS polygon after checking it lies in the map plane."""
     if any(not math.isfinite(point.z) or abs(point.z) > 1e-4 for point in polygon.points):
         raise ValueError('coverage polygons must lie in the map plane')
     return [(point.x, point.y) for point in polygon.points]
 
 
 def polygon_message(points):
+    """Encode an XY ring as a planar ROS polygon for the provider."""
     return Polygon(points=[Point32(x=float(x), y=float(y), z=0.0) for x, y in points])
 
 
 def yaw_from_pose(pose):
+    """Check planar position and unit orientation, then return x, y and yaw in radians."""
     q = pose.orientation
     p = pose.position
     if (not all(math.isfinite(value) for value in (p.x, p.y, p.z, q.w, q.x, q.y, q.z)) or
@@ -62,6 +66,7 @@ def yaw_from_pose(pose):
 
 
 def build_segment(points, request):
+    """Build a forward cutting path with headings tangent to the sampled line."""
     segment = CoverageSegment(kind=CoverageSegment.CUT, direction=CoverageSegment.FORWARD)
     segment.path.header = request.header
     for index, (x, y) in enumerate(points):
@@ -77,7 +82,10 @@ def build_segment(points, request):
 
 
 class CoverageServer(Node):
+    """Serve one planning goal at a time as a map-aware broker or a path provider."""
+
     def __init__(self, provider=None):
+        """Bind the action endpoint to the broker or the selected local planner."""
         role = 'openmower_coverage' if provider is None else f'openmower_coverage_{provider}'
         super().__init__(role)
         self.group = ReentrantCallbackGroup()
@@ -122,13 +130,16 @@ class CoverageServer(Node):
                                    callback_group=self.group)
 
     def accept(self, _request):
+        """Reserve the planning slot without queuing concurrent requests."""
         return GoalResponse.ACCEPT if self.busy.acquire(blocking=False) else GoalResponse.REJECT
 
     @staticmethod
     def cancel(_request):
+        """Allow cancellation for the running planner to observe at its next check."""
         return CancelResponse.ACCEPT
 
     def execute(self, handle):
+        """Run one goal under a deadline, report its outcome and release the planning slot."""
         deadline = time.monotonic() + self.timeout
         canceled = lambda: handle.is_cancel_requested
         try:
@@ -152,6 +163,7 @@ class CoverageServer(Node):
 
     @staticmethod
     def wait_future(future, canceled, deadline):
+        """Poll a ROS future while enforcing cancellation and the monotonic deadline."""
         while not future.done():
             check_running(canceled, deadline)
             time.sleep(0.02)
@@ -159,6 +171,7 @@ class CoverageServer(Node):
         return future.result()
 
     def get_map(self, revision, canceled, deadline):
+        """Fetch a validated map whose content hash matches the requested revision."""
         while not self.map.wait_for_service(timeout_sec=0.05):
             check_running(canceled, deadline)
         future = self.map.call_async(GetMap.Request())
@@ -176,6 +189,7 @@ class CoverageServer(Node):
         return document
 
     def plan_local(self, request, canceled, deadline):
+        """Generate and sample classified cutting segments within the plan size limits."""
         if not request.header.frame_id or not request.map_revision or not request.area_id:
             raise ValueError('coverage requires a frame, map revision and area ID')
         settings = settings_of(request)
@@ -207,6 +221,7 @@ class CoverageServer(Node):
 
     @staticmethod
     def cancel_late_goal(future):
+        """Cancel a provider goal accepted after the broker stopped waiting for it."""
         if future.cancelled() or future.exception() is not None:
             return
         goal = future.result()
@@ -214,6 +229,7 @@ class CoverageServer(Node):
             goal.cancel_goal_async()
 
     def plan_remote(self, request, canceled, deadline):
+        """Authorize and delegate a goal, then verify the plan and recheck the map revision."""
         if request.header.frame_id != self.frame or not request.map_revision or not request.area_id:
             raise ValueError('coverage requires the map frame, map revision and area ID')
         if not math.isfinite(request.tracking_margin) or request.tracking_margin < 0:
@@ -251,6 +267,7 @@ class CoverageServer(Node):
         return result
 
     def validate_result(self, result, request, settings, cut_area, drivable, canceled, deadline):
+        """Check cut and transfer paths and assign stable plan, segment and sample IDs."""
         if not result.provider or not result.provider_version or not 1 <= len(result.segments) <= MAX_SEGMENTS:
             raise ValueError('provider returned an invalid identity or segment count')
         sample_count = sum(len(segment.path.poses) for segment in result.segments)
@@ -287,6 +304,7 @@ class CoverageServer(Node):
 
 
 def _main(provider=None):
+    """Spin the broker or provider with threads for concurrent ROS replies and cancellation."""
     rclpy.init()
     node = CoverageServer(provider)
     executor = MultiThreadedExecutor(num_threads=3)
@@ -302,16 +320,20 @@ def _main(provider=None):
 
 
 def broker_main():
+    """Run the public coverage action with independent map and path validation."""
     _main()
 
 
 def example_main():
+    """Run the example provider for parallel linear infill."""
     _main('example')
 
 
 def slic3r_main():
+    """Serve outline and infill requests through the installed Slic3r worker."""
     _main('slic3r')
 
 
 def fields2cover_main():
+    """Serve linear swath requests through the installed Fields2Cover worker."""
     _main('fields2cover')

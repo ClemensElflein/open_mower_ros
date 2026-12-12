@@ -1,5 +1,5 @@
-// Linux xbot transport with one leased peer and source validation. The pinned
-// Service, scheduler and generated registrations still own all protocol handling.
+// Linux xbot transport with one leased peer and source validation.
+// The xbot services and scheduler handle the protocol after dispatch.
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,9 +25,13 @@ using xbot::service::ServiceIo;
 using namespace openmower::v1;
 using namespace std::chrono_literals;
 
+/// Registered service endpoints indexed by wire service ID.
 std::array<ServiceIo*, xbot::config::max_service_count> services{};
+/// Process-lifetime hardware used to withdraw commands when ownership changes.
 Hardware* hardware{};
+/// Shared UDP socket, or -1 until binding and multicast setup succeed.
 std::atomic<int> socket_fd{-1};
+/// Allowed client IPv4 address in network byte order.
 uint32_t peer_ip{};
 struct Sequence {
   bool claimed{};
@@ -35,6 +39,7 @@ struct Sequence {
   uint16_t number{};
 };
 
+/// Dispatch datagrams from the lease holder after validating claims, sequence and command age.
 void receive() {
   std::array<uint8_t, xbot::config::max_packet_size> data{};
   std::array<Sequence, xbot::config::max_service_count> claims{};
@@ -111,12 +116,14 @@ void configure_peer(Hardware& hw) {
 }  // namespace openmower::v1
 
 namespace xbot::service {
+/// Reserve a service ID for incoming packets, rejecting duplicates and out-of-range IDs.
 bool Io::registerServiceIo(ServiceIo* service) {
   if (service->service_id_ >= services.size() || services[service->service_id_]) return false;
   services[service->service_id_] = service;
   return true;
 }
 
+/// Send to a host-order IPv4 address, freeing the packet if startup is incomplete.
 bool Io::transmitPacket(packet::PacketPtr packet, uint32_t ip, uint16_t port) {
   // Service threads can advertise just before the socket is initialized.
   int fd = socket_fd.load();
@@ -124,15 +131,18 @@ bool Io::transmitPacket(packet::PacketPtr packet, uint32_t ip, uint16_t port) {
   return sock::transmitPacket(&fd, packet, ip, port);
 }
 
+/// Convert a dotted IPv4 destination to the numeric transport address.
 bool Io::transmitPacket(packet::PacketPtr packet, const char* ip, uint16_t port) {
   return transmitPacket(packet, ntohl(inet_addr(ip)), port);
 }
 
+/// Read the local address and port once the UDP socket is available.
 bool Io::getEndpoint(char* ip, size_t ip_len, uint16_t* port) {
   int fd = socket_fd.load();
   return fd >= 0 && sock::getEndpoint(&fd, ip, ip_len, port);
 }
 
+/// Bind UDP, select the multicast interface and launch the process-lifetime receive loop.
 bool Io::start(const char* bind_ip) {
   int fd = -1;
   if (!sock::initialize(&fd, false, bind_ip)) return false;

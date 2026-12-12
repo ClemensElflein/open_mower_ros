@@ -10,8 +10,11 @@ namespace ros_ntrip_client
 namespace
 {
 
+/// Start byte of an RTCM version 3 frame.
 constexpr std::uint8_t kRtcmPreamble = 0xD3U;
+/// Maximum bytes retained when input arrives faster than complete frames can be extracted.
 constexpr std::size_t kMaxRtcmBufferSize = 10240U;
+/// Byte-wise CRC-24Q lookup table for RTCM headers and payloads.
 constexpr std::uint32_t kRtcmCrcLookup[] = {
     0x000000, 0x864CFB, 0x8AD50D, 0x0C99F6, 0x93E6E1, 0x15AA1A, 0x1933EC, 0x9F7F17,
     0xA18139, 0x27CDC2, 0x2B5434, 0xAD18CF, 0x3267D8, 0xB42B23, 0xB8B2D5, 0x3EFE2E,

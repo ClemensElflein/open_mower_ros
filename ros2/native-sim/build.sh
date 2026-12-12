@@ -2,10 +2,14 @@
 set -eo pipefail
 
 cd -- "$(dirname -- "$0")"
+## Local root for build products, pinned sources and the ROS overlay.
 work_dir=$PWD
+## Repository root shared by the ROS packages and the native bridge.
 repo_dir=$(cd ../.. && pwd)
+## Limit concurrent compiler jobs during the native build.
 export CMAKE_BUILD_PARALLEL_LEVEL=2
 
+## Fetch a missing tag and verify the exact commit before using any checkout.
 fetch_release() {
     local url=$1 tag=$2 revision=$3 destination=$4
     if [[ ! -e "$destination" ]]; then
@@ -23,7 +27,7 @@ fetch_release https://github.com/uleroboticsgroup/yasmin.git 6.1.4 \
     84581fcfe23b6b5f4a1cf64fd0073ffc5ed8bc7d sources/yasmin
 fetch_release https://github.com/ros-navigation/navigation2.git 1.5.3 \
     ae23216fd4d0178f456975b644b842cb482a452e sources/navigation2
-# RoboStack's 3.0.10 predates the bridge ownership and shutdown fixes.
+# Pin the bridge release that handles resource ownership and shutdown.
 fetch_release https://github.com/gazebosim/ros_gz.git 3.0.12 \
     04a45442249b215022fd2a8fdd1c1466d8e623b6 sources/ros_gz
 fetch_release https://github.com/eclipse-mosquitto/mosquitto.git v2.1.4 \
@@ -33,6 +37,7 @@ fetch_release https://github.com/DaveGamble/cJSON.git v1.7.19 \
 
 # These are the YASMIN packages used by the running mower and its state viewer.
 # Let the sourced colcon overlay select its Nav2 libraries before the RoboStack underlay.
+## Use a release build with library lookup through the active ROS overlay.
 cmake_args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,--enable-new-dtags
     -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags

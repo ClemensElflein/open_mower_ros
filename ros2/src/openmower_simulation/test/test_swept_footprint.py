@@ -10,6 +10,7 @@ from swept_footprint import blind_dock_sample, verify_physical_travel, verify_st
 
 
 def test_stationary_start_accepts_pose_noise_and_wrapped_heading():
+    """Allow sensor noise and equivalent headings across the angle boundary."""
     expected = (1.0, -2.0, math.pi - 0.02)
     verify_stationary_start([
         (*expected, False),
@@ -24,6 +25,7 @@ def test_stationary_start_accepts_pose_noise_and_wrapped_heading():
     ((0.0, 0.0, 0.0, True), "had a spinning blade"),
 ])
 def test_stationary_start_rejects_transient_activity(sample, error):
+    """Catch brief movement or blade activity between stationary samples."""
     expected = (0.0, 0.0, 0.0)
     stopped = (*expected, False)
     with pytest.raises(AssertionError, match=f"Startup sample 1 {error}"):
@@ -31,11 +33,13 @@ def test_stationary_start_rejects_transient_activity(sample, error):
 
 
 def test_stationary_start_requires_pose_evidence():
+    """Reject startup with no measured chassis observations."""
     with pytest.raises(AssertionError, match="No physical pose history"):
         verify_stationary_start([], (0.0, 0.0, 0.0))
 
 
 def dock_observation(phase, **changes):
+    """Pair a mission phase with customizable hardware evidence at the same time."""
     header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0))
     state = SimpleNamespace(header=header, state=phase)
     hardware = SimpleNamespace(header=header, online=True, blade_feedback_valid=True, blade_rpm=0, dock_contact=True)
@@ -45,6 +49,7 @@ def dock_observation(phase, **changes):
 
 @pytest.mark.parametrize("phase", ["Docked", "Undocking", "DockApproach", "DockSettle"])
 def test_blind_dock_requires_current_stopped_blade_evidence(phase):
+    """Limit direct docking travel to fresh observations of a stopped blade."""
     state, hardware = dock_observation(phase)
     assert blind_dock_sample(state, hardware, 1_000_000_000)
     assert not blind_dock_sample(state, hardware, 1_600_000_000)
@@ -56,6 +61,7 @@ def test_blind_dock_requires_current_stopped_blade_evidence(phase):
 
 @pytest.mark.parametrize("phase", ["Undocking", "DockApproach"])
 def test_spinning_during_direct_travel_fails_even_on_lawn(phase):
+    """Reject blade rotation during direct docking even inside a mowing area."""
     state, hardware = dock_observation(phase, dock_contact=False, blade_rpm=1200)
     with pytest.raises(AssertionError, match=f"Blade at 1200 RPM during {phase}"):
         blind_dock_sample(state, hardware, 1_000_000_000)
@@ -63,16 +69,19 @@ def test_spinning_during_direct_travel_fails_even_on_lawn(phase):
 
 @pytest.mark.parametrize("phase", ["Transit", "DockTransit", "Cutting", "Paused", "Docked", "DockSettle"])
 def test_transit_and_unconfirmed_contact_stay_on_map(phase):
+    """Apply map bounds during ordinary transit and unverified dock contact."""
     assert not blind_dock_sample(*dock_observation(phase, dock_contact=False), 1_000_000_000)
 
 
 def check_outing(samples, blind_dock, obstacles=Polygon()):
+    """Sweep a small test chassis across a lawn with optional obstacles."""
     lawn = box(0.0, -1.0, 1.0, 1.0)
     footprint = list(box(-0.1, -0.1, 0.1, 0.1).exterior.coords)
     return verify_physical_travel(samples, lawn, lawn, obstacles, footprint, 0.05, blind_dock=blind_dock)
 
 
 def test_blind_dock_crossing_keeps_handoff_and_obstacle_checks():
+    """Check continuity and obstacle clearance when direct dock travel ends."""
     # Travel from outside the map, hand off at x=0.2, then cut on the lawn.
     samples = [(i * 0.05, 0.0, 0.0, i >= 7) for i in range(-2, 16)]
     blind = [x <= 0.2 for x, *_ in samples]
