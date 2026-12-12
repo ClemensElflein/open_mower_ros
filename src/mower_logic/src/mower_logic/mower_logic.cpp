@@ -22,6 +22,7 @@
 #include <mower_msgs/ESCStatus.h>
 #include <mower_msgs/Emergency.h>
 #include <mower_msgs/Power.h>
+#include <mower_msgs/battery.h>
 #include <tf2/LinearMath/Transform.h>
 
 #include <DiffDriveServiceInterfaceBase.hpp>
@@ -590,16 +591,19 @@ void checkSafety(const ros::TimerEvent& timer_event) {
   // enable the mower (if not aleady) if mowerAllowed is still true after checks and bahavior agrees
   setMowerEnabled(currentBehavior != nullptr && mowerAllowed && currentBehavior->mower_enabled());
 
-  // Get BMS voltage if available, otherwise use ADC or charger voltage
+  // Only the ADC and a fresh BMS sample are independent of the charger's last successful read.
   const auto last_bms = bms_state_subscriber.getMessage();
-  const float last_battery_v = utils::GetFirstValid(
-      {last_power.battery_voltage_adc, isBmsDataValid(last_bms) ? last_bms.voltage : 0.0f, last_power.battery_voltage});
+  const float independent_voltage =
+      utils::GetFirstValid({last_power.battery_voltage_adc, isBmsDataValid(last_bms) ? last_bms.voltage : 0.0f});
+  const float last_battery_v = utils::GetFirstValid({independent_voltage, last_power.battery_voltage});
 
-  // The low level computes the state of charge: it knows the charge-voltage set point the charger
-  // actually applies (the chip clamps it), so recomputing a second value here from the same numbers
-  // only invited the two to drift apart.
+  // Prefer the firmware's charger-specific estimate, including a real 0% reading.
   const float fw_battery_pct = last_power.battery_pct;
-  high_level_status.battery_percent = std::isfinite(fw_battery_pct) ? std::clamp(fw_battery_pct, 0.0f, 1.0f) : 0.0f;
+  high_level_status.battery_percent =
+      std::isfinite(fw_battery_pct)
+          ? std::clamp(fw_battery_pct, 0.0f, 1.0f)
+          : mower_msgs::BatteryFractionFromVoltage(independent_voltage, last_power_config.battery_empty_voltage,
+                                                   last_power_config.battery_full_voltage);
 
   // we are in non emergency, check if we should pause. This could be empty battery, rain or hot mower motor etc.
   bool dockingNeeded = false;
