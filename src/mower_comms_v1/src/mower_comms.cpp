@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <mutex>
 
 #include "COBS.h"
 #include "boost/crc.hpp"
@@ -76,6 +77,10 @@ float speed_l = 0, speed_r = 0, speed_mow = 0, target_speed_mow = 0;
 double wheel_ticks_per_m = 0.0;
 double wheel_distance_m = 0.0;
 
+// The serial loop and ROS spinner share the last status, both configs and the config retry state.
+std::mutex ll_state_mutex;
+struct ll_status last_ll_status {};
+
 // LL/HL configuration
 struct ll_high_level_config llhl_config;
 
@@ -103,9 +108,6 @@ uint32_t last_ticks_l = 0;
 uint32_t last_ticks_r = 0;
 ros::Time last_ticks_stamp{};
 geometry_msgs::TwistStamped measured_twist_msg{};
-
-std::mutex ll_status_mutex;
-struct ll_status last_ll_status = {0};
 
 sensor_msgs::Imu sensor_imu_msg;
 
@@ -205,10 +207,20 @@ void convertStatus(xesc_msgs::XescStateStamped& vesc_status, uint8_t& esc_status
 }
 
 void publishStatus() {
+  // Capture the voltage and both thresholds together. Release the lock before any ROS or ESC calls.
+  ll_status status;
+  double empty_voltage, full_voltage;
+  {
+    std::lock_guard<std::mutex> lock(ll_state_mutex);
+    status = last_ll_status;
+    empty_voltage = power_config.battery_empty_voltage;
+    full_voltage = power_config.battery_full_voltage;
+  }
+
   mower_msgs::Status status_msg;
   status_msg.stamp = ros::Time::now();
 
-  if (last_ll_status.status_bitmask & 1) {
+  if (status.status_bitmask & 1) {
     // LL OK, fill the message
     status_msg.mower_status = mower_msgs::Status::MOWER_STATUS_OK;
   } else {
@@ -216,23 +228,23 @@ void publishStatus() {
     status_msg.mower_status = mower_msgs::Status::MOWER_STATUS_INITIALIZING;
   }
 
-  status_msg.raspberry_pi_power = (last_ll_status.status_bitmask & 0b00000010) != 0;
-  status_msg.is_charging = (last_ll_status.status_bitmask & 0b00000100) != 0;
-  status_msg.esc_power = (last_ll_status.status_bitmask & 0b00001000) != 0;
-  status_msg.rain_detected = (last_ll_status.status_bitmask & 0b00010000) != 0;
-  status_msg.sound_module_available = (last_ll_status.status_bitmask & 0b00100000) != 0;
-  status_msg.sound_module_busy = (last_ll_status.status_bitmask & 0b01000000) != 0;
-  status_msg.ui_board_available = (last_ll_status.status_bitmask & 0b10000000) != 0;
+  status_msg.raspberry_pi_power = (status.status_bitmask & 0b00000010) != 0;
+  status_msg.is_charging = (status.status_bitmask & 0b00000100) != 0;
+  status_msg.esc_power = (status.status_bitmask & 0b00001000) != 0;
+  status_msg.rain_detected = (status.status_bitmask & 0b00010000) != 0;
+  status_msg.sound_module_available = (status.status_bitmask & 0b00100000) != 0;
+  status_msg.sound_module_busy = (status.status_bitmask & 0b01000000) != 0;
+  status_msg.ui_board_available = (status.status_bitmask & 0b10000000) != 0;
   status_msg.mow_enabled = !(target_speed_mow == 0);
 
   // overwrite emergency with the LL value.
-  emergency_low_level = last_ll_status.emergency_bitmask > 0;
-  active_low_level_emergency = last_ll_status.emergency_bitmask & 0xFE;
+  emergency_low_level = status.emergency_bitmask > 0;
+  active_low_level_emergency = status.emergency_bitmask & 0xFE;
   if (!emergency_low_level) {
     // it obviously worked, reset the request
     ll_clear_emergency = false;
   } else {
-    ROS_ERROR_STREAM_THROTTLE(1, "Low Level Emergency. Bitmask was: " << (int)last_ll_status.emergency_bitmask);
+    ROS_ERROR_STREAM_THROTTLE(1, "Low Level Emergency. Bitmask was: " << (int)status.emergency_bitmask);
   }
 
   // True, if high or low level emergency condition is present
@@ -245,14 +257,14 @@ void publishStatus() {
 
   mower_msgs::Power power_msg{};
   power_msg.stamp = status_msg.stamp;
-  power_msg.battery_voltage_adc = last_ll_status.v_system;
-  power_msg.charge_voltage_adc = last_ll_status.v_charge;
-  power_msg.charge_current = last_ll_status.charging_current;
-  power_msg.charger_enabled = (last_ll_status.status_bitmask & LL_STATUS_BIT_CHARGING) != 0;
+  power_msg.battery_voltage_adc = status.v_system;
+  power_msg.charge_voltage_adc = status.v_charge;
+  power_msg.charge_current = status.charging_current;
+  power_msg.charger_enabled = (status.status_bitmask & LL_STATUS_BIT_CHARGING) != 0;
   power_msg.charger_status = "N/A";
   // V1 has no firmware estimate. Use the same ADC sample that goes out in this message.
-  power_msg.battery_pct = mower_msgs::BatteryFractionFromVoltage(
-      power_msg.battery_voltage_adc, power_config.battery_empty_voltage, power_config.battery_full_voltage);
+  power_msg.battery_pct =
+      mower_msgs::BatteryFractionFromVoltage(power_msg.battery_voltage_adc, empty_voltage, full_voltage);
   power_pub.publish(power_msg);
 
   xesc_msgs::XescStateStamped mow_status{}, left_status{}, right_status{};
@@ -339,7 +351,7 @@ std::string getHallConfigsString(const HallConfig* hall_configs, const size_t si
   return str;
 }
 
-void publishLowLevelConfig(const uint8_t pkt_type) {
+void publishLowLevelConfig(const uint8_t pkt_type, const ll_high_level_config& config) {
   if (!serial_port.isOpen() || !allow_send) return;
 
   // Prepare the pkt
@@ -349,8 +361,8 @@ void publishLowLevelConfig(const uint8_t pkt_type) {
   // Send config and request a config answer
   buf[0] = pkt_type;
 
-  // Copy our live config into the message (behind type)
-  memcpy(&buf[1], &llhl_config, sizeof(struct ll_high_level_config));
+  // Copy the config snapshot after the packet type.
+  memcpy(&buf[1], &config, sizeof(config));
 
   // Member access to buffer
   struct ll_high_level_config* buf_config = (struct ll_high_level_config*)&buf[1];
@@ -409,15 +421,19 @@ struct {
   };
 
   void check() {
+    std::unique_lock<std::mutex> lock(ll_state_mutex);
     if (!tries_left ||                                            // No request tries left (probably old LL-FW)
         !serial_port.isOpen() || !allow_send ||                   // Serial not ready
         ros::Time::now() - last_config_req < ros::Duration(0.5))  // Timeout waiting for response not reached
       return;
-    publishLowLevelConfig(PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ);
+    const auto config = llhl_config;
     last_config_req = ros::Time::now();
-    tries_left--;
+    const bool last_try = --tries_left == 0;
+    lock.unlock();
+
+    publishLowLevelConfig(PACKET_ID_LL_HIGH_LEVEL_CONFIG_REQ, config);
     ROS_WARN_STREAM_COND(
-        !tries_left, "Didn't received a config packet from LowLevel in time. Is your LowLevel firmware up-to-date?");
+        last_try, "Didn't received a config packet from LowLevel in time. Is your LowLevel firmware up-to-date?");
   };
 } configTracker;
 
@@ -566,6 +582,7 @@ void handleLowLevelConfig(const uint8_t* buffer, const size_t size) {
   // have reasonable defaults.
   size_t payload_size = std::min(sizeof(ll_high_level_config), size - 3);  // exclude type & crc
 
+  std::unique_lock<std::mutex> lock(ll_state_mutex);
   // Copy payload to separated ll_config
   memcpy(&llhl_config, buffer + 1, payload_size);
 
@@ -604,14 +621,18 @@ void handleLowLevelConfig(const uint8_t* buffer, const size_t size) {
   mower_logic_config.shutdown_esc_max_pitch = getNewSetChanged<int>(mower_logic_config.shutdown_esc_max_pitch, llhl_config.shutdown_esc_max_pitch, logic_config_dirty);
   // clang-format on
 
-  if (logic_config_dirty) reconfigClient->setConfiguration(mower_logic_config);
-  if (power_config_dirty) powerReconfigClient->setConfiguration(power_config);
+  // Dynamic reconfigure can invoke the callbacks below. Pass copies and release the lock first.
+  auto logic_snapshot = mower_logic_config;
+  auto power_snapshot = power_config;
+  lock.unlock();
+  if (logic_config_dirty) reconfigClient->setConfiguration(logic_snapshot);
+  if (power_config_dirty) powerReconfigClient->setConfiguration(power_snapshot);
 }
 
 void handleLowLevelStatus(struct ll_status* status) {
   static ros::Time last_ll_status_update(ros::Time::now());
 
-  std::unique_lock<std::mutex> lk(ll_status_mutex);
+  std::lock_guard<std::mutex> lock(ll_state_mutex);
   last_ll_status = *status;
 
   // LL status get send at 100ms cycle. If we miss 10 packets, we can assume that it got restarted or flashed with a
@@ -646,6 +667,7 @@ void handleLowLevelIMU(struct ll_imu* imu) {
   sensor_imu_pub.publish(sensor_imu_msg);
 }
 
+// Caller holds ll_state_mutex.
 void checkAndSendConfig() {
   // Copy changed mower_config's values to the related llhl_config values and
   // decide if LL need to be informed with a new config packet
@@ -690,6 +712,7 @@ void checkAndSendConfig() {
 void reconfigCB(const mower_logic::MowerLogicConfig& config) {
   ROS_INFO_STREAM("mower_comms received new mower_logic config");
 
+  std::lock_guard<std::mutex> lock(ll_state_mutex);
   mower_logic_config = config;
 
   checkAndSendConfig();
@@ -698,6 +721,7 @@ void reconfigCB(const mower_logic::MowerLogicConfig& config) {
 void powerReconfigCB(const ll::PowerConfig& config) {
   ROS_INFO_STREAM("mower_comms received new mower_logic config");
 
+  std::lock_guard<std::mutex> lock(ll_state_mutex);
   power_config = config;
 
   checkAndSendConfig();
