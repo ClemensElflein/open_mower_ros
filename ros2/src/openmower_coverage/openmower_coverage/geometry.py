@@ -64,6 +64,18 @@ def polygons(geometry):
                   key=lambda part: (part.bounds, part.wkb))
 
 
+def is_mowing_area(area):
+    properties = area.get('properties', {})
+    return (properties.get('type') == 'mow' and properties.get('active', True)
+            and properties.get('mowable', True))
+
+
+def obstacle_cut_exclusions(obstacles):
+    # An obstacle can have an interior hole in the authoritative map. The goal's
+    # flat list of exclusions cannot carry such nested topology, so reserve it for cutting.
+    return [Polygon(polygon.exterior) for exclusion in obstacles for polygon in polygons(exclusion)]
+
+
 def requested_area(outline, holes):
     if sum(map(len, holes)) + len(outline) > MAX_VERTICES:
         raise ValueError('coverage geometry is too large')
@@ -94,8 +106,7 @@ def authorize_area(document, area_id, outline, holes):
     area = next((entry for entry in document['areas'] if entry['id'] == area_id), None)
     if area is None:
         raise ValueError('coverage area is absent from the current map')
-    properties = area.get('properties', {})
-    if properties.get('type') != 'mow' or not properties.get('active', True) or not properties.get('mowable', True):
+    if not is_mowing_area(area):
         raise ValueError('coverage area is outside the active mowing set')
     cut_outline = checked_polygon(ring_points(area['outline']), f'area {area_id}')
     if (not cut_outline.buffer(COORDINATE_TOLERANCE).covers(requested_outline) or
@@ -103,10 +114,7 @@ def authorize_area(document, area_id, outline, holes):
         raise ValueError('requested outline differs from the current map')
     driving, obstacles = active_shapes(document, [])
     driving = unary_union(driving).difference(unary_union(obstacles))
-    # An obstacle can have an interior hole in the authoritative map. The goal's
-    # flat list of exclusions cannot carry such nested topology, so reserve it for cutting.
-    authorized = [Polygon(polygon.exterior) for exclusion in obstacles for polygon in polygons(exclusion)]
-    clipped = unary_union(authorized + requested_exclusions).intersection(cut_outline)
+    clipped = unary_union(obstacle_cut_exclusions(obstacles) + requested_exclusions).intersection(cut_outline)
     cut_area = cut_outline.difference(clipped)
     provider_holes = [list(part.exterior.coords)[:-1] for part in polygons(clipped)]
     return cut_area, driving, provider_holes

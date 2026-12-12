@@ -15,6 +15,8 @@ src/cmake-build-debug-ros
 .idea/
 .vscode/
 .venv/
+# Local Pixi installation, generated maps, recordings and native simulation builds.
+ros2/native-sim/
 
 # docker-simulation/ is runtime-only for the sim compose stack - none of it is source.
 # Only Dockerfile.sim consumes docker-simulation/assets/; everything else here (.env,

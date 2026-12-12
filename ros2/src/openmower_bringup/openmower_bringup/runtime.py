@@ -12,6 +12,8 @@ from .mission_legacy import mission_legacy_params
 
 
 SIM_FOOTPRINT = [[-0.30, -0.22], [0.30, -0.22], [0.30, 0.22], [-0.30, 0.22]]
+# The Gazebo chassis extends forward from the rear axle, which defines base_link.
+GAZEBO_FOOTPRINT = [[-0.175, -0.22], [0.425, -0.22], [0.425, 0.22], [-0.175, 0.22]]
 
 
 def _copy_params(source, specification):
@@ -57,7 +59,7 @@ def sensor_limits(settings, comms, power, drive):
                        for sensor, spec in limits.items()})
 
 
-def runtime(config, data_dir):
+def runtime(config, data_dir, *, plant_backend="fast"):
     validate(config, strict_telemetry=False)
     data = Path(data_dir).absolute()
     hardware = config["hardware"]
@@ -73,7 +75,8 @@ def runtime(config, data_dir):
     cut_enabled = logic.get("enable_mower", False)
     if not isinstance(cut_enabled, bool):
         raise ConfigError("mower_logic.enable_mower must be a boolean")
-    footprint = hardware.get("footprint", SIM_FOOTPRINT if simulated else None)
+    simulation_footprint = GAZEBO_FOOTPRINT if plant_backend == "gazebo" else SIM_FOOTPRINT
+    footprint = hardware.get("footprint", simulation_footprint if simulated else None)
     if footprint is None and commissioned:
         raise ConfigError("Measure hardware.footprint before commissioning drive")
     if footprint is not None:

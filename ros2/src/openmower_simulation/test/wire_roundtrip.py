@@ -2,6 +2,7 @@
 """Exercise the installed xbot client against simulated firmware on loopback."""
 
 import argparse
+import math
 import os
 from pathlib import Path
 import signal
@@ -15,6 +16,15 @@ from nav_msgs.msg import Odometry
 from openmower_interfaces.msg import ActuatorCommand, HardwareStatus
 from openmower_interfaces.srv import AcknowledgeEmergency
 from rclpy.qos import qos_profile_sensor_data
+
+from ros_process import interrupt_process, start_process
+
+
+def chassis_pose(odometry):
+    position = odometry.pose.pose.position
+    q = odometry.pose.pose.orientation
+    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+    return (position.x, position.y), yaw
 
 
 def main():
@@ -30,7 +40,7 @@ def main():
     def launch(label, cmd):
         log = (opt.artifacts / (label + ".log")).open("wb")
         logs.append(log)
-        proc.append(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+        proc.append(start_process(cmd, log))
 
     with tempfile.TemporaryDirectory() as work:
         try:
@@ -121,7 +131,7 @@ def main():
                 until(future.done, 4, "emergency acknowledgement")
                 assert future.result().accepted, future.result().reason
             until(lambda: hw[0].drive_ready and not hw[0].emergency_latched, 10, "guarded drive readiness")
-            first = odom[0].pose.pose.position.x
+            start, start_yaw = chassis_pose(odom[0])
             token = hw[0].session_id
             until(lambda: pub.get_subscription_count() > 0, 5, "single command subscriber")
             seq = 1
@@ -148,10 +158,17 @@ def main():
                     rclpy.spin_once(n, timeout_sec=0.025)
                     time.sleep(0.015)
 
-            drive_until(-0.25, lambda: odom[0].pose.pose.position.x < first - 0.15, 4)
-            assert odom[0].pose.pose.position.x < first - 0.15, "No measured reverse motion"
-            until(lambda: abs(odom[0].twist.twist.linear.x) < 0.015, 3, "independent deadline stop")
-            travel = first - odom[0].pose.pose.position.x
+            def at_rest():
+                twist = odom[0].twist.twist
+                return math.hypot(twist.linear.x, twist.linear.y) < 0.015 and abs(twist.angular.z) < 0.03
+
+            drive_until(-0.25, lambda: odom[0].pose.pose.position.x < start[0] - 0.15, 4)
+            assert odom[0].pose.pose.position.x < start[0] - 0.15, "No measured reverse motion"
+            until(at_rest, 3, "independent deadline stop")
+            stopped, stopped_yaw = chassis_pose(odom[0])
+            travel = start[0] - stopped[0]
+            assert abs(stopped[1] - start[1]) < 0.04, (start, stopped)
+            assert abs(math.remainder(stopped_yaw - start_yaw, math.tau)) < 0.08, (start_yaw, stopped_yaw)
             assert not hw[0].dock_contact and not hw[0].charging
             power_id = seq
 
@@ -173,6 +190,11 @@ def main():
             assert hw[0].dock_contact and hw[0].charging, "Charger feedback absent on physical return"
             assert not hw[0].blade_feedback_valid or abs(hw[0].blade_rpm) < 1
 
+            # Give the caster wheels clearance from the dock while measuring chassis rotation.
+            drive_until(-0.25, lambda: odom[0].pose.pose.position.x < start[0] - 0.55, 6)
+            assert odom[0].pose.pose.position.x < start[0] - 0.55, "No clearance from the dock for turns"
+            until(at_rest, 3, "standstill in the yard")
+
             def turning(rate):
                 publish_permit(angular=rate)
                 if not wheel_twist or not wheel_odom:
@@ -181,17 +203,48 @@ def main():
                 source_rate = wheel_odom[0].twist.twist.angular.z
                 return measured * rate > 0.1 and abs(measured - source_rate) < 0.08
 
+            def stamp_ns(msg):
+                stamp = msg.header.stamp
+                return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+            excursions = []
             for rate in (0.55, -0.55):
-                until(lambda: turning(rate), 5, f"calibrated wheel yaw at turn command {rate}")
-            print(
-                f"{opt.backend}: measured reverse travel {travel:.3f} m, expired drive stopped, blade standstill, dock contact, charging and calibrated turns verified"
-            )
+                origin, previous_yaw = chassis_pose(odom[0])
+                latest_stamp = stamp_ns(odom[0])
+                total_yaw = excursion = 0.0
+                direction = math.copysign(1, rate)
+
+                def observe_turn():
+                    nonlocal latest_stamp, previous_yaw, total_yaw, excursion
+                    stamp = stamp_ns(odom[0])
+                    if stamp <= latest_stamp:
+                        return
+                    position, heading = chassis_pose(odom[0])
+                    total_yaw += math.remainder(heading - previous_yaw, math.tau)
+                    excursion = max(excursion, math.dist(origin, position))
+                    latest_stamp, previous_yaw = stamp, heading
+
+                def reached_half_turn():
+                    calibrated = turning(rate)
+                    observe_turn()
+                    return calibrated and direction * total_yaw >= math.pi
+
+                def stopped_turn():
+                    observe_turn()
+                    return at_rest()
+
+                until(reached_half_turn, 14, f"measured, calibrated half-turn at {rate} rad/s")
+                until(stopped_turn, 3, "standstill after turning")
+                assert excursion < 0.020, f"Drive axle drifted {excursion:.3f} m during a {rate:+.2f} rad/s turn"
+                excursions.append(excursion)
+            print(f"{opt.backend}: measured straight reverse travel {travel:.3f} m, expired drive stopped, "
+                  "blade standstill, dock contact and charging verified. "
+                  f"Maximum measured drive axle drift during half-turns {max(excursions):.3f} m.")
         finally:
             if rclpy.ok():
                 rclpy.shutdown()
             for p in reversed(proc):
-                if p.poll() is None:
-                    os.killpg(p.pid, signal.SIGINT)
+                interrupt_process(p)
             for p in proc:
                 try:
                     p.wait(timeout=5)

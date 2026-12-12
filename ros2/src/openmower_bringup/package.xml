@@ -16,7 +16,7 @@
   <exec_depend>openmower_interfaces</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
-  <exec_depend>python3-shapely</exec_depend>
+  <exec_depend version_gte="2.1.0">python3-shapely</exec_depend>
   <exec_depend>openmower_map</exec_depend>
   <exec_depend>openmower_coverage</exec_depend>
   <exec_depend>openmower_navigation</exec_depend>

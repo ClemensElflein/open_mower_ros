@@ -1,0 +1,148 @@
+"""Build a Gazebo yard in the saved map's metre and radian coordinate system."""
+
+from hashlib import sha256
+import math
+from xml.etree import ElementTree as ET
+
+from shapely import constrained_delaunay_triangles, get_parts, orient_polygons
+from shapely.geometry import GeometryCollection, Point
+from shapely.ops import unary_union
+
+from openmower_coverage.geometry import is_mowing_area, obstacle_cut_exclusions
+from openmower_map.geometry import active_shapes
+from openmower_map.storage import EMPTY_MAP, MapStore, revision_of, selected_dock
+
+from .configuration import atomic_write
+
+
+def _set_text(element, tag, value):
+    child = element.find(tag)
+    if child is None:
+        child = ET.SubElement(element, tag)
+    child.text = value
+
+
+def _coordinates(*values):
+    return " ".join(str(value) for value in values)
+
+
+def _facets(shape, height, solid):
+    # Constrained triangulation (GEOS 3.10+) keeps every area boundary and hole.
+    triangles = orient_polygons(constrained_delaunay_triangles(shape))
+    for triangle in triangles.geoms:
+        top = tuple((*xy, height) for xy in triangle.exterior.coords[:3])
+        yield (0, 0, 1), top
+        if solid:
+            yield (0, 0, -1), tuple((*point[:2], 0) for point in reversed(top))
+    if solid:
+        for polygon in get_parts(orient_polygons(shape)):
+            for ring in (polygon.exterior, *polygon.interiors):
+                for start, end in zip(ring.coords, ring.coords[1:]):
+                    dx, dy = end[0] - start[0], end[1] - start[1]
+                    length = math.hypot(dx, dy)
+                    if not length:
+                        continue
+                    normal = (dy / length, -dx / length, 0)
+                    yield normal, ((*start, 0), (*end, 0), (*end, height))
+                    yield normal, ((*start, 0), (*end, height), (*start, height))
+
+
+def _add_mesh(world, directory, name, shape, color, height, *, solid=False):
+    if shape.is_empty:
+        return
+    lines = [f"solid {name}"]
+    for normal, vertices in _facets(shape, height, solid):
+        lines.extend([f"  facet normal {_coordinates(*normal)}", "    outer loop"])
+        lines.extend(f"      vertex {_coordinates(*point)}" for point in vertices)
+        lines.extend(["    endloop", "  endfacet"])
+    lines.extend([f"endsolid {name}", ""])
+    path = directory / f"{name}.stl"
+    atomic_write(path, "\n".join(lines).encode())
+
+    model = ET.SubElement(world, "model", name=name)
+    ET.SubElement(model, "static").text = "true"
+    link = ET.SubElement(model, "link", name="geometry")
+    visual = ET.SubElement(link, "visual", name="outline")
+    mesh = ET.SubElement(ET.SubElement(visual, "geometry"), "mesh")
+    ET.SubElement(mesh, "uri").text = str(path)
+    material = ET.SubElement(visual, "material")
+    for property_name in ("ambient", "diffuse"):
+        ET.SubElement(material, property_name).text = color
+    if solid:
+        collision = ET.SubElement(link, "collision", name="outline")
+        mesh = ET.SubElement(ET.SubElement(collision, "geometry"), "mesh")
+        ET.SubElement(mesh, "uri").text = str(path)
+
+
+def _place_dock(world, dock, simulation):
+    model = world.find("model[@name='dock']")
+    if dock is None:
+        world.remove(model)
+        x, y, yaw = (float(simulation.get(key, 0.0)) for key in ("dock_x", "dock_y", "dock_yaw"))
+    else:
+        x, y, yaw = float(dock["position"]["x"]), float(dock["position"]["y"]), float(dock["heading"])
+        # The shared template sets the charging plate relative to a mower at the origin.
+        dx, dy, z, roll, pitch, plate_yaw = map(float, model.findtext("pose").split())
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        _set_text(model, "pose", _coordinates(x + dx * cosine - dy * sine, y + dx * sine + dy * cosine,
+                                              z, roll, pitch, yaw + plate_yaw))
+    _set_text(world.find("model[@name='mower']"), "pose", _coordinates(x, y, 0, 0, 0, yaw))
+    return {"dock_x": x, "dock_y": y, "dock_yaw": yaw}
+
+
+def _configure_camera(world, x, y):
+    # Frame the dock and nearby lawn while retaining Gazebo's standard controls.
+    gui = ET.SubElement(world, "gui")
+    view = ET.SubElement(gui, "plugin", filename="MinimalScene", name="3D View")
+    layout = ET.SubElement(view, "gz-gui")
+    ET.SubElement(layout, "title").text = "3D View"
+    ET.SubElement(layout, "property", type="bool", key="showTitleBar").text = "false"
+    ET.SubElement(layout, "property", type="string", key="state").text = "docked"
+    ET.SubElement(view, "engine").text = "ogre2"
+    ET.SubElement(view, "scene").text = "scene"
+    ET.SubElement(view, "ambient_light").text = "0.55 0.55 0.55"
+    ET.SubElement(view, "background_color").text = "0.78 0.82 0.86"
+    offset, height = 3, 4
+    pitch = math.atan2(height, math.hypot(offset, offset))
+    ET.SubElement(view, "camera_pose").text = _coordinates(x + offset, y - offset, height, 0, pitch, 3 * math.pi / 4)
+
+
+def prepare_gazebo_yard(map_path, template, run_dir, simulation=None):
+    """Return the generated world path and its matching firmware reset pose."""
+    if map_path.exists():
+        document, revision = MapStore(map_path).read()
+    else:
+        # Keep a legacy bag available for explicit import while the map server reports it.
+        document, revision = EMPTY_MAP, revision_of(EMPTY_MAP)
+    xml = template.read_bytes()
+    sdf = ET.fromstring(xml)
+    world = sdf.find("world")
+    dock = _place_dock(world, selected_dock(document), simulation or {})
+    revision = sha256(xml + revision.encode() + repr(dock).encode()).hexdigest()
+    directory = run_dir.resolve() / f"gazebo-yard-{revision[:12]}"
+
+    world.remove(world.find("model[@name='flower_bed']"))
+    # Use the map server's handling of inactive features, holes and malformed legacy polygons.
+    driving, obstacles = active_shapes(document, [])
+    mowing, _ = active_shapes({"areas": [area for area in document["areas"] if is_mowing_area(area)]}, [])
+    occupied = unary_union(obstacles)
+    lawn = unary_union(mowing).difference(unary_union(obstacle_cut_exclusions(obstacles)))
+    access = unary_union(driving).difference(unary_union([occupied, lawn]))
+    _add_mesh(world, directory, "mowing_areas", lawn, "0.29 0.57 0.22 1", 0.006)
+    _add_mesh(world, directory, "access_areas", access, "0.61 0.54 0.39 1", 0.006)
+    _add_mesh(world, directory, "map_obstacles", occupied, "0.45 0.25 0.15 1", 0.25, solid=True)
+
+    x, y = dock["dock_x"], dock["dock_y"]
+    xmin, ymin, xmax, ymax = GeometryCollection([lawn, access, occupied, Point(x, y)]).bounds
+    ground = world.find("model[@name='ground']")
+    _set_text(ground, "pose", _coordinates((xmin + xmax) / 2, (ymin + ymax) / 2, 0, 0, 0, 0))
+    for size in ground.findall("link/*/geometry/plane/size"):
+        size.text = _coordinates(xmax - xmin + 10, ymax - ymin + 10)
+    grass = ground.find("link/visual/material")
+    _set_text(grass, "diffuse", "0.26 0.31 0.24 1")
+    _configure_camera(world, x, y)
+
+    path = directory / template.name
+    ET.indent(sdf)
+    atomic_write(path, ET.tostring(sdf, encoding="utf-8", xml_declaration=True))
+    return path, dock

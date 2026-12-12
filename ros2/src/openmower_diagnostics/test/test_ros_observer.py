@@ -1,6 +1,9 @@
 """Exercise the installed typed ROS observer with a synthetic mower."""
 
 import json
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
@@ -65,3 +68,44 @@ def test_typed_topics_drive_operator_status(tmp_path, monkeypatch):
         node.destroy_node()
         fixture.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_repeated_shutdown_signal_allows_cleanup(tmp_path):
+    cfg = tmp_path / 'mower_params.yaml'
+    cfg.write_text('schema_version: 2\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n')
+    # Hold the node in cleanup so the second SIGINT always arrives during shutdown.
+    child = '''
+from pathlib import Path
+import sys
+import time
+
+from openmower_diagnostics.node import Diagnostics, main
+
+data = Path(sys.argv.pop(1))
+destroy_node = Diagnostics.destroy_node
+
+def wait_during_cleanup(self):
+    (data / 'closing').touch()
+    while not (data / 'finish').exists():
+        time.sleep(0.01)
+    return destroy_node(self)
+
+Diagnostics.destroy_node = wait_during_cleanup
+main()
+'''
+    command = [sys.executable, '-c', child, str(tmp_path), '--ros-args', '-p', f'data_dir:={tmp_path}',
+               '-p', f'config_path:={cfg}', '-p', 'use_sim_time:=true']
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        try:
+            for marker in (tmp_path / 'run/diagnostics.json', tmp_path / 'closing'):
+                deadline = time.monotonic() + 8
+                while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert marker.exists(), f'Diagnostics did not reach {marker.name}'
+                process.send_signal(signal.SIGINT)
+            (tmp_path / 'finish').touch()
+            output, _ = process.communicate(timeout=5)
+            assert process.returncode == 0, output
+        finally:
+            if process.poll() is None:
+                process.kill()

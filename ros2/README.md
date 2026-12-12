@@ -4,6 +4,32 @@ This workspace runs the mower application on ROS 2 Lyrical. Its default profile 
 
 ## Run the simulator
 
+### Run locally with Pixi
+
+On Linux x86_64, open a desktop terminal at the repository root. This setup keeps ROS 2, Gazebo and the build in `ros2/native-sim`. It needs no system ROS installation or Docker. Allow space for about 7 GB of installed files plus downloads and recordings. The first build needs internet access and takes several minutes.
+
+If you already built this checkout, skip straight to `./pixi run --locked demo` in `ros2/native-sim`. On a fresh checkout, install the pinned Pixi executable locally and build once. If Pixi is on your PATH, skip the download and use `pixi` in place of `./pixi`.
+
+```sh
+cd ros2/native-sim
+curl -fL https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-x86_64-unknown-linux-musl.tar.gz -o pixi.tar.gz
+echo '2cc953162d7e5d2023d2063743c7c7a1a1f3230d603e25203943246309803479  pixi.tar.gz' | sha256sum -c - && tar -xzf pixi.tar.gz pixi
+./pixi run --locked build
+./pixi run --locked demo
+```
+
+**Watch a mowing run.** The demo checks charging at the recorded dock, places the stopped mower on *Liegefläche*, then follows it for four planned passes. Gazebo closes after the mower verifies standstill. Open `artifacts/ros1-starter/driven/mowing-path.png` to see the plan and measured path. The same directory contains coverage and clearance reports, plus a separate `run-*` directory for each recording and its logs.
+
+The starter map contains six mowing areas, four access areas, eight obstacles and one dock. Two access polygons intersect themselves. The map server omits those polygons from free space. Part of the docked chassis lies outside the remaining drivable area, so the demo starts its drive on the lawn and stops there. This exercises one lawn's fill passes. The separate compact test yard exercises full dock departures and returns.
+
+**Explore the yard manually.** Run `./pixi run --locked sim` to open Gazebo at the dock and keep it running. In another terminal in the same directory, run `./pixi run --locked state` to see the mission state and available commands. Use Ctrl+C in the launch terminal to stop the simulator. Run only one simulator at a time. The firmware and broker use fixed loopback ports.
+
+Interactive mode keeps the map and mission data in `sim-data/`. The demo always uses a fresh copy of the [recorded example](test/maps/ros1-starter/map.json). Pixi selects Cyclone DDS on ROS domain 71 with local discovery. To use ROS commands directly, run `./pixi shell` and then `source install/setup.zsh` in Zsh or `source install/setup.bash` in Bash. Rebuild after source changes.
+
+The native build targets local simulation with the stock Slic3r planner. It uses RoboStack, the project's pinned Nav2 and YASMIN releases, the standalone V1 bridge and a local WebSockets-enabled broker. It builds `ros_gz_bridge` 3.0.12 for the [upstream shutdown fixes](https://github.com/gazebosim/ros_gz/blob/3.0.12/ros_gz_bridge/CHANGELOG.rst). Use the CI build below for the full test suite and deployment packages.
+
+### Run the CI simulator build
+
 Start in the repository root on a machine with Docker. The initial build downloads the pinned source dependencies and the Lyrical toolchain. Allow a few gigabytes of free disk space.
 
 ```sh
@@ -23,13 +49,15 @@ source /work/build/install/setup.bash
 ros2 launch openmower_bringup mower.launch.py data_dir:=/work/simulation start_sim_broker:=true
 ```
 
-The default `fast` backend uses a custom differential-drive model. It integrates wheel motion and models the blade, battery, sensors and dock contact. With `plant_backend:=gazebo`, Gazebo Jetty runs the wheels, chassis collisions and charging contact in a 3D yard with a dock and raised bed. Both backends run the production mission, navigation, localization and mower communications. Select `simulation_firmware:=v1` to connect the standalone V1 bridge to emulated serial devices, or `simulation_firmware:=v2` to exercise the firmware’s xbot services. The V1 receiver emits UBX by default. Set `parameters.ll.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path.
+The default `fast` backend uses a custom differential-drive model. It integrates wheel motion and models the blade, battery, sensors and dock contact. With `plant_backend:=gazebo`, Gazebo Jetty simulates wheel motion, chassis collisions and charging contact in a 3D yard built from the saved map. Both backends run the production mission, navigation, localization and mower communications. Select `simulation_firmware:=v1` to connect the standalone V1 bridge to emulated serial devices, or `simulation_firmware:=v2` to exercise the firmware’s xbot services. The V1 receiver emits UBX by default. Set `parameters.ll.services.gps.protocol: NMEA` for position-only GGA and GST over the same serial path.
 
 The V1 and V2 position-only NMEA missions use a longer lawn to leave room for each profile's GNSS heading baseline after resuming. Each mission checks its recording for a new heading that localization accepted from GNSS displacement, a matching RTK fix and valid undocked localization after explicit `Resume` and before physical dock contact. The mission ends with confirmed charging.
 
 The optional simulation broker listens on loopback at port 1883 for MQTT and port 9001 for MQTT over WebSocket. Omit `start_sim_broker:=true` if an existing broker already serves that mower. The physical profile uses the installation's configured broker.
 
-In a second sourced shell in the same container, inspect state and control the simulator. Every motion request needs a new request ID. Replaying a request ID returns its recorded response.
+### Inspect mission state and control the simulator
+
+In another sourced shell in the same environment, inspect state and control the simulator. Every motion request needs a new request ID. Replaying a request ID returns its recorded response.
 
 ```sh
 ros2 topic echo --once --qos-durability transient_local /mission/state
@@ -57,9 +85,15 @@ This command starts the mower and opens Gazebo in a sourced ROS 2 workspace with
 ros2 launch openmower_bringup mower.launch.py plant_backend:=gazebo gazebo_gui:=true
 ```
 
-The window shows the mower, dock and raised bed. Closing it leaves the simulated mower running. To attach a viewer to an existing headless Gazebo run, use `GZ_IP=127.0.0.1 gz sim -g` in the same container and Gazebo partition.
+The Gazebo view shows green lawns, tan access areas, raised brown obstacles and the selected charging dock. Closing the window leaves the simulated mower running. To attach to a headless run, use `GZ_IP=127.0.0.1 gz sim -g` in the same environment and Gazebo partition.
 
-![Gazebo yard with the mower beside the charging dock and the raised bed in the foreground](docs/gazebo-yard.png)
+With `simulation_yard:=auto` or `simulation_yard:=starter`, a fresh Gazebo data directory gets the recorded garden. Existing maps and legacy map bags are preserved. For a direct ROS launch, the default directory is `~/.local/share/openmower/ros2-gazebo`. Use `data_dir:=/absolute/path` for another saved yard. Restart Gazebo after editing the map or changing the dock so it can regenerate the meshes and collision shapes. Use `simulation_yard:=synthetic` with a separate fresh directory for the compact test yard.
+
+Two powered rear wheels drive the mower. Two passive front casters swivel and roll independently. The simulation assumes a 0.60 m × 0.44 m chassis, a 0.376 m rear track and a 0.35 m distance from the rear axle to each caster pivot along the chassis. The rear axle defines the pose origin. The navigation footprint extends 0.175 m behind it and 0.425 m ahead. [Front caster view](docs/gazebo-casters.png)
+
+Use `/simulation/observed_odom` or `/simulation/pose_sensor` for the measured chassis pose in `simulation_world`. Wheel odometry on `/simulation/odom` starts at zero in `simulation_wheel_odom`, independent of the dock pose. Gazebo publishes its wheel transform separately on `/simulation/wheel_odom_tf`.
+
+![Gazebo following the four-wheel mower across the recorded starter lawn](docs/gazebo-yard.png)
 
 On Linux with X11 or XWayland, use this version of the Docker shell command above. It passes a display cookie to the container and supports software rendering. Run the same `source /work/build/install/setup.bash` and launch commands inside.
 
@@ -85,9 +119,11 @@ CI checks the swept chassis and blade against the map, verifies completion of th
 
 ### Test a real mower map
 
-Put each export at `ros2/test/maps/<yard-name>/map.json`. Both CI tests discover new directories automatically. The first loads each map through the ROS map server, checks its occupancy grid, and calls the stock Slic3r planner for every active mowing area. The second runs the mission, navigation, localization and V2 mower communications against the fast simulator on the saved coordinates. [Map fixtures and expectations](test/maps/README.md)
+Put each export at `ros2/test/maps/<yard-name>/map.json`. CI discovers new directories automatically for planning and fast simulation. It loads each map through the ROS map server, checks the occupancy grid and calls the stock Slic3r planner for every active mowing area. It then runs the mission, navigation, localization and V2 mower communications on the saved coordinates. [Map fixtures and expectations](test/maps/README.md)
 
-The `real-maps/<yard-name>` artifact contains a plan overview for the entire property and a separate plot of up to three driven fill passes. It records how the stock mower fits the original dock approach. When the saved approach cannot accommodate the mower, CI places the stationary simulator inside a mowing area before authorizing a cut. The measured path starts at authorization. The Gazebo round trips use the 3D yard shown above. [Full starter garden plan](docs/ros1-starter-plan.png) · [Measured passes on the starter garden](docs/ros1-starter-drive.png)
+The `real-maps/<yard-name>` artifact contains a plan overview for the entire property and a plot of up to three driven fill passes. It records how the stock mower fits the original dock approach. When the saved approach cannot accommodate the mower, CI places the stationary simulator inside a mowing area before authorizing a cut. The measured path starts at authorization.
+
+CI also verifies V1 and V2 charging and pose at the recorded starter dock in Gazebo. A separate V2 run checks four driven passes and saves its plot and reports in `gazebo-maps/ros1-starter/driven`. Both firmware profiles run full Gazebo round trips on the compact synthetic yard. [Full starter garden plan](docs/ros1-starter-plan.png) · [Measured Gazebo passes](docs/ros1-starter-gazebo.png) · [Measured fast-simulator passes](docs/ros1-starter-drive.png)
 
 ### Regenerate a recorded path plot
 

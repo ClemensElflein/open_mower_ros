@@ -1,0 +1,10 @@
+/.pixi/
+/pixi
+/pixi.tar.gz
+/artifacts/
+/build/
+/install/
+/log/
+/native-build/
+/sim-data/
+/sources/

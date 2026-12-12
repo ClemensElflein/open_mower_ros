@@ -17,7 +17,7 @@ from openmower_interfaces.msg import CoverageSegment
 from openmower_interfaces.srv import GetMap
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from shapely.errors import GEOSException
 
@@ -346,6 +346,8 @@ def _main(provider=None):
     executor.add_node(node)
     try:
         executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
         executor.shutdown()
         node.destroy_node()

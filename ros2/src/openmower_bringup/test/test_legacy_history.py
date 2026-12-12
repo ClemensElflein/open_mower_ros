@@ -137,7 +137,10 @@ def test_multimegabyte_import_is_readable_as_one_mqtt_history_response(tmp_path)
     }])
     assert import_history(tmp_path) == {'events': 0, 'points': 60_000}
     port = available_port()
-    broker = Broker(tmp_path / 'broker.conf', port)
+    # Use the simulator's broker limits on a private test port.
+    config = Path(__file__).resolve().parents[1] / 'config/simulation-mosquitto.conf'
+    settings, _, _ = config.read_text().partition('\nlistener ')
+    broker = Broker(tmp_path / 'broker.conf', port, extra=settings + '\n')
     client = Mqtt(port)
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "gateway.sqlite3"}'])
     gateway = Gateway()

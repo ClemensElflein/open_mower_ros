@@ -14,6 +14,8 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 
+from ros_process import interrupt_process, start_process
+
 
 COMPETITOR = '''\
 - ros_topic_name: /fixture/ignored_clock
@@ -31,13 +33,13 @@ def timestamp(stamp):
 @contextmanager
 def running(log_path, *command):
     with log_path.open('w') as log:
-        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        process = start_process(command, log)
         try:
             yield process
             assert process.poll() is None, f'{command[0]} exited during startup; see {log_path}'
         finally:
             if process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
+                interrupt_process(process)
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:

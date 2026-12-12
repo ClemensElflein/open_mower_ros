@@ -75,6 +75,9 @@ jobs:
             ${{ runner.temp }}/mower-build/artifacts/real-maps/*/driven/mowing-path.png
             ${{ runner.temp }}/mower-build/artifacts/real-maps/*/driven/mowing-coverage.json
             ${{ runner.temp }}/mower-build/artifacts/real-maps/*/driven/measured-clearance.json
+            ${{ runner.temp }}/mower-build/artifacts/gazebo-maps/*/driven/mowing-path.png
+            ${{ runner.temp }}/mower-build/artifacts/gazebo-maps/*/driven/mowing-coverage.json
+            ${{ runner.temp }}/mower-build/artifacts/gazebo-maps/*/driven/measured-clearance.json
       - name: Link the mowing plots in the run summary
         if: always() && steps.mowing-plots.outputs.artifact-url != ''
         env:

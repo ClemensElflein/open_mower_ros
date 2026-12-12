@@ -1,0 +1,63 @@
+[workspace]
+name = "openmower-native-simulation"
+version = "0.1.0"
+channels = ["https://prefix.dev/robostack-lyrical"]
+platforms = ["linux-64"]
+
+[dependencies]
+ros-lyrical-ros-base = "*"
+ros2-rmw-cyclonedds-cpp = "*"
+ros-lyrical-example-interfaces = "*"
+# Supply the Nav2 build dependencies. build.sh installs the project's pinned Nav2 release in the overlay.
+ros-lyrical-nav2-bringup = "1.5.2.*"
+ros-lyrical-robot-localization = "*"
+ros-lyrical-ros-gz = "*"
+ros-lyrical-diagnostic-aggregator = "*"
+ros-lyrical-diagnostic-updater = "*"
+ros-lyrical-joy-linux = "*"
+ros-lyrical-rosbag2-storage-mcap = "*"
+ros-lyrical-rviz2 = "*"
+gz-tools = "2.*"
+# Match the May 2026 Abseil ABI used by the RoboStack Gazebo libraries.
+libabseil = ">=20260501,<20260601"
+colcon-common-extensions = "*"
+cxx-compiler = "*"
+cmake = ">=3.28,<4.3"
+ninja = "*"
+make = "*"
+pkg-config = "*"
+libgl-devel = "*"
+pip = "*"
+geographiclib-cpp = "*"
+libboost-devel = "*"
+eigen = "*"
+sqlite = "*"
+openssl = "*"
+tinyxml2 = "*"
+nlohmann_json = "*"
+# The pinned xbot Crow headers use the Asio io_service compatibility API.
+asio = "1.28.*"
+pyproj = "*"
+paho-mqtt = "*"
+shapely = ">=2.1"
+pyyaml = "*"
+numpy = "*"
+websockets = "*"
+cryptography = "*"
+pybind11 = "*"
+matplotlib-base = "*"
+git = "*"
+rosbags = "==0.11.11"
+
+[activation.env]
+RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
+ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST"
+ROS_DOMAIN_ID = "71"
+GZ_IP = "127.0.0.1"
+GZ_PARTITION = "openmower_native_simulation"
+
+[tasks]
+build = { cmd = ["bash", "build.sh"], description = "Build the native mower simulator and its ROS 2 workspace." }
+demo = { cmd = ["bash", "run.sh", "demo"], description = "Watch a measured mowing run on the recorded starter map." }
+sim = { cmd = ["bash", "run.sh", "sim"], description = "Open the saved Gazebo yard with manual mission controls." }
+state = { cmd = ["bash", "run.sh", "state"], description = "Show current mission state and allowed commands." }

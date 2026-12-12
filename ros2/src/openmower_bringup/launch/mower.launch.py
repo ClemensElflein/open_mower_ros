@@ -1,4 +1,5 @@
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import json
 import os
 
@@ -20,6 +21,7 @@ from launch_ros.actions import Node
 from openmower_bringup.configuration import (
     ConfigError,
     atomic_write,
+    fsync_directory,
     migrate_emergency_latch,
     native_bridge_settings,
     read_yaml,
@@ -35,6 +37,20 @@ def share(package):
     return Path(get_package_share_directory(package))
 
 
+def seed_simulation_map(path, seed):
+    # A simultaneous bringup must never replace a user-created map.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(seed.read_bytes())
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        try:
+            os.link(tmp.name, path)
+        except FileExistsError:
+            return
+        fsync_directory(path.parent)
+
+
 def start(context):
     option = lambda key: LaunchConfiguration(key).perform(context)
     config_path = Path(option("config")).expanduser().resolve()
@@ -46,16 +62,19 @@ def start(context):
         cfg["hardware"]["simulation_firmware"] = simulated_firmware
     profile = cfg.get("hardware", {}).get("profile")
     simulated = profile == "simulation"
+    plant_backend = option("plant_backend")
+    map_derived_yard = simulated and plant_backend == "gazebo" and option("simulation_yard") != "synthetic"
     bridge_binary = option("v1_bridge_binary")
     if bridge_binary == "openmower-v1-bridge":
         bundled = Path(get_package_prefix("openmower_bringup")) / "bin" / bridge_binary
         if bundled.is_file():
             bridge_binary = str(bundled)
-    data = Path(option("data_dir")).expanduser()
+    default_data_name = "ros2-gazebo" if map_derived_yard else "ros2-simulation"
+    data = Path(option("data_dir") or Path.home() / ".local/share/openmower" / default_data_name).expanduser()
     if not data.is_absolute():
         raise ConfigError("data_dir must be an absolute installation directory")
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    params = runtime(cfg, data)
+    params = runtime(cfg, data, plant_backend=plant_backend)
     if not Path(params["mission"]["checkpoint_path"]).exists() and (data / "checkpoint.bag").exists():
         try:
             import_checkpoint(data)
@@ -64,7 +83,6 @@ def start(context):
             get_logger("openmower_bringup.import").warning(str(exc))
     if not simulated:
         migrate_emergency_latch(data, params["mower_comms"]["emergency_latch_file"])
-    plant_backend = option("plant_backend")
     common = {"use_sim_time": simulated and plant_backend == "gazebo"}
     actions = []
     try:
@@ -92,19 +110,22 @@ def start(context):
         return IncludeLaunchDescription(src, launch_arguments=args.items())
 
     if simulated:
-        map_path = Path(params["map"]["path"])
-        if not map_path.exists() and not (data / "map.bag").exists():
-            # A simultaneous bringup must never replace a user-created map.
-            from tempfile import NamedTemporaryFile
+        map_path = Path(params["map"]["path"]).expanduser().resolve()
+        seed = "ros1-starter-map.json" if map_derived_yard else "simulation-map.json"
+        if not map_path.exists() and not (data / "map.bag").exists() and not map_path.with_name("map.bag").exists():
+            seed_simulation_map(map_path, share("openmower_bringup") / "config" / seed)
+        plant_args = {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui")}
+        if map_derived_yard:
+            from openmower_bringup.gazebo_yard import prepare_gazebo_yard
 
-            with NamedTemporaryFile(dir=data) as tmp:
-                tmp.write((share("openmower_bringup") / "config/simulation-map.json").read_bytes())
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                try:
-                    os.link(tmp.name, map_path)
-                except FileExistsError:
-                    pass
+            template = share("openmower_simulation") / "worlds/mower_yard.sdf"
+            world, dock = prepare_gazebo_yard(map_path, template, data / "run", params["simulation"])
+            params["simulation"].update(dock)
+            plant_args.update(gazebo_world=str(world), **{key: str(value) for key, value in dock.items()})
+        elif plant_backend == "fast":
+            plant_args.update({key: str(value) for key, value in params["simulation"].items()
+                               if key in ("dock_x", "dock_y", "dock_yaw")})
+
         if simulated_firmware == "v1":
             from openmower_bringup.v1_simulation import v1_simulation_actions
 
@@ -112,20 +133,16 @@ def start(context):
                 actions.append(
                     include(
                         "openmower_simulation", "plant.launch.py",
-                        {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "serial_firmware": "true"},
+                        {**plant_args, "serial_firmware": "true"},
                     )
                 )
             actions.extend(v1_simulation_actions(params, data, bridge_binary, plant_backend))
         else:
-            dock = {}
-            if plant_backend == "fast":
-                dock = {key: str(params["simulation"][key])
-                        for key in ("dock_x", "dock_y", "dock_yaw") if key in params["simulation"]}
             actions.append(
                 include(
                     "openmower_simulation",
                     "plant.launch.py",
-                    {"plant_backend": plant_backend, "gazebo_gui": option("gazebo_gui"), "bind_ip": "127.0.0.1", **dock},
+                    {**plant_args, "bind_ip": "127.0.0.1"},
                 )
             )
     elif profile == "v1" and option("start_v1_bridge") == "true":
@@ -248,9 +265,15 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("config", default_value=str(root / "config/simulation.yaml")),
             DeclareLaunchArgument(
-                "data_dir", default_value=str(Path.home() / ".local/share/openmower/ros2-simulation")
+                "data_dir", default_value="",
+                description="Installation data directory. Defaults to the simulation or Gazebo demo directory.",
             ),
             DeclareLaunchArgument("plant_backend", default_value="fast", choices=["fast", "gazebo"]),
+            DeclareLaunchArgument(
+                "simulation_yard", default_value="auto", choices=["auto", "starter", "synthetic"],
+                description="Gazebo yard. Use the saved map and seed the ROS 1 starter on a fresh install, "
+                            "or select the small synthetic test fixture.",
+            ),
             DeclareLaunchArgument(
                 "gazebo_gui", default_value="false", choices=["true", "false"],
                 description="Open the live Gazebo yard view with the simulation profile and Gazebo plant.",

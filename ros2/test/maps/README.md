@@ -6,7 +6,16 @@ The `ros1-starter` fixture is a real mower map that shipped with the ROS 1 Docke
 
 ## Run the map tests
 
-From the [ROS 2 build container](../../README.md), source the completed workspace and run either test independently. Both commands below use the paths from that guide.
+To watch the recorded starter yard on Linux x86_64, follow the [local Pixi setup](../../README.md#run-locally-with-pixi). Run `./pixi run --locked demo` in `ros2/native-sim`. For another saved garden, run `./pixi shell` there and source `install/setup.bash` in Bash or `install/setup.zsh` in Zsh. Replace `ros1-starter` in this command with the garden's directory name.
+
+```sh
+python ../src/openmower_simulation/test/real_map_mission.py --backend gazebo --gui \
+  --map ../test/maps/ros1-starter/map.json --artifacts "$PWD/artifacts"
+```
+
+Omit `--gui` for a headless run. The world uses the saved dock pose, lawn and access boundaries, and collision meshes for active obstacles. The recorded garden fails the dock approach clearance check. The demo confirms dock contact, places the stationary mower in *Liegefläche* and waits for localization and Nav2 to agree before starting. The four passes and final stop are measured on that lawn. [Gazebo result](../../docs/ros1-starter-gazebo.png)
+
+In the [ROS 2 build container](../../README.md#run-the-ci-simulator-build), source the completed workspace to run the automatic planner and fast drive tests.
 
 ```sh
 source /work/build/install/setup.bash
@@ -19,7 +28,9 @@ ROS_DOMAIN_ID=72 python3 /repo/ros2/src/openmower_simulation/test/real_map_missi
 
 The planner test checks the published map, selected dock, every occupancy cell and stock Slic3r paths for every active mowing area. The overview shows the fraction of the mapped lawn in the plan and the area the blade can reach at the configured chassis clearance. The JSON includes the total mapped lawn in square meters. Dock connectivity is assessed separately.
 
-The drive test runs the production mission on the fast V2 simulator in one selected area per map. It checks up to three fill passes. A normal mowing job requires a saved dock. If the stock chassis cannot safely use the mapped approach, the fixture places the stationary mower in the lawn before starting the job. The report identifies the starting condition.
+The fast drive test runs the production V2 mission in one selected area per map. It checks up to three fill passes. A normal mowing job requires a saved dock. If the stock chassis cannot safely use the mapped approach, the fixture places the stationary mower in the lawn before starting the job. The report identifies the starting condition.
+
+CI checks the recorded starter yard separately in Gazebo. Both firmware profiles must confirm the dock position, charging and standstill. The V2 driving test uses Cyclone DDS, matching the desktop demo. The starter map's `gazebo_cut_passes` expectation requires four fill passes. CI saves the drive results under `gazebo-maps/ros1-starter/driven`.
 
 Open `<yard>/coverage-plan.png` for the whole property and `<yard>/driven/mowing-path.png` for the measured path. Their companion JSON files contain the numeric results. `<yard>/driven/measured-clearance.json` includes the dock approach assessment and chassis clearance. Each drive keeps its own recording under `<yard>/driven/run-*/`. [Whole-property example](../../docs/ros1-starter-plan.png) · [Driven example](../../docs/ros1-starter-drive.png) · [Replay a recording](../../README.md#regenerate-a-recorded-path-plot)
 

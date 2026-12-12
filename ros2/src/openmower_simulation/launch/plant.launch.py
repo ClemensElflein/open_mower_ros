@@ -25,11 +25,12 @@ def generate_launch_description():
                 "gazebo_gui", default_value="false", choices=["true", "false"],
                 description="Open the live Gazebo yard view when plant_backend is gazebo.",
             ),
+            DeclareLaunchArgument("gazebo_world", default_value=str(root / "worlds/mower_yard.sdf")),
             DeclareLaunchArgument("bind_ip", default_value="127.0.0.1"),
             DeclareLaunchArgument("serial_firmware", default_value="false", choices=["true", "false"]),
             *[DeclareLaunchArgument(key, default_value="0.0") for key in dock],
             ExecuteProcess(
-                cmd=["gz", "sim", "-s", "-r", "-v", "1", str(root / "worlds/mower_yard.sdf")],
+                cmd=["gz", "sim", "-s", "-r", "-v", "1", LaunchConfiguration("gazebo_world")],
                 condition=physics,
                 additional_env=gz_env,
             ),

@@ -4,7 +4,7 @@ If you're in search of someone with my skills, let's team up and create somethin
 
 # ROS Workspace
 
-The ROS 2 workspace targets ROS 2 Lyrical and Gazebo Jetty. Start with the [local simulator, configuration and operator guide](ros2/README.md). The Noetic instructions below describe the previous installation and its recovery path.
+The ROS 2 workspace targets ROS 2 Lyrical and Gazebo Jetty. [Run the four-wheel mower on the recorded garden with Pixi](ros2/README.md#run-locally-with-pixi) or see the [configuration and operator guide](ros2/README.md). The Noetic instructions below describe the previous installation and its recovery path.
 
 The [production qualification plan](ros2/PRODUCTION_READINESS.md) tracks software evidence and the outstanding physical release gates.
 

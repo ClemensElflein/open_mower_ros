@@ -42,7 +42,7 @@ RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /out/soundctl ./cmd/sou
 
 FROM ros-runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3-matplotlib python3-websockets ros-lyrical-joy-linux \
+    python3-matplotlib python3-websockets ros-lyrical-joy-linux ros-lyrical-rmw-cyclonedds-cpp \
     'ros-lyrical-fields2cover=2.1.1-*' && rm -rf /var/lib/apt/lists/*
 COPY --from=telemetry-build /build/release/openmower-telemetry-codec /usr/local/bin/
 COPY --from=telemetry-build /build/release/openmower-low-telemetry /usr/local/bin/

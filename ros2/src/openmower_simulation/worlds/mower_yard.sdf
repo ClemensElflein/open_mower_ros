@@ -12,7 +12,7 @@
       <collision name="ground"><geometry><plane><normal>0 0 1</normal><size>30 30</size></plane></geometry></collision>
       <visual name="grass"><geometry><plane><normal>0 0 1</normal><size>30 30</size></plane></geometry><material><diffuse>0.25 0.45 0.21 1</diffuse></material></visual>
     </link></model>
-    <model name="dock"><static>true</static><pose>0.327 0 0.115 0 0 0</pose><link name="station">
+    <model name="dock"><static>true</static><pose>0.452 0 0.115 0 0 0</pose><link name="station">
       <collision name="charge_plate"><geometry><box><size>0.06 0.35 0.12</size></box></geometry></collision>
       <visual name="station">
         <geometry><box><size>0.06 0.35 0.12</size></box></geometry>
@@ -28,21 +28,61 @@
     </link></model>
     <model name="mower">
       <link name="chassis">
-        <inertial><pose>0 0 0.13 0 0 0</pose><mass>8</mass><inertia><ixx>0.16</ixx><iyy>0.27</iyy><izz>0.37</izz></inertia></inertial>
-        <collision name="body"><pose>-0.012 0 0.14 0 0 0</pose><geometry><box><size>0.576 0.44 0.1</size></box></geometry></collision>
-        <collision name="charge_bumper"><pose>0.288 0 0.13 0 0 0</pose><geometry><box><size>0.024 0.25 0.09</size></box></geometry></collision>
+        <!-- The model origin remains on the rear axle, inside the navigation footprint. -->
+        <inertial><pose>0.125 0 0.13 0 0 0</pose><mass>8</mass><inertia><ixx>0.16</ixx><iyy>0.27</iyy><izz>0.37</izz></inertia></inertial>
+        <collision name="body"><pose>0.113 0 0.14 0 0 0</pose><geometry><box><size>0.576 0.44 0.1</size></box></geometry></collision>
+        <collision name="charge_bumper"><pose>0.413 0 0.13 0 0 0</pose><geometry><box><size>0.024 0.25 0.09</size></box></geometry></collision>
         <sensor name="dock_switch" type="contact"><always_on>true</always_on><update_rate>50</update_rate><contact><collision>charge_bumper</collision><topic>/simulation/contacts</topic></contact></sensor>
-        <visual name="housing">
-          <pose>0 0 0.14 0 0 0</pose><geometry><box><size>0.6 0.44 0.1</size></box></geometry>
-          <material><ambient>0.74 0.29 0.07 1</ambient><diffuse>0.95 0.43 0.10 1</diffuse></material>
+        <!-- Leave wheel wells open so the rear tires are visible from above. -->
+        <visual name="rear_housing">
+          <pose>-0.04 0 0.14 0 0 0</pose>
+          <geometry><box><size>0.27 0.31 0.10</size></box></geometry>
+          <material><ambient>0.08 0.10 0.15 1</ambient><diffuse>0.17 0.20 0.26 1</diffuse></material>
         </visual>
-        <collision name="caster"><pose>-0.23 0 0.035 0 0 0</pose><geometry><sphere><radius>0.035</radius></sphere></geometry><surface><friction><ode><mu>0.01</mu><mu2>0.01</mu2></ode></friction></surface></collision>
+        <visual name="skirt">
+          <pose>0.26 0 0.108 0 0 0</pose>
+          <geometry><box><size>0.33 0.44 0.036</size></box></geometry>
+          <material><ambient>0.06 0.07 0.10 1</ambient><diffuse>0.13 0.15 0.19 1</diffuse></material>
+        </visual>
+        <visual name="housing">
+          <pose>0 0 0.126 0 0 0</pose>
+          <geometry>
+            <polyline>
+              <height>0.064</height>
+              <point>0.095 -0.212</point><point>0.345 -0.212</point>
+              <point>0.385 -0.198</point><point>0.413 -0.165</point><point>0.425 -0.125</point>
+              <point>0.425 0.125</point><point>0.413 0.165</point><point>0.385 0.198</point>
+              <point>0.345 0.212</point><point>0.095 0.212</point>
+            </polyline>
+          </geometry>
+          <material><ambient>0.84 0.18 0.025 1</ambient><diffuse>1 0.32 0.05 1</diffuse></material>
+        </visual>
+        <visual name="panel">
+          <pose>0.115 0 0.192 0 0 0</pose>
+          <geometry><box><size>0.31 0.15 0.01</size></box></geometry>
+          <material><ambient>0.06 0.08 0.12 1</ambient><diffuse>0.10 0.13 0.17 1</diffuse></material>
+        </visual>
+        <visual name="stop_button">
+          <pose>0.202 0 0.201 0 0 0</pose>
+          <geometry><box><size>0.048 0.105 0.012</size></box></geometry>
+          <material><ambient>0.82 0.025 0.035 1</ambient><diffuse>1 0.025 0.04 1</diffuse></material>
+        </visual>
       </link>
       <link name="left_wheel">
         <pose>0 0.188 0.09 1.57079632679 0 0</pose>
         <inertial><mass>0.38</mass><inertia><ixx>0.0009</ixx><iyy>0.0009</iyy><izz>0.0016</izz></inertia></inertial>
-        <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></collision>
-        <visual name="tread"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
+        <!-- A crowned tread keeps the normal ground contact near the wheel center. -->
+        <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.006</length></cylinder></geometry></collision>
+        <collision name="shoulder"><geometry><cylinder><radius>0.0885</radius><length>0.045</length></cylinder></geometry></collision>
+        <visual name="tread">
+          <geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry>
+          <material><ambient>0.07 0.08 0.09 1</ambient><diffuse>0.13 0.14 0.16 1</diffuse></material>
+        </visual>
+        <visual name="hub">
+          <pose>0 0 -0.023 0 0 0</pose>
+          <geometry><cylinder><radius>0.052</radius><length>0.005</length></cylinder></geometry>
+          <material><ambient>0.84 0.18 0.025 1</ambient><diffuse>1 0.32 0.05 1</diffuse></material>
+        </visual>
       </link>
       <joint name="left_joint" type="revolute">
         <parent>chassis</parent><child>left_wheel</child>
@@ -51,17 +91,120 @@
       <link name="right_wheel">
         <pose>0 -0.188 0.09 1.57079632679 0 0</pose>
         <inertial><mass>0.38</mass><inertia><ixx>0.0009</ixx><iyy>0.0009</iyy><izz>0.0016</izz></inertia></inertial>
-        <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></collision>
-        <visual name="tread"><geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry></visual>
+        <collision name="tire"><geometry><cylinder><radius>0.09</radius><length>0.006</length></cylinder></geometry></collision>
+        <collision name="shoulder"><geometry><cylinder><radius>0.0885</radius><length>0.045</length></cylinder></geometry></collision>
+        <visual name="tread">
+          <geometry><cylinder><radius>0.09</radius><length>0.045</length></cylinder></geometry>
+          <material><ambient>0.07 0.08 0.09 1</ambient><diffuse>0.13 0.14 0.16 1</diffuse></material>
+        </visual>
+        <visual name="hub">
+          <pose>0 0 0.023 0 0 0</pose>
+          <geometry><cylinder><radius>0.052</radius><length>0.005</length></cylinder></geometry>
+          <material><ambient>0.84 0.18 0.025 1</ambient><diffuse>1 0.32 0.05 1</diffuse></material>
+        </visual>
       </link>
       <joint name="right_joint" type="revolute">
         <parent>chassis</parent><child>right_wheel</child>
         <axis><xyz expressed_in="__model__">0 1 0</xyz></axis>
       </joint>
+      <!-- Positive caster trail lets each tire align with local travel. -->
+      <link name="left_caster_fork">
+        <pose>0.35 0.155 0.09 0 0 0</pose>
+        <inertial>
+          <pose>-0.012 0.008 -0.025 0 0 0</pose>
+          <mass>0.10</mass>
+          <inertia><ixx>0.00005</ixx><iyy>0.00005</iyy><izz>0.000025</izz></inertia>
+        </inertial>
+        <visual name="bearing">
+          <pose>0 0 -0.004 0 0 0</pose>
+          <geometry><cylinder><radius>0.023</radius><length>0.01</length></cylinder></geometry>
+          <material><diffuse>0.47 0.49 0.52 1</diffuse></material>
+        </visual>
+        <visual name="fork">
+          <pose>-0.012 0.016 -0.032 0 0.42 0</pose>
+          <geometry><box><size>0.02 0.01 0.054</size></box></geometry>
+          <material><diffuse>0.47 0.49 0.52 1</diffuse></material>
+        </visual>
+      </link>
+      <joint name="left_caster_swivel" type="revolute">
+        <parent>chassis</parent><child>left_caster_fork</child>
+        <axis>
+          <xyz>0 0 1</xyz>
+          <dynamics><damping>0.004</damping></dynamics>
+        </axis>
+      </joint>
+      <link name="left_caster_wheel">
+        <pose relative_to="left_caster_fork">-0.024 0 -0.055 0 0 0</pose>
+        <inertial>
+          <mass>0.10</mass>
+          <inertia><ixx>0.000035</ixx><iyy>0.000061</iyy><izz>0.000035</izz></inertia>
+        </inertial>
+        <collision name="tire">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.035</radius><length>0.022</length></cylinder></geometry>
+          <surface><friction><ode><mu>0.55</mu><mu2>0.55</mu2></ode></friction></surface>
+        </collision>
+        <visual name="tread">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.035</radius><length>0.022</length></cylinder></geometry>
+          <material><ambient>0.07 0.08 0.09 1</ambient><diffuse>0.13 0.14 0.16 1</diffuse></material>
+        </visual>
+      </link>
+      <joint name="left_caster_axle" type="revolute">
+        <parent>left_caster_fork</parent><child>left_caster_wheel</child>
+        <axis><xyz>0 1 0</xyz></axis>
+      </joint>
+      <link name="right_caster_fork">
+        <pose>0.35 -0.155 0.09 0 0 0</pose>
+        <inertial>
+          <pose>-0.012 -0.008 -0.025 0 0 0</pose>
+          <mass>0.10</mass>
+          <inertia><ixx>0.00005</ixx><iyy>0.00005</iyy><izz>0.000025</izz></inertia>
+        </inertial>
+        <visual name="bearing">
+          <pose>0 0 -0.004 0 0 0</pose>
+          <geometry><cylinder><radius>0.023</radius><length>0.01</length></cylinder></geometry>
+          <material><diffuse>0.47 0.49 0.52 1</diffuse></material>
+        </visual>
+        <visual name="fork">
+          <pose>-0.012 -0.016 -0.032 0 0.42 0</pose>
+          <geometry><box><size>0.02 0.01 0.054</size></box></geometry>
+          <material><diffuse>0.47 0.49 0.52 1</diffuse></material>
+        </visual>
+      </link>
+      <joint name="right_caster_swivel" type="revolute">
+        <parent>chassis</parent><child>right_caster_fork</child>
+        <axis>
+          <xyz>0 0 1</xyz>
+          <dynamics><damping>0.004</damping></dynamics>
+        </axis>
+      </joint>
+      <link name="right_caster_wheel">
+        <pose relative_to="right_caster_fork">-0.024 0 -0.055 0 0 0</pose>
+        <inertial>
+          <mass>0.10</mass>
+          <inertia><ixx>0.000035</ixx><iyy>0.000061</iyy><izz>0.000035</izz></inertia>
+        </inertial>
+        <collision name="tire">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.035</radius><length>0.022</length></cylinder></geometry>
+          <surface><friction><ode><mu>0.55</mu><mu2>0.55</mu2></ode></friction></surface>
+        </collision>
+        <visual name="tread">
+          <pose>0 0 0 1.57079632679 0 0</pose>
+          <geometry><cylinder><radius>0.035</radius><length>0.022</length></cylinder></geometry>
+          <material><ambient>0.07 0.08 0.09 1</ambient><diffuse>0.13 0.14 0.16 1</diffuse></material>
+        </visual>
+      </link>
+      <joint name="right_caster_axle" type="revolute">
+        <parent>right_caster_fork</parent><child>right_caster_wheel</child>
+        <axis><xyz>0 1 0</xyz></axis>
+      </joint>
       <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
         <left_joint>left_joint</left_joint><right_joint>right_joint</right_joint><wheel_separation>0.376</wheel_separation><wheel_radius>0.09</wheel_radius>
-        <topic>/simulation/drive</topic><odom_topic>/simulation/odom</odom_topic><tf_topic>/simulation/truth_tf</tf_topic>
-        <odom_publish_frequency>50</odom_publish_frequency><frame_id>simulation_world</frame_id><child_frame_id>simulation_chassis</child_frame_id>
+        <!-- Encoder odometry starts at zero and is independent of model placement. -->
+        <topic>/simulation/drive</topic><odom_topic>/simulation/odom</odom_topic><tf_topic>/simulation/wheel_odom_tf</tf_topic>
+        <odom_publish_frequency>50</odom_publish_frequency><frame_id>simulation_wheel_odom</frame_id><child_frame_id>simulation_wheel_chassis</child_frame_id>
       </plugin>
       <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
         <odom_topic>/simulation/pose_sensor</odom_topic><tf_topic>/simulation/pose_sensor_tf</tf_topic>

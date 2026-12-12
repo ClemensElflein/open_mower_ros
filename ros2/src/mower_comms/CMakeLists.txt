@@ -17,6 +17,10 @@ set(XBOT_BUILD_LIB_SERVICE_INTERFACE ON)
 include(../../../native/cmake/OpenMowerXbot.cmake)
 include(cmake/PinXbotPeer.cmake)
 add_executable(mower_comms src/main.cpp src/channels.cpp src/authority.cpp src/power.cpp)
+# Keep xbot's static spdlog private so it cannot override ROS's shared spdlog.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(mower_comms PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
 target_include_directories(mower_comms SYSTEM PRIVATE "${OPENMOWER_SERVICES_DIR}")
 target_link_libraries(mower_comms PUBLIC rclcpp::rclcpp ${GEOGRAPHIC_LIB} ${geometry_msgs_TARGETS} ${sensor_msgs_TARGETS}
   ${std_msgs_TARGETS} ${diagnostic_msgs_TARGETS} ${openmower_interfaces_TARGETS})

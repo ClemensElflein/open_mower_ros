@@ -27,12 +27,13 @@ from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
 import yaml
 
-from openmower_bringup.runtime import SIM_FOOTPRINT
+from openmower_bringup.runtime import runtime
 from openmower_interfaces.msg import (
     ActuatorCommand, GnssCourse, GnssHeading, HardwareStatus, HardwareTelemetry, LocalizationStatus, MissionState,
 )
 from openmower_interfaces.srv import DisplaceSimulation, MissionCommand, SetSimulationVoltage
 from report_mission import write_mission_report
+from ros_process import interrupt_process, start_process
 from swept_footprint import verify_outlines, verify_travel
 
 
@@ -51,7 +52,7 @@ def area(name, kind, xmin, ymin, xmax, ymax):
 
 
 def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="UBX",
-            source_map=None, simulation=None):
+            source_map=None, simulation=None, plant_backend="fast"):
     stock = Path(get_package_share_directory("openmower_bringup")) / "config"
     data = work / "data"
     data.mkdir(mode=0o700)
@@ -78,15 +79,17 @@ def prepare(work, firmware, *, outlines=False, multi_pass=False, gps_protocol="U
         (data / "map.json").write_bytes(source_map.read_bytes())
         return source, data
     field = json.loads((stock / "simulation-map.json").read_text())
+    # Leave space for a cutting lane after applying the rear-axle footprint's clearance.
+    half_width = 0.87 if plant_backend == "gazebo" else 0.70
     field["areas"] = [
-        area("cut", "mow", -2.6, -0.70, -0.35, 0.70),
+        area("cut", "mow", -2.6, -half_width, -0.35, half_width),
         area("access", "nav", -3.2, -1.3, 0.7, 1.3),
         area("raised-bed", "obstacle", -2.8, 0.9, -2.2, 1.5),
     ]
     if gps_protocol == "NMEA" and not outlines:
         # Give the resumed cut and the return to dock room to measure a straight
         # GNSS baseline with the production single-antenna heading thresholds.
-        field["areas"][0] = area("cut", "mow", -4.25, -0.70, -0.35, 0.70)
+        field["areas"][0] = area("cut", "mow", -4.25, -half_width, -0.35, half_width)
         field["areas"][1] = area("access", "nav", -4.8, -1.3, 0.7, 1.3)
     if outlines:
         # The physical flower bed is inside this lawn. Leave room to complete both
@@ -220,6 +223,7 @@ class Scenario:
         self.multi_pass = multi_pass
         self.gps_protocol = gps_protocol
         self.children = []
+        self.viewer = None
         self.node = rclpy.create_node("mission_roundtrip_observer")
         self.state = self.hardware = self.output = self.pose = None
         self.localization = None
@@ -336,13 +340,13 @@ class Scenario:
 
     def launch(self, name, args):
         with (self.work / (name + ".log")).open("wb") as log:
-            proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = start_process(args, log)
         self.children.append(proc)
         return proc
 
     def stop(self, proc):
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGINT)
+            interrupt_process(proc)
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
@@ -353,8 +357,12 @@ class Scenario:
     def wait(self, test, what, timeout=15):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if any(child.poll() is not None for child in self.children):
-                raise RuntimeError(f"A process exited while waiting for {what}. Inspect {self.work}.")
+            for child in self.children:
+                status = child.poll()
+                if status is not None and (child is not self.viewer or status != 0):
+                    command = " ".join(child.args[:2])
+                    raise RuntimeError(f"{command} exited with status {status} while waiting for {what}. "
+                                       f"Inspect the logs in {self.work}.")
             rclpy.spin_once(self.node, timeout_sec=0.05)
             if test():
                 return
@@ -408,7 +416,7 @@ class Scenario:
         self.wait(lambda: self.hardware.dock_contact and self.hardware.charging
                   and math.hypot(*self.physical_trace[-1][:2]) < 0.08, "physical dock placement and charging")
 
-    def launch_graph(self, source, data):
+    def launch_graph(self, source, data, *, simulation_yard="synthetic"):
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder = self.launch(
@@ -432,6 +440,8 @@ class Scenario:
                 "/mission/state",
                 "/mission/transitions",
                 "/mission/active_plan",
+                "/navigate_to_pose/_action/status",
+                "/navigate_to_pose/_action/feedback",
                 "/follow_path/_action/feedback",
                 "/follow_path/_action/status",
                 "/follow_path/_action/send_goal/_service_event",
@@ -463,6 +473,7 @@ class Scenario:
                 "start_sim_broker:=true",
                 f"simulation_firmware:={self.firmware}",
                 f"plant_backend:={self.backend}",
+                *([f"simulation_yard:={simulation_yard}"] if self.backend == "gazebo" else []),
                 f"v1_bridge_binary:={self.bridge}",
             ],
         )
@@ -470,7 +481,7 @@ class Scenario:
 
     def run(self):
         source, data = prepare(self.work, self.firmware, outlines=self.outlines, multi_pass=self.multi_pass,
-                               gps_protocol=self.gps_protocol)
+                               gps_protocol=self.gps_protocol, plant_backend=self.backend)
         verify_nmea_heading = self.gps_protocol == "NMEA" and not self.outlines
         bag = self.work / "mission-trace"
         recorder, bringup = self.launch_graph(source, data)
@@ -583,8 +594,10 @@ class Scenario:
         assert not self.output.enable_blade and abs(self.hardware.blade_rpm) < 1
         field = json.loads((data / "map.json").read_text())
         profile = yaml.safe_load(source.read_text())
+        params = runtime(profile, data, plant_backend=self.backend)
         metrics = verify_travel(
-            self.physical_trace, field, SIM_FOOTPRINT, profile["parameters"]["mower_logic"]["tool_width"] / 2
+            self.physical_trace, field, json.loads(params["navigation"]["footprint"]),
+            profile["parameters"]["mower_logic"]["tool_width"] / 2,
         )
         metrics["mission_process_loss"] = crash
         # Both simulated NMEA receivers supply position alone. The UBX V1 receiver

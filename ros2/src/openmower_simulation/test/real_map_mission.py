@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify physical mowing on each retained operator map with the fast V2 plant."""
+"""Verify physical mowing on retained operator maps with the fast or Gazebo V2 plant."""
 
 import argparse
 import hashlib
@@ -9,12 +9,17 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
+import uuid
 
 import rclpy
+from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PolygonStamped
+from nav2_msgs.action import NavigateToPose
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import qos_profile_sensor_data
 from shapely import affinity
 from shapely.geometry import Point, Polygon
@@ -28,6 +33,7 @@ from openmower_interfaces.srv import DisplaceSimulation
 from openmower_map.geometry import active_shapes
 from openmower_map.storage import parse_json, revision_of, ring_points, selected_dock, validate_document
 from report_mission import BOUNDED_OUTCOME, write_mission_report
+from ros_process import check_launch_log
 from swept_footprint import verify_physical_travel
 
 
@@ -107,14 +113,9 @@ def save_view(work, lawn, travel=()):
 
 
 def place_before_authorization(scenario, bringup, stage):
-    scenario.global_footprint = None
-    footprint = scenario.node.create_subscription(
-        PolygonStamped, "global_costmap/published_footprint",
-        lambda value: scenario.observe("global_footprint", value), qos_profile_sensor_data,
-    )
     x, y, yaw, _ = scenario.physical_trace[-1]
     client = scenario.node.create_client(DisplaceSimulation, "simulation/displace")
-    scenario.wait(client.service_is_ready, "fast-plant fixture placement service")
+    scenario.wait(client.service_is_ready, "fixture placement service")
     request = DisplaceSimulation.Request(dx=stage[0] - x, dy=stage[1] - y, dheading=stage[2] - yaw)
     reply = client.call_async(request)
     scenario.wait(reply.done, "fixture placement reply")
@@ -132,17 +133,29 @@ def place_before_authorization(scenario, bringup, stage):
         and math.dist((scenario.pose.pose.pose.position.x, scenario.pose.pose.pose.position.y), stage[:2]) < 0.06,
         "fresh reference localization at the staged start", 15,
     )
-    def nav_uses_staged_pose():
+
+
+def wait_for_footprint(scenario, pose, chassis_footprint, location):
+    center_x = sum(x for x, _ in chassis_footprint) / len(chassis_footprint)
+    center_y = sum(y for _, y in chassis_footprint) / len(chassis_footprint)
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    expected = pose[0] + c * center_x - s * center_y, pose[1] + s * center_x + c * center_y
+
+    def published_center():
         message = scenario.global_footprint
         if not message or message.header.frame_id != "map" or not message.polygon.points:
-            return False
+            return None
         points = message.polygon.points
-        center = sum(point.x for point in points) / len(points), sum(point.y for point in points) / len(points)
-        return math.dist(center, stage[:2]) < 0.08
+        return sum(point.x for point in points) / len(points), sum(point.y for point in points) / len(points)
 
-    scenario.wait(nav_uses_staged_pose, "Nav2 map-frame footprint at the staged start", 10)
-    scenario.node.destroy_subscription(footprint)
-    assert scenario.motion_permits == 0, "Motion was authorized before the in-field setup ended"
+    def at_expected_pose():
+        center = published_center()
+        return center is not None and math.dist(center, expected) < 0.08
+
+    try:
+        scenario.wait(at_expected_pose, f"Nav2 map-frame footprint at the {location}", 20)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error} Footprint centre {published_center()}, expected {expected}") from error
 
 
 def matches_pose(scenario, target, *, position_tolerance=0.04, heading_tolerance=0.08):
@@ -157,18 +170,64 @@ def write_metrics(work, metrics):
     (work / "measured-clearance.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
 
 
-def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
+def check_navigator_response(scenario, client):
+    # Lifecycle readiness alone does not establish that the action server can reply.
+    # Query an unused goal ID so this check cannot start or cancel any motion.
+    try:
+        scenario.wait(client.service_is_ready, "Nav2 NavigateToPose result service discovery")
+        request = NavigateToPose.Impl.GetResultService.Request()
+        request.goal_id.uuid = list(uuid.uuid4().bytes)
+        reply = client.call_async(request)
+        scenario.wait(reply.done, "a reply from Nav2 before mowing authorization")
+        if reply.result().status != GoalStatus.STATUS_UNKNOWN:
+            raise RuntimeError("Nav2 recognized an unused goal ID. Check for another running simulator.")
+    finally:
+        scenario.node.destroy_client(client)
+
+
+def follow_mower(work):
+    log_path = work / "gazebo-camera.log"
+    request = ('track_mode: FOLLOW follow_target {name: "mower"} '
+               'follow_offset {x: -1.25 y: -0.8 z: 1.25} follow_pgain: 0.08 track_pgain: 0.08')
+    try:
+        with log_path.open("w") as log:
+            subprocess.run(["gz", "topic", "-t", "/gui/track", "-m", "gz.msgs.CameraTrack", "-p", request],
+                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Could not follow the mower in Gazebo. {error}. See {log_path}.", file=sys.stderr)
+
+
+def drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, *, gui=False):
     area, lawn, stage, drivable, exclusions, dock_preview = selection
     from_dock = dock_preview["selected_dock_route_qualified"]
     dock = dock_preview["recorded_dock_pose"]
+    if gui:
+        print("Opening Gazebo and checking charging contact at the saved dock.", flush=True)
     source, data = prepare(scenario.work, "v2", source_map=map_path,
-                           simulation=dict(zip(("dock_x", "dock_y", "dock_yaw"), dock)))
+                           simulation=dict(zip(("dock_x", "dock_y", "dock_yaw"), dock)),
+                           plant_backend=scenario.backend)
     assert hashlib.sha256((data / "map.json").read_bytes()).hexdigest() == source_sha, (
         "Map source changed before the driving test")
-    recorder, bringup = scenario.launch_graph(source, data)
+    # Discover the endpoints with the rest of the graph, before moving the fixture.
+    if not from_dock:
+        scenario.global_footprint = None
+        footprint_sub = scenario.node.create_subscription(
+            PolygonStamped, "global_costmap/published_footprint",
+            lambda value: scenario.observe("global_footprint", value), qos_profile_sensor_data,
+        )
+    if scenario.backend == "gazebo":
+        navigator = scenario.node.create_client(NavigateToPose.Impl.GetResultService, "navigate_to_pose/_action/get_result")
+    recorder, bringup = scenario.launch_graph(source, data, simulation_yard="starter")
+    tool_width = yaml.safe_load(source.read_text())["parameters"]["mower_logic"]["tool_width"]
     scenario.wait(lambda: scenario.hardware and scenario.hardware.online and scenario.hardware.dock_contact
                   and scenario.hardware.charging and scenario.pose and matches_pose(scenario, dock),
                   "observed recorded dock pose, contact and charge", 30)
+    if gui:
+        # Connect only after physics is live. Stop the viewer's process group
+        # before the server disappears, even when launch runs without a terminal.
+        scenario.viewer = scenario.launch("gazebo-gui", ["gz", "sim", "-g", "-v", "1"])
+    assert hashlib.sha256((data / "map.json").read_bytes()).hexdigest() == source_sha, (
+        "Bringup changed the saved map")
     scenario.wait_for_navigation()
     scenario.check_navigation_clock()
     scenario.wait(lambda: scenario.state and scenario.state.state in ("Docked", "Emergency"),
@@ -194,9 +253,21 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
         "selected_mowable_area_m2": lawn.area,
     }
     write_metrics(scenario.work, metrics)
+    footprint = json.loads(profile["navigation"]["footprint"])
     if not from_dock:
+        wait_for_footprint(scenario, dock, footprint, "recorded dock")
+        if gui:
+            print("No clear route from the dock. Placing the stopped mower on the lawn before starting. "
+                  "This run ends on the lawn.", flush=True)
         place_before_authorization(scenario, bringup, stage)
+        wait_for_footprint(scenario, stage, footprint, "staged start")
+        scenario.node.destroy_subscription(footprint_sub)
+        assert scenario.motion_permits == 0, "Motion was authorized before the in-field setup ended"
         metrics["in_field_start_pose"] = stage
+    if gui:
+        follow_mower(scenario.work)
+    if scenario.backend == "gazebo":
+        check_navigator_response(scenario, navigator)
     scenario.wait(lambda: scenario.actuators_stopped(), "stationary ground truth before mowing authorization")
     scenario.physical_trace.clear()
     scenario.send("StartMowing", "start", area["id"])
@@ -208,7 +279,11 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
     plan = scenario.active_plan
     planned = {index for index, segment in enumerate(plan["segments"]) if segment["kind"] == "cut"}
     assert planned, "Accepted plan contains no cutting paths"
-    expected_passes = min(3, len(planned))
+    expected_passes = pass_goal if pass_goal is not None else min(3, len(planned))
+    assert len(planned) >= expected_passes, f"Expected {expected_passes} planned cutting passes, got {len(planned)}"
+    if gui:
+        area_name = metrics["selected_area_name"] or area["id"]
+        print(f"Mowing {area_name}. Gazebo will close after {expected_passes} verified passes and a stop.", flush=True)
     metrics.update(planned_cut_segments=sorted(planned), minimum_verified_cut_segments=expected_passes)
     write_metrics(scenario.work, metrics)
 
@@ -221,12 +296,15 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
         if sorted(passes) != metrics["verified_cut_segments"]:
             metrics.update(verified_cut_segments=sorted(passes), verified_samples_by_segment=passes)
             write_metrics(scenario.work, metrics)
+            if gui:
+                print(f"Verified {len(passes)} of {expected_passes} cutting passes.", flush=True)
         if scenario.state.state in ("Paused", "Emergency"):
             raise RuntimeError(f"Mowing stopped before verification. {scenario.state.reason_code} {scenario.state.detail}")
         return passes
 
+    extra_passes = max(0, expected_passes - 3)
     scenario.wait(lambda: len(verified_segments()) >= expected_passes,
-                  f"{expected_passes} verified cutting passes on the saved lawn", 155)
+                  f"{expected_passes} verified cutting passes on the saved lawn", 155 + 40 * extra_passes)
     verified = verified_segments()
     finished = None
     if set(verified) == planned:
@@ -277,9 +355,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
     metrics["returned_to_recorded_dock"] = from_dock
     metrics["full_job_finished_and_charged"] = natural_return
     metrics["physical_standstill_verified"] = True
-    mower = yaml.safe_load(source.read_text())
-    blade_radius = mower["parameters"]["mower_logic"]["tool_width"] / 2
-    footprint = json.loads(profile["navigation"]["footprint"])
+    blade_radius = tool_width / 2
     metrics.update(verify_physical_travel(scenario.physical_trace, drivable, lawn, exclusions, footprint, blade_radius))
     count = scenario.observed_counts["hardware"]
     scenario.wait(lambda: scenario.observed_counts["hardware"] >= count + 3 and scenario.actuators_stopped(),
@@ -290,7 +366,7 @@ def drive(scenario, map_path, selection, profile, source_sha, minimum_area):
     scenario.stop(recorder)
 
 
-def run_case(map_path, work):
+def run_case(map_path, work, backend, *, gui=False):
     raw = map_path.read_bytes()
     field = parse_json(raw)
     validate_document(field)
@@ -298,6 +374,7 @@ def run_case(map_path, work):
     source_sha = hashlib.sha256(raw).hexdigest()
     expectations = map_path.with_name("expectations.json")
     minimum_area = 0.0
+    pass_goal = None
     if expectations.is_file():
         pinned = parse_json(expectations.read_bytes())
         if pinned.get("sha256") != source_sha:
@@ -305,16 +382,21 @@ def run_case(map_path, work):
         minimum_area = pinned.get("minimum_driven_cut_area_m2", 0.0)
         if type(minimum_area) not in (int, float) or not math.isfinite(minimum_area) or minimum_area < 0:
             raise ValueError("Invalid minimum_driven_cut_area_m2")
+        if backend == "gazebo" and "gazebo_cut_passes" in pinned:
+            pass_goal = pinned["gazebo_cut_passes"]
+            if type(pass_goal) is not int or pass_goal < 1:
+                raise ValueError("Invalid gazebo_cut_passes")
     stock = Path(get_package_share_directory("openmower_bringup")) / "config" / "simulation.yaml"
-    profile = runtime(yaml.safe_load(stock.read_text()), work / "data")
+    profile = runtime(yaml.safe_load(stock.read_text()), work / "data", plant_backend=backend)
     selection = select_area(field, profile)
     area, lawn, *_ = selection
     save_view(work, lawn)
-    label = f"{map_path.parent.name} · {area['properties'].get('name') or area['id']} · V2 fast"
-    scenario = Scenario(work, "v2", "openmower-v1-bridge", "fast")
+    plant = "Gazebo Jetty" if backend == "gazebo" else "fast"
+    label = f"{map_path.parent.name} · {area['properties'].get('name') or area['id']} · V2 {plant}"
+    scenario = Scenario(work, "v2", "openmower-v1-bridge", backend)
     completed = False
     try:
-        drive(scenario, map_path, selection, profile, source_sha, minimum_area)
+        drive(scenario, map_path, selection, profile, source_sha, minimum_area, pass_goal, gui=gui)
         completed = True
     finally:
         for child in reversed(scenario.children.copy()):
@@ -327,6 +409,8 @@ def run_case(map_path, work):
             if completed:
                 raise
             print(f"Could not render incomplete mission in {work}: {error}", file=sys.stderr)
+    if backend == "gazebo":
+        check_launch_log(work / "bringup.log")
     assert metrics["bounded_cut_verified"], f"Missing recorded bounded cut or standstill evidence in {work}"
     assert metrics["observed_cut_area_m2"] and metrics["cutting_travel_m"] > 0.25, (
         f"No corroborated moving blade swath in {work}")
@@ -350,12 +434,21 @@ def publish_attempt(case, attempt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--maps", type=Path, required=True)
+    maps = parser.add_mutually_exclusive_group(required=True)
+    maps.add_argument("--maps", type=Path, help="Directory containing one map.json per yard")
+    maps.add_argument("--map", type=Path, help="Run a single saved map.json")
     parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--backend", choices=("fast", "gazebo"), default="fast")
+    parser.add_argument("--gui", action="store_true", help="Open Gazebo while the mowing passes run")
     args = parser.parse_args()
-    paths = sorted(path for path in args.maps.glob("*/map.json") if path.is_file())
+    if args.gui and args.backend != "gazebo":
+        parser.error("--gui requires --backend gazebo")
+    if args.gui:
+        os.environ.setdefault("GZ_IP", "127.0.0.1")
+    candidates = [args.map] if args.map else sorted(args.maps.glob("*/map.json"))
+    paths = [path.absolute() for path in candidates if path.is_file()]
     if not paths:
-        parser.error(f"No test maps found in {args.maps}/*/map.json")
+        parser.error(f"No test map found at {args.map or args.maps / '*/map.json'}")
     failures = []
     rclpy.init()
     try:
@@ -365,7 +458,10 @@ def main():
             work = Path(tempfile.mkdtemp(prefix="run-", dir=case))
             print(f"Driving {path.parent.name}. Artifacts in {work}", flush=True)
             try:
-                run_case(path, work)
+                run_case(path, work, args.backend, gui=args.gui)
+            except (KeyboardInterrupt, ExternalShutdownException):
+                print(f"Stopped the simulation. Partial results are in {work}.", file=sys.stderr)
+                raise SystemExit(130) from None
             except Exception as error:
                 failures.append(path.parent.name)
                 print(f"{path.parent.name}: {error}", file=sys.stderr)
@@ -374,8 +470,10 @@ def main():
                 write_metrics(work, {**partial, "drive_error": str(error)})
             finally:
                 publish_attempt(case, work)
+            if args.gui and (case / "mowing-path.png").exists():
+                print(f"View the measured path in {case / 'mowing-path.png'}", flush=True)
     finally:
-        rclpy.shutdown()
+        rclpy.try_shutdown()
     if failures:
         sys.exit(f"Real-map driving qualification failed for {', '.join(failures)}")
 

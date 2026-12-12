@@ -2,6 +2,7 @@
 
 import math
 from pathlib import Path
+import signal
 import time
 
 from diagnostic_updater import Updater
@@ -9,8 +10,10 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
 from openmower_interfaces.msg import HardwareStatus, LocalizationStatus, MissionState
 import rclpy
 from rclpy.clock import Clock, ClockType
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String, UInt8MultiArray
 
 from .catalog import FAULTS
@@ -226,16 +229,27 @@ class Diagnostics(Node):
 
 
 def main():
-    rclpy.init()
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    # ROS launch can send a second signal while cleanup is already in progress.
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = Diagnostics()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while not stopping and rclpy.ok():
+            executor.spin_once(timeout_sec=0.1)
     finally:
+        executor.shutdown()
         if node.outbox:
             node.outbox.close()
         if node.low_outbox:
             node.low_outbox.close()
         node.destroy_node()
-        rclpy.try_shutdown()
+        rclpy.try_shutdown(uninstall_handlers=False)
