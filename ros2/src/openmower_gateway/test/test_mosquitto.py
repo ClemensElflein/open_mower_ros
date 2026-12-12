@@ -788,7 +788,11 @@ def test_mqtt3_owner_is_read_only(tmp_path):
 
 @pytest.mark.skipif(any(shutil.which(exe) is None for exe in ('mosquitto', 'mosquitto_passwd')),
                     reason='Mosquitto and its password tool are required')
-def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_path):
+@pytest.mark.parametrize(('profile', 'console_option'), [
+    ('v2', 'owner_ui_enabled:=true'),
+    ('simulation', 'simulation_enabled:=true'),
+])
+def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_path, profile, console_option):
     port, external_port = available_port(), available_port()
     acl = tmp_path / 'acls'
     acl.write_text('user gateway\ntopic readwrite #\nuser ordinary\ntopic readwrite rpc/#\n'
@@ -807,11 +811,12 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
     owner = Mqtt(port, credentials=('owner', 'test-pass'))
     external = Mqtt(external_port, 'observer/')
     config = tmp_path / 'config.yaml'
-    config.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
+    config.write_text(f'schema_version: 3\nhardware: {{profile: {profile}}}\ntelemetry: {{level: NONE}}\n'
                       'nodes: {mission: {outline_count: 1}}\nprivate_value: stay-local\n')
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
                      '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
-                     '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_port:=0', '-p', f'config_path:={config}',
+                     '-p', 'local_owner_rpc_enabled:=true', '-p', console_option,
+                     '-p', 'owner_ui_port:=0', '-p', f'config_path:={config}',
                      '-p', f'data_dir:={tmp_path}', '-p', 'external_mqtt_enabled:=true',
                      '-p', 'external_mqtt_host:=127.0.0.1', '-p', f'external_mqtt_port:={external_port}',
                      '-p', 'external_mqtt_topic_prefix:=observer'])
@@ -873,6 +878,7 @@ def test_installation_settings_and_telemetry_are_confined_to_local_owner(tmp_pat
         return work.result(timeout=0)
 
     try:
+        assert gateway.owner_ui.server_address[0] == '127.0.0.1'
         index = urllib.request.urlopen(gateway.owner_ui.origin).read().decode()
         assert 'Mower settings' in index and 'Project telemetry' in index
         assert browser('rpc', {'method': 'telemetry.get'}, origin='http://other.invalid')[0] == 403

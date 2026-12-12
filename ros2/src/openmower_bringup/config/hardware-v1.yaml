@@ -22,5 +22,9 @@ firmware:
     # Set wheel_distance_m and ticks_per_m from measured wheel geometry and encoders.
     diff_drive: {}
 nodes:
+  gateway:
+    # Use the host broker's address as seen by the mower process.
+    mqtt_host: 127.0.0.1
+    mqtt_port: 1883
   # Set linear_mps_per_duty and angular_rps_per_duty from drive calibration.
   mower_comms: {}

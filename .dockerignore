@@ -10,4 +10,3 @@ cmake-build-debug/
 .ros2-work/
 **/__pycache__/
 ros2/native-sim/
-web/

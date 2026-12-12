@@ -140,6 +140,16 @@ python3 /repo/ros2/src/openmower_simulation/test/report_mission.py /work/path/to
 
 ## Run the packaged mower
 
+On V1 and V2 hardware the host serves the web app and runs the MQTT broker.
+The mower connects as an MQTT client. Set `nodes.gateway.mqtt_host` and
+`nodes.gateway.mqtt_port` to the host broker's reachable address and port.
+The default `127.0.0.1:1883` works when the mower shares the host's network
+namespace. A container on a bridge network needs a reachable hostname or IP.
+Configure MQTT over WebSocket on the host for browser clients.
+
+The `simulate` command starts its own loopback broker for isolated testing.
+Hardware profiles reject `start_sim_broker:=true`.
+
 After building and testing as above, leave the build container. Package its install directory on the same architecture.
 
 ```sh
@@ -242,6 +252,6 @@ openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmowe
 openmower --config /etc/openmower/mower_params.yaml --data-dir /var/lib/openmower/data telemetry preview FULL
 ```
 
-The local owner console offers settings Apply, Save, and a preview of each telemetry level. Enable the owner RPC and its MQTT ACL, then open the console on the mower's loopback interface or through an SSH port forward. The operator guide includes the broker settings and sign-in instructions. [Owner console](src/openmower_gateway/README.md)
+The optional loopback owner console offers settings Apply, Save and a preview of each telemetry level. On hardware, enable the owner RPC, its MQTT ACL and `nodes.gateway.owner_ui_enabled` to use it. See the [owner console guide](src/openmower_gateway/README.md) for sign-in and port forwarding.
 
 Sharing defaults to `NONE`. LOW contributes a few allowlisted counters to private aggregates. FULL can include local map geometry, mowing traces, structured events and coarse time offsets. A garden can remain recognizable after removing its GPS datum. Inspect the preview before confirming. Project uploads require a separately provisioned transport and consent. CI uses synthetic data and private endpoints. Local diagnosis and mowing work with sharing off. [Telemetry, retention and deployment](src/openmower_diagnostics/README.md)

@@ -63,11 +63,11 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
                     f'{user}allow_anonymous false\npassword_file {passwords}\nacl_file {acl}\n')
     owner = Mqtt(port, credentials=('owner', 'test-pass'))
     config = tmp_path / 'settings.yaml'
-    config.write_text('schema_version: 3\nhardware: {profile: simulation}\ntelemetry: {level: NONE}\n'
+    config.write_text('schema_version: 3\nhardware: {profile: v2}\ntelemetry: {level: NONE}\n'
                       'nodes: {mission: {outline_count: 1, outline_overlap_count: 0}}\n')
     rclpy.init(args=['--ros-args', '-p', f'mqtt_port:={port}', '-p', f'history_path:={tmp_path / "cfg.sqlite3"}',
                      '-p', 'mqtt_username:=gateway', '-p', 'mqtt_password:=test-pass',
-                     '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_enabled:=false',
+                     '-p', 'local_owner_rpc_enabled:=true', '-p', 'owner_ui_port:=0',
                      '-p', f'config_path:={config}', '-p', f'data_dir:={tmp_path}'])
     fixture = PlanningFixture()
     executor = MultiThreadedExecutor(num_threads=5)
@@ -144,6 +144,7 @@ def test_live_apply_rollback_restart_and_no_mid_job_tuning(tmp_path):
         until(lambda: gateway.map_document and gateway.owner.live, 'live setting values')
         initial = request('params.get', private=True)['result']
         assert initial['values'][count] == initial['effective_values'][count] == 1
+        assert gateway.owner_ui is None
 
         action('idle/start_area_recording', 'StartRecording')
         fixture.await_state(lambda value: value.state == 'Recording' and not value.recording_collecting,

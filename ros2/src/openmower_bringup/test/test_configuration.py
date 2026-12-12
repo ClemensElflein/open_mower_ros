@@ -41,9 +41,20 @@ def test_init_uses_uncommissioned_installation_template(tmp_path, monkeypatch, p
     assert not values["mower_comms"]["commissioned"]
     assert not values["mower_comms"]["enable_blade"]
     assert not values["mission"]["enable_mower"]
+    assert not values["gateway"]["simulation_enabled"]
+    assert values["gateway"]["mqtt_host"] == "127.0.0.1"
+    assert values["gateway"]["mqtt_port"] == 1883
     assert config["telemetry"]["level"] == "NONE"
     assert dst.stat().st_mode & 0o077 == 0
     assert main([*arguments[:-1], "DifferentMower"]) == 2
+
+
+@pytest.mark.parametrize("profile", ["v1", "v2"])
+def test_hardware_uses_host_broker(profile, tmp_path):
+    cfg = read_yaml(CONFIG / f"hardware-{profile}.yaml")
+    cfg["nodes"]["gateway"].update(mqtt_host="host-broker", mqtt_port=1884)
+    gateway = runtime(cfg, tmp_path)["gateway"]
+    assert (gateway["mqtt_host"], gateway["mqtt_port"]) == ("host-broker", 1884)
 
 
 def test_config_revision_compare_and_swap(tmp_path):

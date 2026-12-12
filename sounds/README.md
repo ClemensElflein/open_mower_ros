@@ -238,11 +238,9 @@ What a run never does:
   skipped language) unless they match the definitions exactly. A language with
   stale restored audio has no files in that run's artifact.
 
-Why a registry and not `actions/cache`: the cache is evicted after 7 days
-unused and by LRU above 10 GB per repository - which the image build's Docker
-layer cache fills on its own - and a cache written by a pull request is
-invisible to `main`. A registry tag lives until it is deleted and every ref can
-read it.
+Registry tags keep rendered announcements available across branches until
+the pruning workflow removes them. This lets `main` reuse audio rendered for
+a pull request.
 
 The package is public: any branch and any pull request, forks included, can
 read it; only workflows of this repository can write it. Old stands are pruned

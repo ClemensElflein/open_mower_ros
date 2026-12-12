@@ -182,10 +182,8 @@ jobs:
             esac
           done
 
-      # Best effort on purpose: a failed render (API down, licence, rate limit) keeps the
-      # previous file and must not stop the image build. `tts --check` names what is stale,
-      # the step below reports it, and at runtime `soundctl sync` skips those files - so the
-      # low level keeps playing what it already has.
+      # Continue after a failed render so `tts --check` can report stale files.
+      # At runtime `soundctl sync` skips those files and the board keeps its existing clips.
       - name: Render the announcements
         id: render
         continue-on-error: true

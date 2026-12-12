@@ -191,7 +191,7 @@ class Gateway(Node):
         for broker in self.brokers:
             broker.start()
         self.owner_ui = None
-        ui_enabled = param('owner_ui_enabled', local_owner)
+        ui_enabled = param('owner_ui_enabled', local_owner and self.simulation is not None)
         ui_port = param('owner_ui_port', 8765)
         if ui_enabled and local_owner:
             try:

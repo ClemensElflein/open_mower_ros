@@ -26,6 +26,10 @@ firmware:
       enabled: false
       language: en
 nodes:
+  gateway:
+    # Use the host broker's address as seen by the mower process.
+    mqtt_host: 127.0.0.1
+    mqtt_port: 1883
   mower_comms:
     # Enter the board's input configuration JSON path relative to this YAML or as an absolute path.
     input_config_file: ""

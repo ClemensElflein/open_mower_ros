@@ -185,11 +185,10 @@ cross-check next to our own frame walk), `golang.org/x/term` (is stdout a
 terminal, the only thing that turns colour on) and, tests only, `google/go-cmp`.
 The protocol modules above come on top.
 
-The Go toolchain lives in one place: the `go` directive of `go.mod`. CI
-(`actions/setup-go`) reads it, so bumping it there is a one-line change. Only the
-`gobuild` stage in `docker/Dockerfile` pins its own `golang:<version>` tag and has
-to be bumped alongside it. Nothing else holds a `golang.org/x/*` release back, and
-since there is no cgo the same source cross-compiles for the mower.
+The soundctl CI job reads the Go version from `go.mod`. When upgrading Go,
+update the `golang` tag in the `sound-build` stage of the
+[ROS 2 CI Dockerfile](../../ros2/docker/Dockerfile) as well.
+The same source cross-compiles for the mower with cgo disabled.
 
 ### What happens when a render fails
 
@@ -210,9 +209,9 @@ If a render fails (API down, licence, no key), the previous file stays untouched
   the lookup order (see below): if the overlay still holds a render of an older
   YAML while the image ships a matching one, the shipped render is uploaded and the
   ignored copy is named in a warning (`ignoring a stale render`).
-- The image build renders best effort (`continue-on-error`), so an API problem
-  never blocks the image; the step is marked failed in the run and `tts --check`
-  names what is stale.
+- The [Render sounds workflow](../../.github/workflows/render-sounds.yaml)
+  runs separately from the ROS 2 build. Its render step uses
+  `continue-on-error` so `tts --check` can report stale clips after an API failure.
 
 `internal/cli` stays thin on purpose: everything testable lives in `fwsync`/`tts`
 and is covered by table-driven tests (`*_test.go` next to the code).

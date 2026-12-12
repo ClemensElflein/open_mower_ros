@@ -61,6 +61,9 @@ def start(context):
         cfg["hardware"]["simulation_firmware"] = simulated_firmware
     profile = cfg.get("hardware", {}).get("profile")
     simulated = profile == "simulation"
+    start_broker = option("start_sim_broker") == "true"
+    if start_broker and not simulated:
+        raise ConfigError("Hardware uses the host MQTT broker. Set nodes.gateway.mqtt_host and disable start_sim_broker.")
     plant_backend = option("plant_backend")
     map_derived_yard = simulated and plant_backend == "gazebo" and option("simulation_yard") != "synthetic"
     bridge_binary = option("v1_bridge_binary")
@@ -89,9 +92,7 @@ def start(context):
         get_logger("openmower_bringup.recording").warning(f"Cannot initialize diagnostic recordings. {error}")
     else:
         actions.extend(ExecuteProcess(cmd=cmd, output="screen") for cmd in recordings)
-    if option("start_sim_broker") == "true":
-        if not simulated:
-            raise ConfigError("The test broker is available only in the simulation hardware profile.")
+    if start_broker:
         actions.append(
             ExecuteProcess(
                 cmd=["mosquitto", "-c", str(share("openmower_bringup") / "config/simulation-mosquitto.conf")],

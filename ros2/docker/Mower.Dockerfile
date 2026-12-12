@@ -2,6 +2,7 @@ ARG OPENMOWER_TOOLCHAIN=openmower-ros2-toolchain:local
 FROM ${OPENMOWER_TOOLCHAIN} AS tools
 
 FROM ros:lyrical-ros-base AS runtime
+# Mosquitto runs only under the simulate entry point. Hardware uses the host broker.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     libgeographiclib26 libtinyxml2-11 python3-cryptography python3-numpy \
     python3-paho-mqtt python3-pyproj python3-shapely python3-yaml \
