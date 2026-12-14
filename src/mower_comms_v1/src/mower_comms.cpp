@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <limits>
 #include <mutex>
 
 #include "COBS.h"
@@ -80,6 +81,9 @@ double wheel_distance_m = 0.0;
 // The serial loop and ROS spinner share the last status, both configs and the config retry state.
 std::mutex ll_state_mutex;
 struct ll_status last_ll_status {};
+// Only set once the low level sent a status sample: before that, last_ll_status is all zeroes and its
+// voltages are no readings.
+bool ll_status_received = false;
 
 // LL/HL configuration
 struct ll_high_level_config llhl_config;
@@ -209,10 +213,12 @@ void convertStatus(xesc_msgs::XescStateStamped& vesc_status, uint8_t& esc_status
 void publishStatus() {
   // Capture the voltage and both thresholds together. Release the lock before any ROS or ESC calls.
   ll_status status;
+  bool status_received;
   double empty_voltage, full_voltage;
   {
     std::lock_guard<std::mutex> lock(ll_state_mutex);
     status = last_ll_status;
+    status_received = ll_status_received;
     empty_voltage = power_config.battery_empty_voltage;
     full_voltage = power_config.battery_full_voltage;
   }
@@ -263,8 +269,11 @@ void publishStatus() {
   power_msg.charger_enabled = (status.status_bitmask & LL_STATUS_BIT_CHARGING) != 0;
   power_msg.charger_status = "N/A";
   // V1 has no firmware estimate. Use the same ADC sample that goes out in this message; NaN (not 0 %)
-  // when the sample or the configured thresholds are unusable.
-  power_msg.battery_pct = mower_msgs::BatteryFractionOrNaN(power_msg.battery_voltage_adc, empty_voltage, full_voltage);
+  // until the low level sent its first status sample, and when the sample or the configured
+  // thresholds are unusable.
+  power_msg.battery_pct =
+      status_received ? mower_msgs::BatteryFractionOrNaN(power_msg.battery_voltage_adc, empty_voltage, full_voltage)
+                      : std::numeric_limits<float>::quiet_NaN();
   power_pub.publish(power_msg);
 
   xesc_msgs::XescStateStamped mow_status{}, left_status{}, right_status{};
@@ -634,6 +643,7 @@ void handleLowLevelStatus(struct ll_status* status) {
 
   std::lock_guard<std::mutex> lock(ll_state_mutex);
   last_ll_status = *status;
+  ll_status_received = true;
 
   // LL status get send at 100ms cycle. If we miss 10 packets, we can assume that it got restarted or flashed with a
   // new FW. In either case we should ensure that it has the right config and update/re-align with us.
