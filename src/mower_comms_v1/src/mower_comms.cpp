@@ -262,9 +262,9 @@ void publishStatus() {
   power_msg.charge_current = status.charging_current;
   power_msg.charger_enabled = (status.status_bitmask & LL_STATUS_BIT_CHARGING) != 0;
   power_msg.charger_status = "N/A";
-  // V1 has no firmware estimate. Use the same ADC sample that goes out in this message.
-  power_msg.battery_pct =
-      mower_msgs::BatteryFractionFromVoltage(power_msg.battery_voltage_adc, empty_voltage, full_voltage);
+  // V1 has no firmware estimate. Use the same ADC sample that goes out in this message; NaN (not 0 %)
+  // when the sample or the configured thresholds are unusable.
+  power_msg.battery_pct = mower_msgs::BatteryFractionOrNaN(power_msg.battery_voltage_adc, empty_voltage, full_voltage);
   power_pub.publish(power_msg);
 
   xesc_msgs::XescStateStamped mow_status{}, left_status{}, right_status{};
