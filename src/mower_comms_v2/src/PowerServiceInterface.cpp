@@ -10,6 +10,8 @@
 
 #include "PowerServiceInterface.h"
 
+#include <limits>
+
 void PowerServiceInterface::OnChargeVoltageChanged(const float& new_value) {
   power_msg_.charge_voltage = new_value;
 }
@@ -74,6 +76,8 @@ bool PowerServiceInterface::OnConfigurationRequested(uint16_t service_id) {
 void PowerServiceInterface::OnTransactionStart(uint64_t timestamp) {
   power_msg_ = {};
   power_msg_.stamp = ros::Time::now();
+  // An omitted estimate has the same meaning as NaN from a failed firmware poll.
+  power_msg_.battery_pct = std::numeric_limits<float>::quiet_NaN();
 }
 
 void PowerServiceInterface::OnTransactionEnd() {

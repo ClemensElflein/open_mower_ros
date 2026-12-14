@@ -36,6 +36,8 @@
   <exec_depend>rtcm_msgs</exec_depend>
   <exec_depend>rosbag_snapshot</exec_depend>
 
+  <test_depend>python3-nose</test_depend>
+  <test_depend>python3-yaml</test_depend>
 
   <!-- The export tag contains other, unspecified, tags -->
   <export>
