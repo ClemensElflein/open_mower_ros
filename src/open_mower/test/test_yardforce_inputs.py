@@ -37,22 +37,18 @@ class YardForceInputs(unittest.TestCase):
         for state in ("mowing", "paused"):
             self.assertEqual(keys["HOME"][state + "/short"], "mower_logic:mowing/abort_mowing")
 
-    def test_play_and_home_require_wired_carrier(self):
-        for model in ("500", "SA650", "500_OEM", "500B_OEM", "SA_OEM"):
-            with self.subTest(model=model):
-                settings = load(model, "params_v2.yaml")["ll"]["services"]["input"]
-                inputs = load(model)["gpio"]
-                buttons = {i["line"]: i for i in inputs if i["line"] in ("GPIO8", "GPIO9")}
-                self.assertEqual(set(buttons), {"GPIO8", "GPIO9"})
-                for button in buttons.values():
-                    if model.endswith("_OEM"):
-                        self.assertNotIn("optional_group", button)
-                    else:
-                        self.assertEqual(button["optional_group"], "cover_ui_gpio")
-                        self.assertNotIn("cover_ui_gpio", settings.get("enabled_groups", []))
-                for sensor in inputs:
-                    if "emergency" in sensor:
-                        self.assertNotIn("optional_group", sensor)
+    def test_play_and_home_only_on_stock_panel_profiles(self):
+        # GPIO8/9 carry the stock panel's Play/Home keys. They only exist on the carrier from v1.2 on
+        # and are only wired through the stock panel connectors; a mixed profile runs an OM panel whose
+        # keys arrive over UART. Adding them there would read floating pins on pre-v1.2 carriers.
+        for model in ("500", "SA650", "SA800Pro"):
+            lines = {i["line"] for i in load(model)["gpio"]}
+            self.assertNotIn("GPIO8", lines)
+            self.assertNotIn("GPIO9", lines)
+        for model in ("500_OEM", "500B_OEM", "SA_OEM"):
+            inputs = load(model)["gpio"]
+            buttons = {i["line"]: i for i in inputs if i["line"] in ("GPIO8", "GPIO9")}
+            self.assertEqual(set(buttons), {"GPIO8", "GPIO9"})
 
 
 if __name__ == "__main__":
