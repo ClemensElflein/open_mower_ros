@@ -270,8 +270,11 @@ read it.
 
 The package is public: any branch and any pull request, forks included, can
 read it; only workflows of this repository can write it. Old stands are pruned
-by `prune-sound-store.yaml` (manual, dry run by default; the rules are at the
-top of that file). Base tags are never deleted.
+by `prune-sound-store.yaml` (weekly, Sunday 04:17 UTC, `max_age_days` 14; a
+manual dispatch is a dry run unless you clear that box; the rules are at the top
+of that file). Base tags are never deleted, and a blob shared with a kept
+manifest stays. Every image ships its own renders, so the store only has to
+serve builds.
 
 The languages are the `src/open_mower/params/sounds_<lang>.yaml` files; the tag
 naming rules live in `.github/scripts/sound-store.sh`.
