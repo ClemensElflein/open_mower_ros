@@ -29,7 +29,11 @@
 #include <spdlog/spdlog.h>
 #include <std_msgs/String.h>
 
+#include <algorithm>
 #include <atomic>
+#include <vector>
+#include <xbot/config.hpp>
+#include <xbot/datatypes/XbotHeader.hpp>
 
 #include "../../../services/service_ids.h"
 #include "BmsServiceInterface.h"
@@ -89,17 +93,39 @@ void velReceived(const geometry_msgs::Twist::ConstPtr& msg) {
   diff_drive_service->SendTwist(msg);
 }
 
+// One xbot packet carries max_packet_size - XbotHeader bytes of payload. A larger DATA packet is
+// refused by the service interface and the RTCM corrections are lost.
+static constexpr size_t kMaxRtcmBatch = xbot::config::max_packet_size - sizeof(xbot::datatypes::XbotHeader);
+
+static void sendRtcmBatch(std::vector<uint8_t>& buffer) {
+  // An RTCM3 frame is at most 1029 bytes and never exceeds the batch limit, so the loop is only a
+  // safety net for a larger message on the topic.
+  for (size_t offset = 0; offset < buffer.size(); offset += kMaxRtcmBatch) {
+    const size_t size = std::min(kMaxRtcmBatch, buffer.size() - offset);
+    if (!gps_service->SendRTCM(buffer.data() + offset, static_cast<uint32_t>(size))) {
+      ROS_WARN_STREAM("RTCM batch of " << size << " bytes was not sent, correcting data is lost");
+    }
+  }
+  buffer.clear();
+}
+
 void rtcmReceived(const rtcm_msgs::Message& msg) {
   static std::vector<uint8_t> rtcm_buffer{};
   static ros::Time last_time_sent{0};
   ros::Time now = ros::Time::now();
+  // Flush before appending when the next frame would not fit into one packet: the check below only
+  // flushes once 1000 bytes are collected and would let the batch that crosses it grow past the
+  // packet limit.
+  if (!rtcm_buffer.empty() && rtcm_buffer.size() + msg.message.size() > kMaxRtcmBatch) {
+    last_time_sent = now;
+    sendRtcmBatch(rtcm_buffer);
+  }
   // Append the bytes to the buffer
   rtcm_buffer.insert(rtcm_buffer.end(), msg.message.begin(), msg.message.end());
   // In order to not spam after each received byte, limit packets to 5Hz and to max 1k of size
   if (rtcm_buffer.size() < 1000 && (now - last_time_sent).toSec() < 0.2) return;
   last_time_sent = now;
-  gps_service->SendRTCM(rtcm_buffer.data(), rtcm_buffer.size());
-  rtcm_buffer.clear();
+  sendRtcmBatch(rtcm_buffer);
 }
 
 void sendEmergencyHeartbeatTimerTask(const ros::TimerEvent&) {
