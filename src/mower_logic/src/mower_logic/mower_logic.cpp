@@ -485,6 +485,11 @@ void checkSafety(const ros::TimerEvent& timer_event) {
   if (currentBehavior != nullptr) {
     if (last_emergency.latched_emergency) {
       currentBehavior->requestPause(pauseType::PAUSE_EMERGENCY);
+      if (currentBehavior == &AreaRecordingBehavior::INSTANCE && currentBehavior->mower_enabled()) {
+        // An emergency ends manual mowing. Otherwise the blade starts again right after the emergency is reset,
+        // or by itself on the charger, where it is reset below (#365).
+        currentBehavior->handle_action("mower_logic:area_recording/stop_manual_mowing");
+      }
       if (currentBehavior == &AreaRecordingBehavior::INSTANCE || currentBehavior == &IdleBehavior::INSTANCE ||
           currentBehavior == &IdleBehavior::DOCKED_INSTANCE) {
         if (high_level_status.is_charging) {
