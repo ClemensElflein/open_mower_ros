@@ -25,6 +25,9 @@ ll:
 
 xbot_positioning:
   max_gps_accuracy: 0.2
+  # Age of a GPS position when it arrives, in seconds (0 = no compensation).
+  # Depends on the receiver, e.g. around 0.1 for a ZED-F9P at 10 Hz.
+  gps_latency: 0.0
   debug: false
 
 ntrip_client:

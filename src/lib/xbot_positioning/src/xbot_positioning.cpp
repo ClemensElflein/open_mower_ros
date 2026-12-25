@@ -11,6 +11,7 @@
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
 
+#include "GpsLatencyCompensator.hpp"
 #include "SystemModel.hpp"
 #include "geometry_msgs/PoseWithCovarianceStamped.h"
 #include "geometry_msgs/TwistWithCovarianceStamped.h"
@@ -31,6 +32,9 @@ ros::Publisher dbg_expected_motion_vector;
 
 // The kalman filters
 xbot::positioning::xbot_positioning_core core{};
+
+// Compensates for the time between the GPS measurement and its arrival here
+xbot::positioning::GpsLatencyCompensator gps_latency_compensator{};
 
 // True, if we don't want to do gyro calibration on launch
 bool skip_gyro_calibration;
@@ -62,6 +66,9 @@ bool publish_debug;
 
 // Antenna offset (offset between point of rotation and antenna)
 double antenna_offset_x, antenna_offset_y;
+
+// Age of a GPS measurement when we receive it (seconds)
+double gps_latency;
 
 nav_msgs::Odometry odometry;
 xbot_positioning::KalmanState state_msg;
@@ -104,6 +111,7 @@ void onImu(const sensor_msgs::Imu::ConstPtr &msg) {
     }
 
     core.predict(vx, msg->angular_velocity.z - gyro_offset, (msg->header.stamp - last_imu.header.stamp).toSec());
+    gps_latency_compensator.addMotion(msg->header.stamp.toSec(), vx, msg->angular_velocity.z - gyro_offset);
     auto x = core.updateSpeed(vx, msg->angular_velocity.z - gyro_offset, 0.01);
 
     odometry.header.stamp = ros::Time::now();
@@ -266,18 +274,21 @@ void onPose(const xbot_msgs::AbsolutePose::ConstPtr &msg) {
         gps_outlier_count = 0;
         valid_gps_samples++;
 
+        const double received = msg->header.stamp.toSec();
+        const auto position = gps_latency_compensator.compensatePosition(
+            {msg->pose.pose.position.x, msg->pose.pose.position.y}, received, core.getState().theta());
+
         if (!has_gps && valid_gps_samples > 10) {
             ROS_INFO_STREAM("GPS data now valid");
             ROS_INFO_STREAM(
-                "First GPS data, moving kalman filter to " << msg->pose.pose.position.x << ", " << msg->pose.pose.
-                position.y);
+                "First GPS data, moving kalman filter to " << position.x << ", " << position.y);
             // we don't even have gps yet, set odometry to first estimate
-            core.updatePosition(msg->pose.pose.position.x, msg->pose.pose.position.y, 0.001);
+            core.updatePosition(position.x, position.y, 0.001);
 
             has_gps = true;
         } else if (has_gps) {
             // gps was valid before, we apply the filter
-            core.updatePosition(msg->pose.pose.position.x, msg->pose.pose.position.y, 500.0);
+            core.updatePosition(position.x, position.y, 500.0);
             if (publish_debug) {
                 auto m = core.om2.h(core.ekf.getState());
                 geometry_msgs::Vector3 dbg;
@@ -286,7 +297,9 @@ void onPose(const xbot_msgs::AbsolutePose::ConstPtr &msg) {
                 dbg_expected_motion_vector.publish(dbg);
             }
             if (std::sqrt(std::pow(msg->motion_vector.x, 2) + std::pow(msg->motion_vector.y, 2)) >= min_speed) {
-                core.updateOrientation2(msg->motion_vector.x, msg->motion_vector.y, 10000.0);
+                const auto velocity = gps_latency_compensator.compensateVelocity(
+                    {msg->motion_vector.x, msg->motion_vector.y}, received, core.getState().theta());
+                core.updateOrientation2(velocity.x, velocity.y, 10000.0);
             }
         }
     } else {
@@ -335,10 +348,19 @@ int main(int argc, char **argv) {
     paramNh.param("debug", publish_debug, false);
     paramNh.param("antenna_offset_x", antenna_offset_x, 0.0);
     paramNh.param("antenna_offset_y", antenna_offset_y, 0.0);
+    paramNh.param("gps_latency", gps_latency, 0.0);
+
+    if (!(gps_latency >= 0.0 && gps_latency <= 2.0)) {
+        ROS_ERROR_STREAM("Invalid gps_latency: " << gps_latency << " s, expected 0 to 2 s. Not compensating.");
+        gps_latency = 0.0;
+    }
 
     core.setAntennaOffset(antenna_offset_x, antenna_offset_y);
+    gps_latency_compensator.setAntennaOffset(antenna_offset_x, antenna_offset_y);
+    gps_latency_compensator.setLatency(gps_latency);
 
     ROS_INFO_STREAM("Antenna offset: " << antenna_offset_x << ", " << antenna_offset_y);
+    ROS_INFO_STREAM("GPS latency: " << gps_latency << " s");
 
     if (gyro_offset != 0.0 && skip_gyro_calibration) {
         ROS_WARN_STREAM("Using gyro offset of: " << gyro_offset);
